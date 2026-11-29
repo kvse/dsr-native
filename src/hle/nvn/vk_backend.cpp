@@ -1652,12 +1652,13 @@ public:
         Image* sharp = nullptr;
         if (src) {
             src->presented = true;
-            if (sharp_w_ && src->width == sharp_rw_ && src->height == sharp_rh_) sharp = SharpImage(*src);
+            if (!adaptive_low_ && sharp_w_ && src->width == sharp_rw_ && src->height == sharp_rh_) sharp = SharpImage(*src);
         }
         Image* const game_frame = src;
         if (sharp) src = sharp;  // its size decides the swapchain's
         // The swapchain is sized for the game's frame (see EnsureSwapchain): a frame of another size remakes it.
-        if (src && dsr::GetRuntime().config.compositor_scaling && (src->width != frame_w_ || src->height != frame_h_)) {
+        if (src && (dsr::GetRuntime().config.compositor_scaling || dsr::GetRuntime().config.adaptive_output) &&
+            (src->width != frame_w_ || src->height != frame_h_)) {
             frame_w_ = src->width;
             frame_h_ = src->height;
             if (swapchain_) swapchain_dirty_ = true;
@@ -1695,6 +1696,7 @@ public:
         Rec([this, i = slot_, pj](VkCommandBuffer) { PresentSlot(i, pj); });
         Publish();
         NextSlot();
+        AdaptiveOutputUpdate();
         if (++presented_ == 1) LOGI(kTag, "first frame on screen");
         SplitAutoCheck();
         dsr::platform::CountFrameShown();
@@ -2872,8 +2874,13 @@ private:
         // display hardware, as a rule) instead of the GPU clearing and filling a screen-sized image every frame
         // (2340x1080 from 1560x720 on the OnePlus 6T: twice the pixels of the game's own frame).
         const VkExtent2D window_extent = extent;
-        if (dsr::GetRuntime().config.compositor_scaling && frame_w_ > 0 && frame_h_ > 0 && extent.width && extent.height) {
-            const double k = std::max(double(frame_w_) / extent.width, double(frame_h_) / extent.height);
+        // adaptive_output: the presentation scale (adaptive_max with headroom, adaptive_min under GPU pressure) shrinks
+        // the swapchain further, relative to the size it would have; the compositor enlarges it to the screen.
+        adaptive_factor_ = AdaptiveFactor();
+        if ((dsr::GetRuntime().config.compositor_scaling || adaptive_factor_ < 0.999) && frame_w_ > 0 && frame_h_ > 0 &&
+            extent.width && extent.height) {
+            const double k = std::min(1.0, std::max(double(frame_w_) / extent.width, double(frame_h_) / extent.height)) *
+                             adaptive_factor_;
             if (k < 0.999) {
                 extent.width = std::clamp(uint32_t(std::lround(extent.width * k)), std::max(1u, caps.minImageExtent.width),
                                           caps.maxImageExtent.width);
@@ -6256,8 +6263,8 @@ private:
         // (DynamicState below). A draw that needs the image's depth / stencil buffer (render size) cannot: the image
         // then goes on at its own size this frame (its sharp image is dropped).
         Image* sharp_src = nullptr;
-        if (sharp_w_ && !colors.empty() && colors[0] && colors[0]->width == sharp_rw_ && colors[0]->height == sharp_rh_ &&
-            colors[0]->type == VK_IMAGE_TYPE_2D) {
+        if (!adaptive_low_ && sharp_w_ && !colors.empty() && colors[0] && colors[0]->width == sharp_rw_ &&
+            colors[0]->height == sharp_rh_ && colors[0]->type == VK_IMAGE_TYPE_2D) {
             bool only = true;
             for (size_t i = 1; i < colors.size(); i++) only = only && !colors[i];
             const bool active = SharpActive(*colors[0]) != nullptr;
@@ -10243,6 +10250,49 @@ private:
     void* window_ = nullptr;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
+    // adaptive_output (settings adaptive_output / adaptive_min / adaptive_max). adaptive_low_: under sustained GPU
+    // pressure; the presentation scale is then adaptive_min and FXAA / FSR / the sharp HUD image are bypassed.
+    bool adaptive_low_ = false;
+    int adaptive_streak_ = 0;
+    int adaptive_up_need_ = 360;          // frames of headroom before going back up (grows when it bounces)
+    uint64_t adaptive_up_at_ = 0;         // presented_ when it last went back up (0 = never)
+    double adaptive_factor_ = 1.0;        // the presentation scale the swapchain was made with
+    double AdaptiveFactor() const {
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        if (!c.adaptive_output) return 1.0;
+        const double lo = std::clamp(double(c.adaptive_min), 0.25, 1.0);
+        const double hi = std::clamp(double(c.adaptive_max), lo, 1.0);
+        return adaptive_low_ ? lo : hi;
+    }
+    // Once per presented frame (render thread): moves between the two levels with hysteresis, and remakes the
+    // swapchain when the scale in use changed (also when min / max were edited in the menu while playing).
+    void AdaptiveOutputUpdate() {
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        if (c.adaptive_output && !dsr::platform::IsPaused()) {
+            const double gpu = dsr::GpuFrameMs(), budget = 1000.0 / std::max(1, dsr::FrameRateNow());
+            const bool change = gpu > 0 && (adaptive_low_ ? gpu < budget * 0.65 : gpu > budget * 0.95);
+            adaptive_streak_ = change ? adaptive_streak_ + 1 : 0;
+            if (adaptive_streak_ >= (adaptive_low_ ? adaptive_up_need_ : 90)) {
+                adaptive_streak_ = 0;
+                if (adaptive_low_) {
+                    adaptive_up_at_ = presented_;
+                } else {
+                    // Back under pressure soon after going up (within ~30 s): wait twice as long next time, so a
+                    // scene on the edge does not remake the swapchain (a hitch) every few seconds.
+                    adaptive_up_need_ = adaptive_up_at_ && presented_ - adaptive_up_at_ < 1800
+                                            ? std::min(adaptive_up_need_ * 2, 2880) : 360;
+                }
+                adaptive_low_ = !adaptive_low_;
+                LOGI(kTag, "adaptive output: %s (GPU %.1f ms of %.1f ms), presentation scale %.2f%s",
+                     adaptive_low_ ? "pressure" : "headroom", gpu, budget, AdaptiveFactor(),
+                     adaptive_low_ ? ", FXAA / FSR / sharp HUD bypassed" : "");
+            }
+        } else if (adaptive_low_ || adaptive_streak_) {  // turned off (or paused with nothing pending): back to normal
+            if (!c.adaptive_output) adaptive_low_ = false;
+            adaptive_streak_ = 0;
+        }
+        if (swapchain_ && std::fabs(AdaptiveFactor() - adaptive_factor_) > 0.001) swapchain_dirty_ = true;
+    }
     std::atomic<bool> swapchain_dirty_{false};  // set by the recorder (acquire/present), read by the render thread
     VkExtent2D sc_extent_{};
     int window_fps_ = 0;  // the rate last given to ANativeWindow_setFrameRate

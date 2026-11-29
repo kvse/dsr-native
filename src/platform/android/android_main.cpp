@@ -585,6 +585,9 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "hud_box")) cfg->hud_box = v != 0;
             else if (!strncmp(key, "hud_pos_", 8)) dsr::hud::SetFromSetting(key, value);  // the HUD layout (Edit HUD)
             else if (!strcmp(key, "compositor_scaling")) cfg->compositor_scaling = v != 0;
+            else if (!strcmp(key, "adaptive_output")) cfg->adaptive_output = v != 0;
+            else if (!strcmp(key, "adaptive_min")) cfg->adaptive_min = std::clamp(float(atof(value)), 0.25f, 1.0f);
+            else if (!strcmp(key, "adaptive_max")) cfg->adaptive_max = std::clamp(float(atof(value)), 0.25f, 1.0f);
             else if (!strcmp(key, "max_anisotropy")) cfg->max_anisotropy = v;
             else if (!strcmp(key, "geo_cache_mb")) cfg->geo_cache_mb = std::clamp(v, 32, 512);
             else if (!strcmp(key, "geo_watch")) cfg->geo_watch = v != 0;
@@ -761,6 +764,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
          int(cfg->performance_mode), int(cfg->late_depth));
     LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d", cfg->cpu_scaling,
          cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu));
+    LOGI(kTag, "settings: adaptive_output %d (min %.2f, max %.2f)", int(cfg->adaptive_output), cfg->adaptive_min,
+         cfg->adaptive_max);
     if (!g_custom_game_dir.empty()) LOGI(kTag, "settings: game_dir %s", g_custom_game_dir.c_str());
     LOGI(kTag, "settings: touch controls %s, opacity %.2f, camera speed %.2f%s", g_touch.enabled ? "on" : "off",
          g_touch.opacity, g_touch.camera_speed, g_touch.camera_invert ? ", camera inverted" : "");
@@ -1244,6 +1249,15 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
             c.exposure = e;
             now = true;
         }
+    } else if (key == "adaptive_output") {  // the renderer notices it on the next frame (vk_backend.cpp)
+        c.adaptive_output = atoi(value.c_str()) != 0;
+        now = true;
+    } else if (key == "adaptive_min") {
+        c.adaptive_min = std::clamp(float(atof(value.c_str())), 0.25f, 1.0f);
+        now = true;
+    } else if (key == "adaptive_max") {
+        c.adaptive_max = std::clamp(float(atof(value.c_str())), 0.25f, 1.0f);
+        now = true;
     }
     LOGI(kTag, "settings menu: %s = %s (%s)", key.c_str(), value.c_str(), now ? "applied now" : "at the next start");
     return now ? JNI_TRUE : JNI_FALSE;

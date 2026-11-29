@@ -108,6 +108,13 @@ struct RuntimeConfig {
     // The swapchain has the game's frame size and the system compositor scales it to the screen, instead of the
     // GPU filling a screen-sized image each frame.
     bool compositor_scaling = true;
+    // adaptive_output (settings menu "Adaptive output"): after sustained GPU pressure (measured GPU time above 95% of
+    // the frame period for 90 frames) the presentation resolution drops to adaptive_min (a fraction of the frame size)
+    // and FXAA / FSR / the high-resolution HUD are bypassed; it returns to adaptive_max after 360 frames under 65%.
+    // adaptive_max (<= 1.0) is also the presentation scale while there is headroom. Applied while the game runs.
+    bool adaptive_output = false;
+    float adaptive_min = 0.50f;
+    float adaptive_max = 1.00f;
     // GPUs without BC textures (Mali; Adreno 6xx without BCeNabler): BC1 textures are re-encoded as ETC2 (same size
     // as BC1) instead of decoded to RGBA8 (4x larger), when the GPU has ETC2 (bc_etc2); BC3 too with bc3_etc2
     // (4x smaller than RGBA8, but lossier: off by default).
@@ -222,6 +229,7 @@ int FrameRateNow();  // the rate the frame limiter paces to now (the cap, or the
 // Smoothed GPU time of one submission in ms (0 = not known yet), from the Vulkan backend's GPU timestamps: what the
 // dynamic frame rate (fps = auto) weighs against the frame period.
 void ReportGpuFrameTime(double ms);
+float GpuFrameMs();  // smoothed GPU time of a frame in ms (0 = none measured yet)
 // present_mode mailbox pacing (vk_backend.cpp, MailboxHold), once per frame: how much earlier than its aim (half a
 // refresh before the nearest refresh) the frame will finish, in ms, within half a refresh (negative: later). The
 // frame limiter moves the phase of its refresh-grid deadlines by it.

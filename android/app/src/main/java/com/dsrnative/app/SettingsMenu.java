@@ -542,6 +542,12 @@ public final class SettingsMenu {
         toggle("sharp_hud", Strings.t("sharp_t"), Strings.t("sharp_n") + " " + Strings.t("changes_next"), "1", "0", "0");
         toggle("lighter_post_fx", Strings.t("post_t"), Strings.t("post_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
+        toggle("adaptive_output", Strings.t("adapt_t"), Strings.t("adapt_n") + " " + Strings.t("changes_now"), "1", "0",
+                "0");
+        choice("adaptive_min", Strings.t("adaptmin_t"), Strings.t("adaptmin_n") + " " + Strings.t("changes_now"),
+                new String[] {"0.50", "0.60", "0.70", "0.85"}, new String[] {"50%", "60%", "70%", "85%"}, "0.50");
+        choice("adaptive_max", Strings.t("adaptmax_t"), Strings.t("adaptmax_n") + " " + Strings.t("changes_now"),
+                new String[] {"1.00", "0.85", "0.75", "0.60"}, new String[] {"100%", "85%", "75%", "60%"}, "1.00");
 
         section(Strings.t("sec_gpu"));
         choice("skip_hidden", Strings.t("hidden_t"), Strings.t("hidden_n") + " " + Strings.t("changes_next"),

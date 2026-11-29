@@ -942,6 +942,7 @@ void ReportPresentSlack(double ms) {
     g_present_slack_ms.store(fresh ? prev + 0.2f * (float(ms) - prev) : float(ms), std::memory_order_relaxed);
     g_present_slack_at.store(now, std::memory_order_relaxed);
 }
+float GpuFrameMs() { return g_gpu_frame_ms.load(std::memory_order_relaxed); }
 void ReportGpuFrameTime(double ms) {
     if (!(ms > 0.0)) return;
     const float prev = g_gpu_frame_ms.load(std::memory_order_relaxed);

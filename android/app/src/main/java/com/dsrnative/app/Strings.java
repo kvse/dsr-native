@@ -1393,6 +1393,17 @@ final class Strings {
                 "ETC2나 ASTC로 변환한 텍스처를 DSRNative/cache에 저장해, 같은 지역을 다시 방문할 때 변환을 건너뜁니다(로딩 시 멈춤이 짧아짐). BC 텍스처를 지원하지 않는 GPU에서만 사용됩니다.",
                 "将转换为 ETC2 或 ASTC 的纹理保存到 DSRNative/cache，之后再次进入同一区域时跳过转换（加载时卡顿更短）。仅在不支持 BC 纹理的 GPU 上使用。",
                 "將轉換為 ETC2 或 ASTC 的紋理儲存到 DSRNative/cache，之後再次進入同一區域時略過轉換（載入時卡頓更短）。僅在不支援 BC 紋理的 GPU 上使用。");
+        put("adapt_t", "Adaptive output", null, null, null, "Salida adaptativa");
+        put("adapt_n",
+                "Under sustained GPU load (90 frames) the presentation resolution drops to the minimum below and FXAA / FSR and the sharp HUD are skipped; it goes back after 360 frames of headroom. The 3D render scale stays as chosen.",
+                null, null, null,
+                "Con carga sostenida de la GPU (90 fotogramas) la resolución de presentación baja al mínimo de abajo y se omiten FXAA / FSR y el HUD nítido; vuelve tras 360 fotogramas con margen. La escala de render 3D no cambia.");
+        put("adaptmin_t", "Adaptive output: minimum", null, null, null, "Salida adaptativa: mínimo");
+        put("adaptmin_n", "Presentation resolution under GPU load, as a share of the frame size.", null, null, null,
+                "Resolución de presentación bajo carga de la GPU, como porcentaje del tamaño del fotograma.");
+        put("adaptmax_t", "Adaptive output: maximum", null, null, null, "Salida adaptativa: máximo");
+        put("adaptmax_n", "Presentation resolution when the GPU has headroom (100% = no reduction).", null, null, null,
+                "Resolución de presentación cuando la GPU tiene margen (100% = sin reducción).");
         put("geo_t",
                 "Geometry cache",
                 "Cache de géométrie",
