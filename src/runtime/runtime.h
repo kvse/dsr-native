@@ -108,10 +108,12 @@ struct RuntimeConfig {
     // The swapchain has the game's frame size and the system compositor scales it to the screen, instead of the
     // GPU filling a screen-sized image each frame.
     bool compositor_scaling = true;
-    // adaptive_output (settings menu "Adaptive output"): after sustained GPU pressure (measured GPU time above 95% of
-    // the frame period for 90 frames) the presentation resolution drops to adaptive_min (a fraction of the frame size)
-    // and FXAA / FSR / the high-resolution HUD are bypassed; it returns to adaptive_max after 360 frames under 65%.
-    // adaptive_max (<= 1.0) is also the presentation scale while there is headroom. Applied while the game runs.
+    // adaptive_output (settings menu "Adaptive output"): the output resolution (the sharp image: HUD, text and what
+    // FXAA / FSR enlarge the 3D picture into) follows the GPU's load while the game runs: it goes down in steps of
+    // 0.85x after sustained pressure (measured GPU time above 95% of the frame period for 60 frames), from
+    // adaptive_max (<= 1.0) down to adaptive_min (and never under the game's render size), and back up one step
+    // after 360 frames under 65%. Under the last step the sharp image is bypassed (FXAA / FSR / sharp HUD off). Needs
+    // sharp_hud, fxaa or fsr. The game's own render resolution (render_scale) is fixed at start. Applied while playing.
     bool adaptive_output = false;
     float adaptive_min = 0.50f;
     float adaptive_max = 1.00f;
@@ -249,6 +251,10 @@ bool LimiterPacedRecently();
 // -1 not known yet (no Vulkan device). The menu turns texture_mip_skip on with performance mode only without BC.
 void SetGpuHasBc(bool has);
 int GpuHasBc();
+// Render scale while the game runs (experimental; the menu's render scale): patches the resolution again and tells
+// the game its display mode changed. False if it could not (the game keeps its resolution).
+bool SetRenderScaleLive(float scale);
+uint32_t TakeNotificationMessage();  // the nn::oe message to hand to the game next (0 = none)
 bool FrameRateAdjustable();  // the frame rate patches are in: config.target_fps may change while the game runs
 // The rate a fixed cap paces at: target_fps (30..60), or with fps = unlocked the screen's refresh rate (60..144).
 inline int FixedFps(const RuntimeConfig& c) {

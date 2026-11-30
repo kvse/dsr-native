@@ -1243,6 +1243,8 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
         now = true;
     } else if (key.compare(0, 8, "hud_pos_") == 0) {  // the HUD layout editor: moved and resized zones, at once
         now = dsr::hud::SetFromSetting(key.c_str(), value.c_str());
+    } else if (key == "render_scale") {  // experimental: the game is told its display mode changed (hooks.cpp)
+        now = dsr::SetRenderScaleLive(float(atof(value.c_str())));
     } else if (key == "exposure") {
         const float e = float(atof(value.c_str()));
         if (e >= 0.25f && e <= 4.0f) {

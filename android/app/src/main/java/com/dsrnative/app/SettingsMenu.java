@@ -883,7 +883,13 @@ public final class SettingsMenu {
                     return;
                 }
                 mValues.put("render_scale", v);
-                toast(Strings.t("changes_next"));
+                boolean now = false;  // experimental: the game is told its display mode changed (hooks.cpp)
+                try {
+                    now = nativeApply("render_scale", v);
+                } catch (UnsatisfiedLinkError e) {
+                    android.util.Log.w("DSRNative", "settings menu: native code not ready", e);
+                }
+                toast(Strings.t(now ? "changes_now" : "changes_next"));
             }
         });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,

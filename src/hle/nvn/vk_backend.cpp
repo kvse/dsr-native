@@ -1628,6 +1628,7 @@ public:
     void Present(const TexRef& tex) override {
         std::lock_guard<std::mutex> lk(m_);
         if (Lost() || !EnsureDevice()) return;
+        RenderSizeSync();
         hud_menu_seen_ = false;
         hud_prev_group_ = -1;
         hud_prev_vs_ = 0;
@@ -1657,8 +1658,12 @@ public:
         Image* const game_frame = src;
         if (sharp) src = sharp;  // its size decides the swapchain's
         // The swapchain is sized for the game's frame (see EnsureSwapchain): a frame of another size remakes it.
+        // With adaptive_output the swapchain only grows: the output image shrinking and growing again (the levels, see
+        // AdaptiveOutputUpdate) is scaled to it by the blit below, so no step remakes the swapchain (a hitch).
         if (src && (dsr::GetRuntime().config.compositor_scaling || dsr::GetRuntime().config.adaptive_output) &&
-            (src->width != frame_w_ || src->height != frame_h_)) {
+            (src->width != frame_w_ || src->height != frame_h_) &&
+            (!dsr::GetRuntime().config.adaptive_output || frame_w_ == 0 || src->width > frame_w_ ||
+             src->height > frame_h_)) {
             frame_w_ = src->width;
             frame_h_ = src->height;
             if (swapchain_) swapchain_dirty_ = true;
@@ -1680,6 +1685,13 @@ public:
             if (!logged_first_image_) {
                 logged_first_image_ = true;
                 LOGI(kTag, "showing the game's frame: %dx%d (format %d)", pj.sw, pj.sh, src->nvn_format);
+            }
+            if (game_frame && (game_frame->width != last_game_w_ || game_frame->height != last_game_h_)) {
+                if (last_game_w_)
+                    LOGI(kTag, "game frame size: %dx%d -> %dx%d", last_game_w_, last_game_h_, game_frame->width,
+                         game_frame->height);
+                last_game_w_ = game_frame->width;
+                last_game_h_ = game_frame->height;
             }
         }
         barriers_ += 2;
@@ -2447,6 +2459,8 @@ private:
                 sharp_rh_ = rh;
                 sharp_h_ = target_h;
                 sharp_w_ = std::min(4096, int(std::lround(double(target_h) * rw / rh)) & ~1);
+                sharp_full_h_ = sharp_h_;  // adaptive_output steps down from here
+                sharp_full_w_ = sharp_w_;
                 LOGI(kTag, "sharp_hud: the game renders at %dx%d, its HUD, menus and text are drawn at %dx%d%s%s",
                      rw, rh, sharp_w_, sharp_h_, rc.fxaa ? (rc.fxaa >= 2 ? ", FXAA quality" : ", FXAA fast") : "",
                      rc.fsr ? ", FSR 1" : "");
@@ -9177,7 +9191,8 @@ private:
     // screen). Here they go into a "sharp" image the size of the screen (up to 1080 lines) instead: the game's frame
     // (3D and post-processing, still at the render size) is enlarged into it when its first HUD draw comes (see
     // Draw), and the sharp image is what is shown. One per frame image of the game (it shows 2-3 in turn).
-    int sharp_w_ = 0, sharp_h_ = 0;    // the sharp image's size; 0 = off
+    int sharp_w_ = 0, sharp_h_ = 0;    // the sharp image's size; 0 = off (adaptive_output changes it while playing)
+    int sharp_full_w_ = 0, sharp_full_h_ = 0;  // ... as it was made at the start (100%)
     int sharp_rw_ = 0, sharp_rh_ = 0;  // the game's frame size
     struct SharpEntry {
         Image img;
@@ -9195,7 +9210,8 @@ private:
     }
     Image* SharpImage(const Image& src) {
         auto it = sharp_imgs_.find(src.serial);
-        if (it != sharp_imgs_.end() && it->second.img.image && it->second.img.vk_format == src.vk_format)
+        if (it != sharp_imgs_.end() && it->second.img.image && it->second.img.vk_format == src.vk_format &&
+            it->second.img.width == sharp_w_ && it->second.img.height == sharp_h_)
             return &it->second.img;
         if (it != sharp_imgs_.end()) {
             DestroyImage(it->second.img);
@@ -10250,46 +10266,138 @@ private:
     void* window_ = nullptr;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
-    // adaptive_output (settings adaptive_output / adaptive_min / adaptive_max). adaptive_low_: under sustained GPU
-    // pressure; the presentation scale is then adaptive_min and FXAA / FSR / the sharp HUD image are bypassed.
+    // adaptive_output (settings adaptive_output / adaptive_min / adaptive_max): the output resolution follows the GPU's
+    // load while playing. "Output" is the sharp image (the HUD, menus and text, and what FXAA / FSR enlarge the 3D
+    // picture into): its size goes down in steps of 0.85x (adaptive_max at the top, never under adaptive_min nor the
+    // game's own render size) after 60 frames of GPU time over 95% of the frame period, and one step back up after
+    // 360 frames under 65% (more if it keeps bouncing). Below the last step the sharp image is bypassed altogether
+    // (adaptive_low_: no FXAA / FSR / sharp HUD, the game's frame is enlarged by the final blit). The swapchain keeps
+    // its size (the blit scales to it), so no step remakes it. The game's own render resolution is fixed when it
+    // starts (render_scale) and cannot change while it runs.
     bool adaptive_low_ = false;
-    int adaptive_streak_ = 0;
+    int adaptive_level_ = 0;  // 0 = top; AdaptiveSteps() = bypassed
+    int adaptive_down_streak_ = 0, adaptive_up_streak_ = 0;
     int adaptive_up_need_ = 360;          // frames of headroom before going back up (grows when it bounces)
     uint64_t adaptive_up_at_ = 0;         // presented_ when it last went back up (0 = never)
-    double adaptive_factor_ = 1.0;        // the presentation scale the swapchain was made with
-    double AdaptiveFactor() const {
+    double adaptive_factor_ = 1.0;        // the swapchain's presentation scale: always 1 (see above)
+    double AdaptiveFactor() const { return 1.0; }
+    // The levels that keep a sharp image: 0 .. n-1. Level n is the bypass.
+    int AdaptiveSteps() const {
         const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
-        if (!c.adaptive_output) return 1.0;
         const double lo = std::clamp(double(c.adaptive_min), 0.25, 1.0);
         const double hi = std::clamp(double(c.adaptive_max), lo, 1.0);
-        return adaptive_low_ ? lo : hi;
+        int n = 1;
+        while (n < 8) {
+            const double sc = hi * std::pow(0.85, n);
+            if (sc < lo - 1e-6 || double(sharp_full_h_) * sc < double(sharp_rh_) * 1.1) break;
+            n++;
+        }
+        return n;
     }
-    // Once per presented frame (render thread): moves between the two levels with hysteresis, and remakes the
-    // swapchain when the scale in use changed (also when min / max were edited in the menu while playing).
+    // The render scale was changed while playing (hooks.cpp SetRenderScaleLive; experimental): what was worked out
+    // from the render size at start follows it: the 16:9 box of the HUD and the sharp image's source size.
+    int cfg_rw_ = 0, cfg_rh_ = 0, last_game_w_ = 0, last_game_h_ = 0;
+    void RenderSizeSync() {
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        if (!cfg_rw_) {  // first frame: what the game started with
+            cfg_rw_ = c.render_width;
+            cfg_rh_ = c.render_height;
+            return;
+        }
+        if (c.render_width == cfg_rw_ && c.render_height == cfg_rh_) return;
+        cfg_rw_ = c.render_width;
+        cfg_rh_ = c.render_height;
+        const int rw = cfg_rw_, rh = cfg_rh_;
+        LOGI(kTag, "render size changed live: %dx%d (the game's frames follow when it makes its buffers again)", rw, rh);
+        hud_box_w_ = hud_box_h_ = 0;
+        if (rw > 0 && rh > 0 && (rw != 1280 || rh != 720) && c.hud_box) {
+            hud_box_w_ = std::min(rw, rh * 16 / 9);
+            hud_box_h_ = std::min(rh, hud_box_w_ * 9 / 16);
+        }
+        if (sharp_full_h_ > 0 && rw > 0 && rh > 0) {  // the sharp image of the start (its output size stays)
+            sharp_rw_ = rw;
+            sharp_rh_ = rh;
+            sharp_full_w_ = std::min(4096, int(std::lround(double(sharp_full_h_) * rw / rh)) & ~1);
+            sharp_h_ = sharp_full_h_;
+            sharp_w_ = sharp_full_w_;
+            adaptive_level_ = 0;
+            adaptive_low_ = false;
+            SharpDropAll();
+        }
+    }
+    // The sharp images of another size go (they are made again, at the size now wanted, when next used).
+    void SharpDropAll() {
+        for (auto it = sharp_imgs_.begin(); it != sharp_imgs_.end();) {
+            if (it->second.active) {
+                ++it;
+                continue;
+            }
+            DestroyImage(it->second.img);
+            it = sharp_imgs_.erase(it);
+        }
+    }
+    // Sets the output size for adaptive_level_ (or the full size when adaptive_output is off).
+    void AdaptiveApplyLevel() {
+        if (sharp_w_ <= 0 || sharp_full_h_ <= 0 || sharp_rw_ <= 0 || sharp_rh_ <= 0) return;
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        const bool on = c.adaptive_output;
+        const int steps = on ? AdaptiveSteps() : 0;
+        adaptive_level_ = on ? std::clamp(adaptive_level_, 0, steps) : 0;
+        const bool low = on && adaptive_level_ >= steps;
+        double scale = 1.0;
+        if (on) {
+            const double lo = std::clamp(double(c.adaptive_min), 0.25, 1.0);
+            const double hi = std::clamp(double(c.adaptive_max), lo, 1.0);
+            scale = hi * std::pow(0.85, std::min(adaptive_level_, steps - 1));  // bypassed: the last step's size
+        }
+        const int h = std::clamp(int(std::lround(double(sharp_full_h_) * scale)) & ~1, sharp_rh_, sharp_full_h_);
+        const int w = std::min(4096, int(std::lround(double(h) * sharp_rw_ / sharp_rh_)) & ~1);
+        const bool resized = h != sharp_h_ || w != sharp_w_;
+        if (resized) {
+            sharp_h_ = h;
+            sharp_w_ = w;
+            SharpDropAll();
+        }
+        if (resized || low != adaptive_low_) {
+            adaptive_low_ = low;
+            LOGI(kTag, "adaptive output: level %d of %d%s, output image %dx%d (GPU %.1f ms of %.1f ms)", adaptive_level_,
+                 steps, low ? " (sharp HUD / FXAA / FSR bypassed)" : "", low ? sharp_rw_ : sharp_w_,
+                 low ? sharp_rh_ : sharp_h_, dsr::GpuFrameMs(), 1000.0 / std::max(1, dsr::FrameRateNow()));
+        }
+    }
+    // Once per presented frame (render thread).
     void AdaptiveOutputUpdate() {
         const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
-        if (c.adaptive_output && !dsr::platform::IsPaused()) {
-            const double gpu = dsr::GpuFrameMs(), budget = 1000.0 / std::max(1, dsr::FrameRateNow());
-            const bool change = gpu > 0 && (adaptive_low_ ? gpu < budget * 0.65 : gpu > budget * 0.95);
-            adaptive_streak_ = change ? adaptive_streak_ + 1 : 0;
-            if (adaptive_streak_ >= (adaptive_low_ ? adaptive_up_need_ : 90)) {
-                adaptive_streak_ = 0;
-                if (adaptive_low_) {
-                    adaptive_up_at_ = presented_;
-                } else {
+        const bool can = c.adaptive_output && sharp_w_ > 0 && sharp_full_h_ > 0 && sharp_rh_ > 0;
+        if (c.adaptive_output && !can && presented_ > 60)
+            LogOnce("adaptive_nosharp",
+                    "adaptive output: nothing to adapt (it works on the sharp HUD / FXAA / FSR image: turn one of them on)");
+        if (can) {
+            if (!dsr::platform::IsPaused()) {
+                const int steps = AdaptiveSteps();
+                const double gpu = dsr::GpuFrameMs(), budget = 1000.0 / std::max(1, dsr::FrameRateNow());
+                const bool want_down = gpu > 0 && gpu > budget * 0.95 && adaptive_level_ < steps;
+                const bool want_up = gpu > 0 && gpu < budget * 0.65 && adaptive_level_ > 0;
+                adaptive_down_streak_ = want_down ? adaptive_down_streak_ + 1 : 0;
+                adaptive_up_streak_ = want_up ? adaptive_up_streak_ + 1 : 0;
+                if (adaptive_down_streak_ >= 60) {
+                    adaptive_down_streak_ = 0;
                     // Back under pressure soon after going up (within ~30 s): wait twice as long next time, so a
-                    // scene on the edge does not remake the swapchain (a hitch) every few seconds.
+                    // scene on the edge does not change the size every few seconds.
                     adaptive_up_need_ = adaptive_up_at_ && presented_ - adaptive_up_at_ < 1800
                                             ? std::min(adaptive_up_need_ * 2, 2880) : 360;
+                    adaptive_level_++;
+                } else if (adaptive_up_streak_ >= adaptive_up_need_) {
+                    adaptive_up_streak_ = 0;
+                    adaptive_up_at_ = presented_;
+                    adaptive_level_--;
                 }
-                adaptive_low_ = !adaptive_low_;
-                LOGI(kTag, "adaptive output: %s (GPU %.1f ms of %.1f ms), presentation scale %.2f%s",
-                     adaptive_low_ ? "pressure" : "headroom", gpu, budget, AdaptiveFactor(),
-                     adaptive_low_ ? ", FXAA / FSR / sharp HUD bypassed" : "");
             }
-        } else if (adaptive_low_ || adaptive_streak_) {  // turned off (or paused with nothing pending): back to normal
-            if (!c.adaptive_output) adaptive_low_ = false;
-            adaptive_streak_ = 0;
+            AdaptiveApplyLevel();  // also when min / max were edited in the menu while playing
+        } else if (adaptive_level_ != 0 || adaptive_low_ || (sharp_w_ > 0 && sharp_h_ != sharp_full_h_)) {
+            adaptive_level_ = 0;  // turned off: back to the full size
+            adaptive_down_streak_ = adaptive_up_streak_ = 0;
+            AdaptiveApplyLevel();
         }
         if (swapchain_ && std::fabs(AdaptiveFactor() - adaptive_factor_) > 0.001) swapchain_dirty_ = true;
     }

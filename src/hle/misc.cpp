@@ -44,7 +44,12 @@ HLE_FUNC(_ZN2nn2oe17GetDisplayVersionEPNS0_14DisplayVersionE, void, oe_GetDispla
     const char* v = dsr::GameVersion();  // the version the program is (1.0.0 or the 1.0.3 update)
     strncpy(out, v ? v : "1.0.0", 16);
 }
-HLE_FUNC(_ZN2nn2oe25TryPopNotificationMessageEPj, bool, oe_TryPopNotificationMessage, (uint32_t*)) { return false; }
+HLE_FUNC(_ZN2nn2oe25TryPopNotificationMessageEPj, bool, oe_TryPopNotificationMessage, (uint32_t* out)) {
+    const uint32_t m = dsr::TakeNotificationMessage();  // set when the render scale is changed while playing
+    if (!m || !out) return false;
+    *out = m;
+    return true;
+}
 HLE_FUNC(_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE, void, oe_SetFocusHandlingMode, (int)) {}
 HLE_FUNC(_ZN2nn2oe28SetResumeNotificationEnabledEb, void, oe_SetResumeNotificationEnabled, (bool)) {}
 HLE_FUNC(_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb, void, oe_SetOpModeNotif, (bool)) {}

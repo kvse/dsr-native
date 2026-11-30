@@ -1395,15 +1395,15 @@ final class Strings {
                 "將轉換為 ETC2 或 ASTC 的紋理儲存到 DSRNative/cache，之後再次進入同一區域時略過轉換（載入時卡頓更短）。僅在不支援 BC 紋理的 GPU 上使用。");
         put("adapt_t", "Adaptive output", null, null, null, "Salida adaptativa");
         put("adapt_n",
-                "Under sustained GPU load (90 frames) the presentation resolution drops to the minimum below and FXAA / FSR and the sharp HUD are skipped; it goes back after 360 frames of headroom. The 3D render scale stays as chosen.",
+                "Changes the output resolution (the HUD, text and FXAA / FSR image) while you play: it goes down step by step under sustained GPU load and back up when there is headroom; below the last step FXAA / FSR and the sharp HUD are skipped. Needs sharp HUD, FXAA or FSR. The 3D render scale stays as chosen.",
                 null, null, null,
-                "Con carga sostenida de la GPU (90 fotogramas) la resolución de presentación baja al mínimo de abajo y se omiten FXAA / FSR y el HUD nítido; vuelve tras 360 fotogramas con margen. La escala de render 3D no cambia.");
+                "Cambia la resolución de salida (HUD, texto e imagen de FXAA / FSR) mientras juegas: baja por pasos con carga sostenida de la GPU y vuelve a subir cuando hay margen; por debajo del último paso se omiten FXAA / FSR y el HUD nítido. Necesita HUD nítido, FXAA o FSR. La escala de render 3D no cambia.");
         put("adaptmin_t", "Adaptive output: minimum", null, null, null, "Salida adaptativa: mínimo");
-        put("adaptmin_n", "Presentation resolution under GPU load, as a share of the frame size.", null, null, null,
-                "Resolución de presentación bajo carga de la GPU, como porcentaje del tamaño del fotograma.");
+        put("adaptmin_n", "Lowest output resolution, as a share of the full one (never below the game's render size).", null, null, null,
+                "Resolución de salida más baja, como porcentaje de la completa (nunca por debajo del tamaño de render del juego).");
         put("adaptmax_t", "Adaptive output: maximum", null, null, null, "Salida adaptativa: máximo");
-        put("adaptmax_n", "Presentation resolution when the GPU has headroom (100% = no reduction).", null, null, null,
-                "Resolución de presentación cuando la GPU tiene margen (100% = sin reducción).");
+        put("adaptmax_n", "Output resolution when the GPU has headroom (100% = the full one).", null, null, null,
+                "Resolución de salida cuando la GPU tiene margen (100% = la completa).");
         put("geo_t",
                 "Geometry cache",
                 "Cache de géométrie",
