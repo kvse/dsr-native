@@ -136,6 +136,8 @@ If the app crashes before you can open the menu, the logs are in the `logs` fold
 
 Fork this repo and push to it. Every push runs `.github/workflows/build.yml`, which builds the APK and runs the tests on x86-64 and arm64. Download the APK from the run page under *Artifacts* → `dsr-native-apk-<commit>`. You can also start a build by hand from the *Actions* tab (*Build* → *Run workflow*).
 
+**Stable release APKs:** Before publishing a GitHub release, run *Build* manually on the exact commit to release and enter its planned tag (e.g. `v0.8.1`) in `release_version`. Download the verified `dsr-native-apk-<commit>-v0.8.1` artifact and attach that APK to the matching release. A push of a stable version tag also builds a matching APK. Do not attach the ordinary CI artifact to a release: it retains the run-number version. The build checks the actual APK's package, version name and fixed version code before uploading it; no signing or install compatibility settings change.
+
 Do not commit game files. The repo only contains source code, and `.gitignore` blocks game data.
 
 ### Android Studio

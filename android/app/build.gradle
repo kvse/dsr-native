@@ -2,6 +2,13 @@ plugins {
     id 'com.android.application'
 }
 
+// Stable release packages use an explicit version matching the GitHub tag (without v).
+// Normal CI and local builds retain their run-number version.
+def releaseVersion = providers.gradleProperty('releaseVersion').orNull
+if (releaseVersion != null && !(releaseVersion ==~ /[0-9]+\.[0-9]+\.[0-9]+/)) {
+    throw new GradleException("releaseVersion must be a stable version (e.g. 0.8.1)")
+}
+
 android {
     namespace 'com.dsrnative.app'
     compileSdk 34
@@ -15,9 +22,9 @@ android {
         // One fixed versionCode for every build, so any build installs over any other, older ones included
         // (Android refuses a lower versionCode: "package appears to be invalid"). Builds up to CI run 389 used the
         // run number; 1000 is above all of those (and forks' run numbers), so they also install over it as upgrades.
-        // Builds are told apart by versionName (the CI run number).
+        // Builds are told apart by versionName (release version or CI run number).
         versionCode 1000
-        versionName "0.1.${System.getenv('GITHUB_RUN_NUMBER') ?: '0'}"
+        versionName (releaseVersion ?: "0.1.${System.getenv('GITHUB_RUN_NUMBER') ?: '0'}")
         ndk {
             abiFilters 'arm64-v8a'
         }

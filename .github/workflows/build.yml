@@ -4,6 +4,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_version:
+        description: 'Stable release tag (e.g. v0.8.1); leave blank for a normal CI build'
+        required: false
+        type: string
 
 jobs:
   # Debug APK for arm64-v8a phones. Download it from the run's "Artifacts" section.
@@ -11,6 +16,36 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+
+      - name: Resolve APK version
+        id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.release_version }}
+        run: |
+          set -euo pipefail
+          requested="$REQUESTED_VERSION"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            if [[ -n "$requested" && "${requested#v}" != "${GITHUB_REF_NAME#v}" ]]; then
+              echo "Requested release version does not match the checked-out tag" >&2
+              exit 1
+            fi
+            requested="$GITHUB_REF_NAME"
+          elif [[ "$GITHUB_REF_TYPE" == tag && -n "$requested" ]]; then
+            echo "A stable release cannot be built from a non-stable tag" >&2
+            exit 1
+          fi
+          if [[ -n "$requested" ]]; then
+            if [[ ! "$requested" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Expected a stable release version such as v0.8.1" >&2
+              exit 1
+            fi
+            version="${requested#v}"
+            echo "release=$version" >> "$GITHUB_OUTPUT"
+            echo "artifact_suffix=-v$version" >> "$GITHUB_OUTPUT"
+          else
+            version="0.1.$GITHUB_RUN_NUMBER"
+          fi
+          echo "expected=$version" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-java@v5
         with:
@@ -31,7 +66,28 @@ jobs:
 
       - name: Build APK
         working-directory: android
-        run: gradle assembleDebug --no-daemon --stacktrace
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.release }}
+        run: |
+          args=()
+          if [[ -n "$RELEASE_VERSION" ]]; then
+            args+=("-PreleaseVersion=$RELEASE_VERSION")
+          fi
+          gradle assembleDebug --no-daemon --stacktrace "${args[@]}"
+
+      - name: Verify APK package and version
+        env:
+          EXPECTED_VERSION: ${{ steps.version.outputs.expected }}
+        run: |
+          set -euo pipefail
+          apk=(android/app/build/outputs/apk/debug/*.apk)
+          [[ "${#apk[@]}" == 1 && -f "${apk[0]}" ]]
+          badging=$("$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "${apk[0]}")
+          package=$(grep '^package:' <<< "$badging")
+          echo "$package"
+          [[ "$package" == *"name='com.dsrnative.app'"* ]]
+          [[ "$package" == *"versionCode='1000'"* ]]
+          [[ "$package" == *"versionName='$EXPECTED_VERSION'"* ]]
 
       - name: Show APK signature
         run: $ANDROID_HOME/build-tools/34.0.0/apksigner verify --print-certs android/app/build/outputs/apk/debug/*.apk
@@ -41,7 +97,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dsr-native-apk-${{ github.sha }}
+          name: dsr-native-apk-${{ github.sha }}${{ steps.version.outputs.artifact_suffix }}
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
