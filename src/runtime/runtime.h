@@ -56,6 +56,7 @@ struct RuntimeConfig {
     // present-side pace, nothing tied to the screen's refreshes.
     bool mailbox_pacing = true;
     bool mailbox_smoothing = true;  // Test branch: 0 restores Phase 2 corrections with the same timing logs.
+    bool mailbox_balance = true;  // 0 keeps the 049c1ee Mailbox timing target and early-frame response.
     // split_submit: a frame's command list goes to the GPU in up to three parts, at render pass ends, so the GPU starts
     // drawing while the rest is still being translated (vk_backend.cpp, MaybeSplitSubmit); 0 = one submission,
     // 1 = always, 2 = automatic (default): only while the GPU waits for the CPU and submissions are cheap.

@@ -2723,7 +2723,20 @@ private:
             gpu_swing_ = up > gpu_swing_ ? gpu_swing_ + 0.3 * (up - gpu_swing_) : gpu_swing_ + 0.01 * (up - gpu_swing_);
         }
         // Held frames (a frame on screen for `span` refreshes): the middle of the time they may be ready in.
-        const double aim = pinned ? 0.5 * span * rd : 0.5 * rd + std::min(0.1 * rd, 1.5 * gpu_swing_);
+        const auto& cfg = dsr::GetRuntime().config;
+        const bool smooth = !pinned && !fifo_hold_ && cfg.mailbox_smoothing &&
+                            std::abs(rd * dsr::FrameRateNow() - 1000.0) <= 30.0;
+        const auto now = SteadyNs();
+        if (!smooth || now - display_fed_at_ > 300'000'000) feedback_ = {};
+        const double boost = std::min(0.1 * rd, 1.5 * gpu_swing_);
+        const bool balance = smooth && cfg.mailbox_balance;
+        const double trim = balance ? feedback_.Trim(rd, boost, margin, early) : 0.0;
+        const double aim = pinned ? 0.5 * span * rd : 0.5 * rd + boost - trim;
+        if (balance) {
+            balance_samples_++;
+            if (trim > 0) trim_us_ += uint64_t(trim * 1000);
+            if (early) neutral_early_++;
+        }
         aim_sum_us_ += uint64_t(aim * 1000);
         // Held frames do not steer the frame limiter. A held frame waits for its refresh on purpose, so its margin
         // read "early" and the phase kept moving later (to 33 ms, then wrapping), each move shifting when frames
@@ -2742,12 +2755,9 @@ private:
         // Slack as the limiter takes it (positive: earlier than its aim; it settles at kPacingSlackMs = 1.5, which
         // this cancels): margin over the aim = early, start later; under = late, start earlier.
         // Only change one-frame-per-refresh Mailbox. Leave divided rates and FIFO holds alone.
-        const bool one_to_one = !fifo_hold_ && std::abs(rd * dsr::FrameRateNow() - 1000.0) <= 30.0;
-        if (one_to_one && dsr::GetRuntime().config.mailbox_smoothing) {
-            const auto now = SteadyNs();
-            if (now - display_fed_at_ > 300'000'000) feedback_ = {};
+        if (smooth) {
             display_fed_at_ = now;
-            const auto step = feedback_.Update(rd, aim, margin, early);
+            const auto step = feedback_.Update(rd, aim, margin, early, balance);
             dsr::ReportPresentSlack(1.5 + step.error_ms);
             if (early) early_n_++;
             if (step.suppressed) suppressed_n_++;
@@ -2759,7 +2769,6 @@ private:
             }
             return;
         }
-        feedback_ = {};
         dsr::ReportPresentSlack(1.5 + (margin - aim));
         display_fed_at_ = SteadyNs();
         // Within a fifth of a refresh of either edge: the phase moves 3 ms at once instead of easing over a dozen
@@ -2974,6 +2983,7 @@ private:
     }
     int margin_cooldown_ = 0;
     MailboxFeedback feedback_;
+    std::atomic<uint64_t> balance_samples_{0}, trim_us_{0}, neutral_early_{0};
     std::atomic<uint64_t> age_n_{0}, age_us_{0};
     std::atomic<uint64_t> advance_n_{0}, delay_n_{0}, suppressed_n_{0};
     double gpu_typ_ = 0, gpu_swing_ = 0;  // typical GPU time of a frame, and how far above it frames go (ms)
@@ -10517,6 +10527,12 @@ private:
                          age_us / (1000.0 * samples), (unsigned long long)samples);
                 const auto advances = advance_n_.exchange(0), delays = delay_n_.exchange(0),
                            suppressed = suppressed_n_.exchange(0);
+                const auto balanced = balance_samples_.exchange(0), trim = trim_us_.exchange(0),
+                           neutral = neutral_early_.exchange(0);
+                if (balanced)
+                    LOGI(kTag, "mailbox balance: %llu reports, %.3f ms average lead reduction, "
+                         "%llu early reports left neutral", (unsigned long long)balanced,
+                         trim / (1000.0 * balanced), (unsigned long long)neutral);
                 if (advances || delays || suppressed)
                     LOGI(kTag, "mailbox corrections: %llu earlier, %llu later, %llu suppressed during cooldown",
                          (unsigned long long)advances, (unsigned long long)delays, (unsigned long long)suppressed);

@@ -1059,6 +1059,31 @@ static void TestFlatMapSweep() {
     CHECK(m.size() == 1 && m.Find(1) && *m.Find(1) == 10);
 }
 
+static void TestMailboxBalance() {
+    dsr::hle::nvn::MailboxFeedback f;
+    // A tiny margin against an earlier refresh must not pull another frame forward.
+    CHECK(f.Trim(16, 1.6, 0.5, true) == 0);
+    auto s = f.Update(16, 9.6, 0.5, true, true);
+    CHECK(!s.error_ms && !s.correction_ms && !f.cooldown);
+    CHECK(f.Trim(16, 1.6, 9, false) > 0.6);
+    // Near misses on ordinary reports still advance the limiter and release the trim.
+    const double before = f.Trim(16, 1.6, 1, false);
+    s = f.Update(16, 9.6 - before, 1, false, true);
+    CHECK(s.correction_ms < 0 && f.cooldown == 3);
+    CHECK(f.Trim(16, 1.6, 9, false) < before * 0.5);
+    s = f.Update(16, 9, 1, true, true);
+    CHECK(!s.error_ms && !s.correction_ms && f.cooldown == 2);
+    for (int i = 0; i < 50; ++i) f.Trim(16, 1.6, 14, false);
+    CHECK(f.Trim(16, 1.6, 14, false) == 16 * 0.08);
+    CHECK(f.Trim(16, 0.25, 14, false) == 0.25);
+    CHECK(f.Trim(16, 0, 14, false) == 0);
+    for (int i = 0; i < 600; ++i) f.Trim(16, 1.6, 9, false);
+    CHECK(f.Trim(16, 1.6, 9, false) < 0.01);
+    f = {};
+    CHECK(f.Trim(16, 1.6, 9, false) == 0);
+    CHECK(f.Update(16, 9, 1, true, false).correction_ms < 0);
+}
+
 static void TestMailboxFeedback() {
     dsr::hle::nvn::MailboxFeedback f;
     auto s = f.Update(16.7, 9, 10, false);
@@ -1802,6 +1827,7 @@ int main() {
         {"guest_range_after_destroy", TestGuestRangeAfterDestroy},
         {"guest_range_collisions", TestGuestRangeCollisions},
         {"mailbox_feedback", TestMailboxFeedback},
+        {"mailbox_balance", TestMailboxBalance},
         {"bc_decode_rows", TestBcDecodeRows},
         {"tex_disk_cache", TestTexDiskCache},
         {"cheats", TestCheats},
