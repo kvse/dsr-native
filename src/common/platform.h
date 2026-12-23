@@ -27,6 +27,10 @@ bool TakeText(bool* ok, std::u16string* text);
 using ShowNoticeFn = void (*)(const char* text);
 void SetShowNotice(ShowNoticeFn fn);
 void ShowNotice(const char* text);
+#if defined(__ANDROID__)
+// Caller owns the returned APK descriptor. Only the specified byte range is the movie.
+int OpenMovieFallback(int64_t* offset, int64_t* length);
+#endif
 // Achievements: the game asked for achievement `index` (0..40). The app records it and shows its notification the
 // first time. Returns 1 when it was unlocked now, 0 when it already was, -1 when there is no app to record it,
 // -2 when trophies are turned off.

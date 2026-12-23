@@ -38,6 +38,7 @@
 #include "common/log.h"
 #include "common/platform.h"
 #include "hle/fs.h"
+#include "hle/movie_source.h"
 #include "hle/os/heap.h"
 #include "hle/os/os.h"
 #include "hle/registry.h"
@@ -182,50 +183,82 @@ void ExDtorDelete(void* self) {
     ExDtor(self);
     FreeGuestObject(self);
 }
-int ExSetDataSourcePath(void* self, const char* path) {
-    std::string host;
-    if (!path || !dsr::hle::fs::ResolveGuestPath(path, &host)) {
-        LOGW(kTag, "Extractor::SetDataSource: cannot resolve %s", path ? path : "(null)");
-        return kFail;
+#if defined(__ANDROID__)
+bool AttachMovie(void* self, const char* path, int fd, int64_t offset, int64_t length) {
+    // Keep failed probes isolated. A failed MediaExtractor cannot be reused for the fallback.
+    auto candidate = std::make_unique<Extractor>();
+    candidate->ex = AMediaExtractor_new();
+    if (!candidate->ex) return false;
+    const media_status_t r = AMediaExtractor_setDataSourceFd(candidate->ex, fd, offset, length);
+    if (r != AMEDIA_OK) {
+        LOGW(kTag, "Extractor::SetDataSource(%s): media error %d", path, int(r));
+        return false;
     }
-    Extractor* e = Ex(self);
-    e->fd = open(host.c_str(), O_RDONLY | O_CLOEXEC);
-    if (e->fd < 0) {
-        LOGW(kTag, "Extractor::SetDataSource: cannot open %s", host.c_str());
-        static std::atomic<bool> told{false};
-        if (!told.exchange(true)) {
-            static char msg[200];
-            snprintf(msg, sizeof msg, "Game file missing: %s. Your game files are incomplete; copy them again.",
-                     path);
+    const size_t count = AMediaExtractor_getTrackCount(candidate->ex);
+    for (size_t i = 0; i < count; i++) {
+        AMediaFormat* f = AMediaExtractor_getTrackFormat(candidate->ex, i);
+        const char* mime = nullptr;
+        int kind = 0;
+        if (f && AMediaFormat_getString(f, AMEDIAFORMAT_KEY_MIME, &mime) && mime)
+            kind = strncmp(mime, "video/", 6) == 0 ? 1 : strncmp(mime, "audio/", 6) == 0 ? 2 : 0;
+        candidate->track_kind.push_back(kind);
+        if (f) AMediaFormat_delete(f);
+    }
+    const auto& kinds = candidate->track_kind;
+    if (std::find(kinds.begin(), kinds.end(), 1) == kinds.end()) {
+        LOGW(kTag, "Extractor::SetDataSource(%s): no video track", path);
+        return false;
+    }
+    candidate->fd = fd;
+    delete Ex(self);
+    ImplOf<Extractor>(self) = candidate.release();
+    return true;
+}
+#endif
+
+int ExSetDataSourcePath(void* self, const char* path) {
+    if (!path || !*path) return kFail;
+    std::string host;
+    const bool resolved = dsr::hle::fs::ResolveGuestPath(path, &host);
+    if (!resolved) LOGW(kTag, "Extractor::SetDataSource: cannot resolve %s", path);
+#if defined(__ANDROID__)
+    using dsr::hle::movie::Source;
+    const auto result = dsr::hle::movie::OpenSource(resolved ? host.c_str() : nullptr,
+        dsr::platform::OpenMovieFallback, [&](int fd, int64_t offset, int64_t length) {
+            return AttachMovie(self, path, fd, offset, length);
+        });
+    if (result != Source::Original) {
+        const bool skipped = result == Source::Fallback;
+        LOGW(kTag, "%s: %s", path, skipped ? "using short fallback clip" : "movie fallback failed");
+        // The title movie can loop. Avoid repeating the same notice on each loop.
+        static std::mutex mutex;
+        static std::string last;
+        bool notify;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            notify = last != path;
+            last = path;
+        }
+        if (notify) {
+            char msg[256];
+            snprintf(msg, sizeof msg, "%s %s. Check your game files.",
+                     skipped ? "Skipping unavailable movie" : "Could not play movie", path);
             dsr::platform::ShowNotice(msg);
         }
-        return kFail;
+        if (!skipped) return kFail;
     }
-#if defined(__ANDROID__)
-    struct stat st;
-    fstat(e->fd, &st);
-    e->ex = AMediaExtractor_new();
-    media_status_t r = AMediaExtractor_setDataSourceFd(e->ex, e->fd, 0, st.st_size);
-    LOGI(kTag, "Extractor::SetDataSource(%s): %s, %zu tracks", path, r == AMEDIA_OK ? "ok" : "FAILED",
-         r == AMEDIA_OK ? AMediaExtractor_getTrackCount(e->ex) : size_t(0));
-    if (r == AMEDIA_OK)
-        for (size_t i = 0; i < AMediaExtractor_getTrackCount(e->ex); i++) {
-            AMediaFormat* f = AMediaExtractor_getTrackFormat(e->ex, i);
-            const char* mime = nullptr;
-            int kind = 0;
-            if (f && AMediaFormat_getString(f, AMEDIAFORMAT_KEY_MIME, &mime) && mime)
-                kind = strncmp(mime, "video/", 6) == 0 ? 1 : strncmp(mime, "audio/", 6) == 0 ? 2 : 0;
-            e->track_kind.push_back(kind);
-            if (f) AMediaFormat_delete(f);
-        }
-    // Diagnostics (what a video frame shows): only with automatic captures on (it ran at every video, every start).
-    if (r == AMEDIA_OK && dsr::GetRuntime().config.auto_capture && dsr::GetRuntime().config.detailed_logs)
+    LOGI(kTag, "Extractor::SetDataSource(%s): ok, %zu tracks", path, Ex(self)->track_kind.size());
+    if (dsr::GetRuntime().config.auto_capture && dsr::GetRuntime().config.detailed_logs)
         dsr::hle::nvn::GetBackend().RequestCapture(8);
-    return r == AMEDIA_OK ? kOk : kFail;
 #else
+    if (!resolved) return kFail;
+    const int fd = open(host.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return kFail;
+    if (Ex(self)->fd >= 0) close(Ex(self)->fd);
+    Ex(self)->fd = fd;
     LOGI(kTag, "Extractor::SetDataSource(%s): no media backend on this host (0 tracks)", path);
-    return kOk;
 #endif
+    return kOk;
 }
 int ExSetDataSourceMem(void*, const void*, int) {
     LOGW(kTag, "Extractor::SetDataSource(memory) not supported");

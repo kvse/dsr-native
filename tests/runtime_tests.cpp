@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "arch/arch.h"
+#include "hle/movie_source.h"
 #include "hle/nvn.h"
 #include "hle/nvn/backend.h"
 #include "hle/nvn/state.h"
@@ -1556,9 +1557,54 @@ static void TestAreaBackground() {
     CHECK(Scene(999, 0, 0, 0, false, false) == 0);
 }
 
+static void TestMovieSource() {
+    using namespace dsr::hle::movie;
+    char path[] = "/tmp/dsr_movieXXXXXX";
+    const int file = mkstemp(path);
+    CHECK(file >= 0);
+    if (file < 0) return;
+    int attempts = 0, opened = 0;
+    bool reject = false;
+    auto fallback = [&](int64_t* offset, int64_t* length) {
+        ++opened;
+        *offset = 1234;  // an uncompressed asset inside an APK
+        *length = 567;
+        return dup(file);
+    };
+    auto attach = [&](int fd, int64_t offset, int64_t length) {
+        ++attempts;
+        CHECK(fcntl(fd, F_GETFD) >= 0);
+        CHECK((offset == 0 && length == 3) || (offset == 1234 && length == 567));
+        if (reject && !offset) return false;
+        close(fd);  // ownership transferred
+        return true;
+    };
+    CHECK(OpenSource(path, fallback, attach) == Source::Fallback);  // empty
+    CHECK(write(file, "mp4", 3) == 3);
+    CHECK(OpenSource(path, fallback, attach) == Source::Original);
+    CHECK(attempts == 2 && opened == 1);
+    reject = true;
+    CHECK(OpenSource(path, fallback, attach) == Source::Fallback);  // extractor rejected original
+    CHECK(attempts == 4 && opened == 2);
+    unlink(path);
+    CHECK(OpenSource(path, fallback, attach) == Source::Fallback);  // missing
+    CHECK(OpenSource(nullptr, fallback, attach) == Source::Fallback);  // unresolved mount
+    CHECK(attempts == 6 && opened == 4);
+    int rejected_fd = -1;
+    CHECK(OpenSource(path, fallback, [&](int fd, int64_t, int64_t) {
+        rejected_fd = fd;
+        return false;
+    }) == Source::Failed);
+    CHECK(opened == 5 && rejected_fd >= 0 && fcntl(rejected_fd, F_GETFD) == -1 && errno == EBADF);
+    CHECK(OpenSource(path, [](int64_t*, int64_t*) { return -1; }, attach) == Source::Failed);
+    CHECK(attempts == 6);
+    close(file);
+}
+
 int main() {
     struct T { const char* name; void (*fn)(); } tests[] = {
         {"area_background", TestAreaBackground},
+        {"movie_source", TestMovieSource},
         {"lz4", TestLz4},
         {"shader_disk_cache", TestShaderDiskCache},
         {"sha256", TestSha256},

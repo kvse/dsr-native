@@ -11,5 +11,7 @@ android/.idea/
 *.bdt
 *.bhd5
 *.mp4
+# Generated black/silent clip for unavailable movies. No game data.
+!android/app/src/main/assets/movie_skip.mp4
 exefs/
 game/

@@ -2586,6 +2586,20 @@ void OnCmd(android_app* app, int32_t cmd) {
 }
 }  // namespace
 
+// Generated from black frames and silence, without any game files:
+// ffmpeg -f lavfi -i color=black:size=1920x1080:rate=30 -f lavfi -i anullsrc=r=48000:cl=stereo
+//   -t 0.6 -c:v libopenh264 -b:v 300k -pix_fmt yuv420p -c:a aac -b:a 64k -movflags +faststart movie_skip.mp4
+int dsr::platform::OpenMovieFallback(int64_t* offset, int64_t* length) {
+    AAsset* asset = g_assets ? AAssetManager_open(g_assets, "movie_skip.mp4", AASSET_MODE_RANDOM) : nullptr;
+    if (!asset) return -1;
+    off64_t start = 0, size = 0;
+    const int fd = AAsset_openFileDescriptor64(asset, &start, &size);
+    AAsset_close(asset);
+    *offset = start;
+    *length = size;
+    return fd;
+}
+
 void android_main(android_app* app) {
     dsr::SetLogLevel(dsr::LogLevel::Debug);
     SetupLogFile(app);

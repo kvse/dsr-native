@@ -89,6 +89,15 @@ jobs:
           [[ "$package" == *"versionCode='1000'"* ]]
           [[ "$package" == *"versionName='$EXPECTED_VERSION'"* ]]
 
+      - name: Check that the movie fallback is seekable in the APK
+        run: |
+          python3 - android/app/build/outputs/apk/debug/*.apk <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              clip = apk.getinfo('assets/movie_skip.mp4')
+              assert clip.compress_type == zipfile.ZIP_STORED and clip.file_size > 0
+          PY
+
       - name: Show APK signature
         run: $ANDROID_HOME/build-tools/34.0.0/apksigner verify --print-certs android/app/build/outputs/apk/debug/*.apk
 
