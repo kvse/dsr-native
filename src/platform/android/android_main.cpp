@@ -791,6 +791,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 cfg->target_fps = cfg->dynamic_fps || cfg->unlocked_fps ? 60 : std::clamp(v, 30, 60);
             } else if (!strcmp(key, "min_fps")) cfg->min_fps = std::clamp(v, 15, 30);
             else if (!strcmp(key, "async_pipelines")) cfg->async_pipelines = v != 0;
+            else if (!strcmp(key, "async_draw_guard")) cfg->async_draw_guard = std::clamp(v, -1, 1);
             else if (!strcmp(key, "auto_capture")) cfg->auto_capture = v != 0;
             else if (!strcmp(key, "detailed_logs")) cfg->detailed_logs = v != 0;
             else if (!strcmp(key, "profile")) cfg->profile = v != 0;

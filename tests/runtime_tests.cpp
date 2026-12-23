@@ -16,6 +16,7 @@
 
 #include "arch/arch.h"
 #include "hle/movie_source.h"
+#include "hle/nvn/async_draw_guard.h"
 #include "hle/nvn.h"
 #include "hle/nvn/backend.h"
 #include "hle/nvn/state.h"
@@ -1601,10 +1602,50 @@ static void TestMovieSource() {
     close(file);
 }
 
+static void TestAsyncDrawGuard() {
+    using namespace dsr::hle::nvn;
+    constexpr auto gpu = "Adreno (TM) 810";
+    constexpr uint32_t driver = 0x8032004a;
+    CHECK(UseAsyncDrawGuard(-1, true, false, gpu, driver));
+    CHECK(!UseAsyncDrawGuard(-1, true, false, "Adreno (TM) 740", driver));  // Thor
+    CHECK(!UseAsyncDrawGuard(-1, true, false, "Adreno (TM) 660", driver));
+    CHECK(!UseAsyncDrawGuard(-1, true, false, gpu, driver + 1));
+    CHECK(!UseAsyncDrawGuard(-1, true, true, gpu, driver));  // custom driver
+    CHECK(!UseAsyncDrawGuard(0, true, false, gpu, driver));
+    CHECK(!UseAsyncDrawGuard(1, false, false, gpu, driver));
+    CHECK(UseAsyncDrawGuard(1, true, false, gpu, driver + 1));
+
+    CHECK(ProtectColourDraw(false, true, false, true, false, false, 4));
+    CHECK(ProtectColourDraw(true, true, false, false, false, false, 8));
+    CHECK(!ProtectColourDraw(false, true, true, true, false, false, 4));  // blended
+    CHECK(!ProtectColourDraw(false, false, false, true, true, false, 2));  // depth only
+    CHECK(!ProtectColourDraw(false, true, false, true, false, true, 4));  // stencil
+    CHECK(!ProtectColourDraw(false, true, false, true, false, false, 8));
+
+    using Us = AsyncDrawBudget::Us;
+    AsyncDrawBudget b;
+    Us t{0}, ready_at{1400};
+    auto ready = [&] { return t >= ready_at; };
+    auto now = [&] { return t; };
+    auto sleep = [&](Us us) { t += us; };
+    CHECK(!b.Wait(1, Us{1000}, ready, now, sleep));
+    CHECK(b.Wait(1, AsyncDrawBudget::kRetry, ready, now, sleep));
+    CHECK(t == Us{1400});
+    ready_at = Us{10000};
+    CHECK(!b.Wait(1, Us{2500}, ready, now, sleep));
+    CHECK(t == AsyncDrawBudget::kFrame && b.exhausted == 1);
+    CHECK(!b.Wait(1, AsyncDrawBudget::kRetry, ready, now, sleep));
+    CHECK(b.Wait(1, Us{1000}, [] { return true; }, now, sleep));  // ready despite no budget
+    CHECK(t == AsyncDrawBudget::kFrame);
+    CHECK(!b.Wait(2, Us{1000}, ready, now, [&](Us us) { t += us + Us{4000}; }));
+    CHECK(b.exhausted == 2 && b.peak == Us{4100} && b.spent == Us{7600});
+}
+
 int main() {
     struct T { const char* name; void (*fn)(); } tests[] = {
         {"area_background", TestAreaBackground},
         {"movie_source", TestMovieSource},
+        {"async_draw_guard", TestAsyncDrawGuard},
         {"lz4", TestLz4},
         {"shader_disk_cache", TestShaderDiskCache},
         {"sha256", TestSha256},

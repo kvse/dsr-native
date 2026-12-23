@@ -32,6 +32,7 @@ struct RuntimeConfig {
     bool unlocked_fps = false;
     int display_hz = 60;          // the screen's highest refresh rate at its resolution (from the activity)
     bool async_pipelines = true;  // compile new GPU pipelines off the render thread (no hitch; the draw waits a frame)
+    int async_draw_guard = -1;  // -1: #173 system driver only, 0: original waits, 1: force bounded waits
     // pipeline_preload: pipelines used in earlier sessions (cache folder, vk_preload_<driver>.bin) are built in the
     // background from the first frames, so areas seen before do not skip draws while theirs compile. 0 = off.
     bool pipeline_preload = true;

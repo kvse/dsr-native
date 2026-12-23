@@ -52,6 +52,7 @@
 #include "common/profiler.h"
 #include "common/platform.h"
 #include "hle/nvn/backend.h"
+#include "hle/nvn/async_draw_guard.h"
 #include "hle/nvn/bc_decode.h"
 #include "hle/nvn/astc_encode.h"
 #include "hle/nvn/postfx_spv.h"
@@ -3180,6 +3181,10 @@ private:
         LOGI(kTag, "GPU: %s, Vulkan %u.%u.%u, driver 0x%x (%u.%u)", props_.deviceName, VK_VERSION_MAJOR(props_.apiVersion),
              VK_VERSION_MINOR(props_.apiVersion), VK_VERSION_PATCH(props_.apiVersion), props_.driverVersion,
              VK_VERSION_MAJOR(props_.driverVersion), VK_VERSION_MINOR(props_.driverVersion));
+        const auto& config = dsr::GetRuntime().config;
+        guard_draws_ = UseAsyncDrawGuard(config.async_draw_guard, config.async_pipelines, g_custom_driver,
+                                         props_.deviceName, props_.driverVersion);
+        if (guard_draws_) LOGI(kTag, "async draw guard on: 3500 us per frame, 750 us per retry");
         // Adreno (OnePlus 6T, Adreno 630, 2026-12-08): skip_hidden cost about 2.5 ms of GPU time a frame (its checks;
         // the depth-only pass took 8-14 ms with them, 2-5 ms without) and left almost nothing out while moving;
         // skip_prepass saved 1-2 ms at most (the colour pass then shades the overdraw the pre-pass rejected). Both are
@@ -7047,6 +7052,29 @@ private:
     // ======================================================================================================
     // shaders, layouts, pipelines
     // ======================================================================================================
+    bool guard_draws_ = false;
+    AsyncDrawBudget budget_;
+
+    bool ImportantColourDraw() const {
+        return st_.program[1] && ProtectColourDraw(st_.program[1]->hash == kToneMapShaderHash,
+            st_.num_rt > 0 && (st_.channel.mask & 0xf), st_.color.blend_enable != 0, st_.depth.depth_test,
+            st_.depth.depth_write, st_.depth.stencil_test, st_.depth.depth_func);
+    }
+    template <typename Ready>
+    bool GuardWait(AsyncDrawBudget::Us limit, Ready ready) {
+        return budget_.Wait(present_count_, limit, ready, [] { return std::chrono::steady_clock::now(); },
+                            [](auto us) { std::this_thread::sleep_for(us); });
+    }
+    void InitialWait(const std::atomic<bool>& done, int us) {
+        if (guard_draws_) {
+            GuardWait(AsyncDrawBudget::Us{us}, [&] { return done.load(std::memory_order_acquire); });
+            return;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(us);
+        while (!done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+
     // The Vulkan shader for a game shader and translation options. Translated shaders are kept on disk
     // (shader::DiskCache): from the second session on they are loaded instead of translated. A new one is
     // translated on the render thread, or with `async` (async_pipelines) on a pipeline compiler thread: the
@@ -7095,9 +7123,7 @@ private:
             compile_cv_.notify_one();
             s.job = job;
             // A short one is used this frame.
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(1000);
-            while (!job->done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            InitialWait(job->done, 1000);
             if (!job->done.load(std::memory_order_acquire)) {
                 shaders_async_++;
                 return &s;
@@ -7644,11 +7670,23 @@ private:
                     one_shot = true;
             if (!one_shot && st_.num_rt == 0 && st_.rts.size() > 0)
                 if (Image* img = GetImage(st_.rts[0], false); img && img->attached_list + 2 < list_counter_) one_shot = true;
-            if (!one_shot) {
+            if (one_shot) {
+                shader_waits_++;
+            } else if (guard_draws_ && ImportantColourDraw()) {
+                // Share one deadline across both stages. Only finish jobs once both are ready.
+                if (!GuardWait(AsyncDrawBudget::kRetry, [&] {
+                        return (!vs->job || vs->job->done.load(std::memory_order_acquire)) &&
+                               (!fs->job || fs->job->done.load(std::memory_order_acquire));
+                    })) {
+                    ++budget_.shader_misses;
+                    ++shader_skips_;
+                    return;
+                }
+                ++budget_.shader_rescues;
+            } else {
                 shader_skips_++;
                 return;
             }
-            shader_waits_++;
             if (vs->job) WaitShader(*st_.program[0], *vs);
             if (st_.program[1] && fs->job) WaitShader(*st_.program[1], *fs);
         }
@@ -8413,7 +8451,7 @@ private:
         st_.depth.depth_test = saved_depth_test;
         st_.color.blend_enable = saved_blend_enable;
         st_.channel.mask = saved_mask;
-        if (!pipeline && pipeline_pending_) pipeline = WaitForOneShot(colors, depth);
+        if (!pipeline && pipeline_pending_) pipeline = WaitForPendingDraw(colors, depth);
         if (!pipeline) {
             if (pipeline_pending_) return;  // compiling in the background: drawn once it is ready
             return Skip("pipeline creation failed");
@@ -9137,17 +9175,25 @@ private:
     // (it appears a frame or two later), not for something drawn once into a texture the game keeps (the player's
     // face is drawn into its texture when a character loads: skipped, the texture kept garbage). A draw into a
     // target that was not drawn into in the last 2 lists waits for its pipeline.
-    VkPipeline WaitForOneShot(const std::vector<Image*>& colors, const Image* depth) {
+    VkPipeline WaitForPendingDraw(const std::vector<Image*>& colors, const Image* depth) {
         bool one_shot = false;
         for (const Image* c : colors)
             if (c && c->attached_list + 2 < list_counter_) one_shot = true;
         if (colors.empty() && depth && depth->attached_list + 2 < list_counter_) one_shot = true;
-        if (!one_shot) return VK_NULL_HANDLE;
+        if (!one_shot && !(guard_draws_ && ImportantColourDraw())) return VK_NULL_HANDLE;
         auto it = compiling_.find(pending_key_);
         if (it == compiling_.end()) return VK_NULL_HANDLE;
         const std::shared_ptr<PipelineJob> job = it->second.second;
-        while (!job->done.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::microseconds(200));
-        one_shot_waits_++;
+        if (one_shot) {
+            while (!job->done.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::microseconds(200));
+            one_shot_waits_++;
+        } else {
+            if (!GuardWait(AsyncDrawBudget::kRetry, [&] { return job->done.load(std::memory_order_acquire); })) {
+                ++budget_.pipeline_misses;
+                return VK_NULL_HANDLE;
+            }
+            ++budget_.pipeline_rescues;
+        }
         pipeline_pending_ = false;
         return FinishCompile(pending_key_, it->second);
     }
@@ -9628,9 +9674,7 @@ private:
             auto& entry = compiling_[fk.h];
             entry = {std::move(key), job};
             if (preloading_) return VK_NULL_HANDLE;  // taken in by FinishCompile when a draw asks for it
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(2500);
-            while (!job->done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            InitialWait(job->done, 2500);
             pipeline = FinishCompile(fk.h, entry);
             if (!pipeline) {
                 pipeline_waits_++;
@@ -10744,6 +10788,14 @@ private:
         game_new_pipelines_ = 0;
         FlushPreload();
         SaveShaderCache();
+        if (guard_draws_) {
+            auto& b = budget_;
+            LOGI(kTag, "async draw guard: shaders ready on retry %u, missed %u; pipelines ready on retry %u, "
+                 "missed %u; optional waits %.2f ms total, %.2f ms peak per frame, %u frames exhausted budget",
+                 b.shader_rescues, b.shader_misses, b.pipeline_rescues, b.pipeline_misses,
+                 b.spent.count() / 1000.0, b.peak.count() / 1000.0, b.exhausted);
+            b = {};
+        }
         if (shaders_from_disk_ || shaders_async_ || shader_skips_ || shader_waits_) {
             LOGI(kTag, "shaders: %llu loaded from the disk cache, %llu translated in the background (%.0f ms), %llu "
                  "draws skipped while theirs translated, %llu waited for it (last 10 s)",
