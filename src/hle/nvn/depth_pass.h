@@ -27,4 +27,24 @@ struct DepthPass {
     }
 };
 
+// Whether a pass on a depth image only tests against it (never writes it), learned from its earlier frames. Such a
+// pass loads depth and would store the same values again; begun with "store none", memory simply keeps them. A wrong
+// guess is never visible: the pass is split before its first depth write, so the only cost is that split.
+struct DepthReadOnly {
+    static constexpr uint32_t kRun = 8;        // read-only frames in a row before the first prediction
+    static constexpr uint32_t kMaxMisses = 6;  // each miss doubles the run needed; after this many, never again
+    uint32_t run = 0;
+    uint32_t misses = 0;
+
+    bool Predict() const { return misses < kMaxMisses && run >= (kRun << misses); }
+    void Ended(bool wrote, bool predicted) {
+        if (!wrote) {
+            if (run < 1000000) run++;
+            return;
+        }
+        run = 0;
+        if (predicted && misses < kMaxMisses) misses++;
+    }
+};
+
 }  // namespace dsr::hle::nvn

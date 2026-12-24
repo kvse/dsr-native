@@ -1090,6 +1090,67 @@ static void TestDepthPass() {
     CHECK(parked.Begin(100, 42, true) == (100ull << 16) + 1);
 }
 
+// A model of the backend's use of DepthReadOnly: whatever a pass draws, memory ends up with the last depth written.
+static void TestDepthReadOnly() {
+    using dsr::hle::nvn::DepthReadOnly;
+    DepthReadOnly r;
+    for (uint32_t i = 0; i < DepthReadOnly::kRun; ++i) {
+        CHECK(!r.Predict());
+        r.Ended(false, false);
+    }
+    CHECK(r.Predict());
+    r.Ended(true, true);
+    CHECK(!r.Predict() && r.misses == 1);
+    r.Ended(true, false);  // a write nobody predicted against is not a miss
+    CHECK(r.misses == 1);
+    for (int m = 0; m < 20; ++m) {
+        for (int i = 0; i < 2000; ++i) r.Ended(false, r.Predict());
+        CHECK(r.Predict() == (r.misses < DepthReadOnly::kMaxMisses));
+        r.Ended(true, r.Predict());
+    }
+    CHECK(r.misses == DepthReadOnly::kMaxMisses && !r.Predict());
+
+    uint32_t rng = 1, kept = 0, splits = 0;
+    auto next = [&] { return rng = rng * 1664525u + 1013904223u, rng >> 8; };
+    for (uint32_t odds : {0u, 2u, 40u, 400u}) {  // one write in `odds` draws (0: never)
+        DepthReadOnly slots[4];
+        uint32_t memory = 7, expect = 7;
+        for (int frame = 0; frame < 5000; ++frame) {
+            uint32_t seg = 0, tile = 0;
+            bool open = false, ro = false, wrote = false;
+            auto end = [&] {
+                slots[seg].Ended(wrote, ro);
+                if (!ro) memory = tile;
+                open = false;
+                seg = std::min(seg + 1, 3u);
+            };
+            for (int draw = 0; draw < 12; ++draw) {
+                const bool writes = odds && next() % odds == 0;
+                if (open && ro && writes) {
+                    wrote = true;
+                    splits++;
+                    end();
+                }
+                if (!open) {
+                    tile = memory;
+                    open = true;
+                    wrote = false;
+                    ro = !writes && slots[seg].Predict();
+                    kept += ro;
+                }
+                if (writes) {
+                    wrote = true;
+                    tile = expect = next();
+                }
+                CHECK(tile == expect);  // what this draw tests against
+            }
+            end();
+            CHECK(memory == expect);
+        }
+    }
+    CHECK(kept > 0 && splits > 0);
+}
+
 static void TestGeometrySpill() {
     using dsr::hle::nvn::GeometrySpill;
     GeometrySpill spill;
@@ -1908,6 +1969,7 @@ int main() {
         {"android_pause_reasons", TestAndroidPauseReasons},
         {"geometry_spill", TestGeometrySpill},
         {"depth_pass", TestDepthPass},
+        {"depth_read_only", TestDepthReadOnly},
         {"bc_decode_rows", TestBcDecodeRows},
         {"tex_disk_cache", TestTexDiskCache},
         {"cheats", TestCheats},

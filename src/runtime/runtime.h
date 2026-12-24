@@ -169,6 +169,10 @@ struct RuntimeConfig {
     // (learned per pass over 30 frames; see vk_backend DepthStoreOp). Saves tile-based GPUs (Mali, Adreno) memory
     // writes. 0 = always stored.
     bool depth_discard = false;
+    // depth_readonly = 1 (settings.txt, default): a pass that only tests against depth leaves it in memory as it is
+    // instead of writing the same values back (see vk_backend BeginDepthReadOnly). Exact: a pass that turns out to
+    // write depth is split first. Needs Vulkan 1.3. 0 = always written back.
+    bool depth_readonly = true;
     // early_depth = 1 (settings.txt, default): a depth copy a shader needs mid-pass is made at that pass's start when
     // nothing writes depth before the read (no pass split). 0 = copied where needed (splits the pass).
     bool early_depth = true;

@@ -619,6 +619,7 @@ struct Image {
     uint64_t store_key = 0;
     DepthPass depth_pass;
     bool store_dropped = false;
+    uint64_t store_batch = 0;  // the recorder batch that pass began in (statistics)
     // Ever had depth written by a fragment shader (gl_FragDepth): depth tests against it are done in the shader.
     bool fragdepth_written = false;
     BcKind bc = BcKind::None;  // block-compressed texture converted on upload (GPU without BC support)
@@ -3554,6 +3555,9 @@ private:
             LOGI(kTag, "no dynamic rendering: using render pass objects instead%s",
                  lean_images_ ? "; storage usage only on images written as storage images" : "");
         }
+        store_none_ = v13 && !rp_fallback_;
+        LOGI(kTag, "depth_readonly: %s", !dsr::GetRuntime().config.depth_readonly ? "off (settings)"
+                   : store_none_ ? "on: passes that only test depth do not write it back" : "not available (needs Vulkan 1.3)");
 
         vkGetDeviceQueue(device_, family_, 0, &queue_);
         VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -6422,7 +6426,9 @@ private:
         if (a == img->aspect && !capture_active_) {  // every aspect cleared: deferred, or inside the open pass
             VkClearValue v{};
             v.depthStencil = {std::clamp(c.depth, 0.0f, 1.0f), uint32_t(c.stencil)};
-            if (rendering_ && pass_depth_ == img) {
+            // A pass begun as read-only for depth cannot be cleared inside: it ends, and the clear is the next load.
+            if (rendering_ && pass_depth_ == img) pass_depth_written_ = true;
+            if (rendering_ && pass_depth_ == img && !pass_depth_ro_) {
                 VkClearAttachment ca{a, 0, v};
                 const VkClearRect rect{{{0, 0}, pass_extent_}, 0, 1};
                 Rec([ca, rect](VkCommandBuffer cb) { vkCmdClearAttachments(cb, 1, &ca, 1, &rect); });
@@ -6849,6 +6855,14 @@ private:
                     end_rendering_(cb);
             });
             rendering_ = false;
+            if (pass_depth_loaded_) {
+                depth_slots_[pass_depth_key_].read_only.Ended(pass_depth_written_, pass_depth_ro_);
+                if (!pass_depth_written_) {
+                    depth_ro_passes_++;
+                    depth_ro_mb_ += pass_depth_mb_;
+                }
+            }
+            pass_depth_loaded_ = pass_depth_ro_ = pass_depth_written_ = false;
             pass_breaks_[line]++;
             ended_key_ = rendering_key_;
             ended_line_ = line;
@@ -6927,11 +6941,37 @@ private:
         uint32_t unneeded_run = 0;
         uint32_t misses = 0;  // dropped, then read after all: each one doubles the run needed (30, 60, ...)
         bool never = false;   // after 4 of them
+        DepthReadOnly read_only;
     };
     std::unordered_map<uint64_t, DepthSlot> depth_slots_;
     bool begin_resumed_ = false;  // the pass being started continues the one just split
     uint64_t depth_stores_ = 0, depth_unneeded_ = 0, depth_dropped_ = 0, depth_mispredicted_ = 0;
     double depth_dropped_mb_ = 0, depth_unneeded_mb_ = 0;
+    // ---- depth_readonly: passes that only test against depth do not write it back (DepthReadOnly) --------------
+    // For the open pass. Written: by a draw or a clear inside the pass (stencil tests count as writes).
+    bool store_none_ = false;         // the device has VK_ATTACHMENT_STORE_OP_NONE (Vulkan 1.3, dynamic rendering)
+    bool draw_writes_depth_ = false;  // the draw EnsureRendering is called for
+    bool pass_depth_loaded_ = false, pass_depth_ro_ = false, pass_depth_written_ = false;
+    uint64_t pass_depth_key_ = 0;
+    double pass_depth_mb_ = 0;
+    uint64_t depth_ro_passes_ = 0, depth_ro_kept_ = 0, depth_ro_splits_ = 0, depth_unneeded_queued_ = 0;
+    double depth_ro_mb_ = 0, depth_ro_kept_mb_ = 0, depth_unneeded_queued_mb_ = 0;
+    std::map<std::pair<int, int>, uint64_t> depth_unneeded_sizes_;
+    // True: the pass starting now on `depth` (loaded) keeps memory as it is.
+    bool BeginDepthReadOnly(const Image& depth, uint64_t slot, VkAttachmentLoadOp load, VkAttachmentStoreOp store) {
+        pass_depth_loaded_ = load == VK_ATTACHMENT_LOAD_OP_LOAD;
+        pass_depth_written_ = draw_writes_depth_;
+        pass_depth_key_ = slot;
+        pass_depth_mb_ = DepthMb(depth);
+        pass_depth_ro_ = pass_depth_loaded_ && !draw_writes_depth_ && store == VK_ATTACHMENT_STORE_OP_STORE &&
+                         store_none_ && dsr::GetRuntime().config.depth_readonly && !capture_active_ &&
+                         depth_slots_[slot].read_only.Predict();
+        if (pass_depth_ro_) {
+            depth_ro_kept_++;
+            depth_ro_kept_mb_ += pass_depth_mb_;
+        }
+        return pass_depth_ro_;
+    }
     static double DepthMb(const Image& img) { return double(img.width) * img.height * 4.0 / (1024.0 * 1024.0); }
     void DepthStoreUsed(Image& img, bool needed) {
         DepthSlot& sl = depth_slots_[img.store_key];
@@ -6950,6 +6990,11 @@ private:
             if (sl.unneeded_run < 1000000) sl.unneeded_run++;
             depth_unneeded_++;
             depth_unneeded_mb_ += DepthMb(img);
+            depth_unneeded_sizes_[{img.width, img.height}]++;
+            if (img.store_batch == rec_batches_) {  // its pass is not recorded yet: the store could still be taken back
+                depth_unneeded_queued_++;
+                depth_unneeded_queued_mb_ += DepthMb(img);
+            }
         }
         img.store_key = 0;
         img.store_dropped = false;
@@ -7002,7 +7047,14 @@ private:
             key.push_back(uint64_t(w) << 32 | h);
         }
         *extent = {w, h};
-        if (rendering_ && key == rendering_key_) return true;
+        if (rendering_ && key == rendering_key_) {
+            if (!depth || !draw_writes_depth_) return true;
+            pass_depth_written_ = true;
+            if (!pass_depth_ro_) return true;
+            // depth_readonly guessed wrong: split before the first depth write (memory still has the right depth).
+            depth_ro_splits_++;
+            EndRendering();
+        }
         // A pass that starts again on the targets of the pass ended last, by something other than a change of
         // targets: split (its tiles stored, then loaded again). Counted by what ended it.
         begin_resumed_ = !rendering_ && key == ended_key_ && ended_line_;
@@ -7129,6 +7181,11 @@ private:
             // depth_discard: the depth the last pass on this image left: needed if this pass loads it.
             if (depth->store_key) DepthStoreUsed(*depth, da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
             da.storeOp = DepthStoreOp(*depth);
+            if (BeginDepthReadOnly(*depth, depth->store_key, da.loadOp, da.storeOp)) {
+                da.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+                depth->store_key = 0;  // nothing stored, so nothing to find unread
+                depth_stores_--;
+            }
             NoteWritten(depth);
             depth->written = true;
             depth->cpu_source = false;
@@ -7149,6 +7206,7 @@ private:
             else
                 begin_rendering_(cb, &ri);
         });
+        if (depth) depth->store_batch = rec_batches_;
         pass_color_count_ = std::min<size_t>(colors.size(), 8);
         for (size_t i = 0; i < pass_color_count_; i++) {
             pass_colors_[i] = colors[i];
@@ -8537,6 +8595,7 @@ private:
         Phase(5);
         // ---- queue the draw: the recorder thread builds its descriptor sets and records it --------------------
         first_draw_ = {&p, fs, modes, depth != nullptr, shader_depth_test};
+        draw_writes_depth_ = depth && ((st_.depth.depth_test && st_.depth.depth_write) || st_.depth.stencil_test);
         const bool rendering_ok = EnsureRendering(colors, depth, &extent);
         first_draw_ = {};
         if (!rendering_ok) return Skip("no render target");
@@ -10870,6 +10929,28 @@ private:
             if (depth_slots_.size() > 4096) depth_slots_.clear();  // images come and go (areas)
             depth_stores_ = depth_unneeded_ = depth_dropped_ = depth_mispredicted_ = 0;
             depth_dropped_mb_ = depth_unneeded_mb_ = 0;
+        }
+        if (depth_ro_passes_ || depth_ro_kept_) {
+            LOGI(kTag, "depth_readonly (last 10 s): %llu passes only tested depth (%.0f MB); %llu begun without writing it "
+                 "back (%.0f MB), %llu of them split before a depth write",
+                 (unsigned long long)depth_ro_passes_, depth_ro_mb_, (unsigned long long)depth_ro_kept_, depth_ro_kept_mb_,
+                 (unsigned long long)depth_ro_splits_);
+            depth_ro_passes_ = depth_ro_kept_ = depth_ro_splits_ = 0;
+            depth_ro_mb_ = depth_ro_kept_mb_ = 0;
+        }
+        if (!depth_unneeded_sizes_.empty()) {
+            std::vector<std::pair<uint64_t, std::pair<int, int>>> v;
+            for (const auto& [size, n] : depth_unneeded_sizes_) v.push_back({n, size});
+            std::sort(v.rbegin(), v.rend());
+            std::string top;
+            for (size_t i = 0; i < v.size() && i < 6; i++)
+                top += " " + std::to_string(v[i].second.first) + "x" + std::to_string(v[i].second.second) + ": " +
+                       std::to_string(v[i].first) + ";";
+            LOGI(kTag, "unread depth stores by size:%s %llu (%.0f MB) known while their pass was still queued", top.c_str(),
+                 (unsigned long long)depth_unneeded_queued_, depth_unneeded_queued_mb_);
+            depth_unneeded_sizes_.clear();
+            depth_unneeded_queued_ = 0;
+            depth_unneeded_queued_mb_ = 0;
         }
         if (load_skip_ && loads_skipped_) {
             LOGI(kTag, "render target loads skipped (passes whose first draw overwrites them): %llu",
