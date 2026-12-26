@@ -45,6 +45,7 @@ static int g_failures = 0;
 #include "runtime/cheat_vm.h"
 #include "runtime/hud_markers.h"
 #include "runtime/render_size.h"
+#include "runtime/docked_msaa.h"
 
 #define CHECK(cond)                                                              \
     do {                                                                         \
@@ -425,6 +426,27 @@ static void TestNvnCommands() {
         if (be.executed.size() == 1)
             ForEachCmd(be.executed[0], [&](const Cmd& c) { copies += c.type == CmdType::CopyBufferToTexture; });
         CHECK(copies == 1);
+    }
+
+    // Downsample (the multisample resolve of the game's docked mode) reaches the backend as a whole-image copy.
+    {
+        uint8_t resolved[192], cb6[256];
+        make_tex(resolved, 1280, 720, 37, 0);
+        for (const char* fn : {"nvnCommandBufferDownsample", "nvnCommandBufferTiledDownsample"}) {
+            Nvn<void (*)(void*)>("nvnCommandBufferBeginRecording")(cb6);
+            Nvn<void (*)(void*, const void*, const void*)>(fn)(cb6, depth, resolved);
+            const uint64_t list = Nvn<uint64_t (*)(void*)>("nvnCommandBufferEndRecording")(cb6);
+            be.executed.clear();
+            Nvn<void (*)(void*, int, const uint64_t*)>("nvnQueueSubmitCommands")(nullptr, 1, &list);
+            int copies = 0;
+            if (be.executed.size() == 1)
+                ForEachCmd(be.executed[0], [&](const Cmd& c) {
+                    if (c.type != CmdType::CopyTexture || !c.copy) return;
+                    copies += c.copy->src.addr == reinterpret_cast<uint64_t>(storage) + 0x200000 &&
+                              c.copy->dst.addr == reinterpret_cast<uint64_t>(storage) && c.copy->src_region.width == 0;
+                });
+            CHECK(copies == 1);
+        }
     }
 
     SetBackendForTesting(nullptr);
@@ -1062,6 +1084,27 @@ static void TestFlatMapSweep() {
     sweep = {};
     CHECK(m.RetainSome(sweep, 65536, live));
     CHECK(m.size() == 1 && m.Find(1) && *m.Find(1) == 10);
+}
+
+static void TestDockedMsaa() {
+    // The setting's lookup as 1.0.0 has it (main+0x6a19c8), at other addresses.
+    std::vector<uint8_t> ro(0x100);
+    const char16_t name[] = u"Boost.MSAA.Enable";
+    memcpy(ro.data() + 0x4c, name, sizeof(name));
+    std::vector<uint32_t> text(64, 0xD503201F);
+    text[10] = 0x90000001u | 2u << 5;            // adrp x1, +0x8000 (2 * 4 pages)
+    text[11] = 0x91000021u | 0x4cu << 10;        // add x1, x1, #0x4c
+    text[12] = 0x910023E0;                       // add x0, sp, #8
+    text[13] = 0x94000100;                       // bl
+    text[14] = 0x910023E1;                       // add x1, sp, #8
+    text[15] = 0x52800022;                       // mov w2, #1
+    auto find = [&] { return dsr::FindMsaaDefault(text.data(), text.size(), 0x1000, ro.data(), ro.size(), 0x9000); };
+    CHECK(find() == 15 * 4);
+    text[15] = 0x52800002;  // another default: nothing to change
+    CHECK(find() == -1);
+    text[15] = 0x52800022;
+    ro[0x4c] = 'X';
+    CHECK(find() == -1);
 }
 
 static void TestRenderSize() {
@@ -1948,6 +1991,7 @@ int main() {
         {"depth_pass", TestDepthPass},
         {"hud_markers", TestHudMarkers},
         {"render_size", TestRenderSize},
+        {"docked_msaa", TestDockedMsaa},
         {"bc_decode_rows", TestBcDecodeRows},
         {"tex_disk_cache", TestTexDiskCache},
         {"cheats", TestCheats},

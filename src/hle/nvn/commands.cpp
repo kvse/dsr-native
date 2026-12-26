@@ -427,6 +427,15 @@ void CopyTextureToTexture(void* cb, const void* src, const void* /*src_view*/, c
     c.flags = flags;
     Append(cb, std::move(c));
 }
+// The multisample resolve. Every image here has one sample per pixel (the sample count is not used), so what is left
+// of it is the copy. The game's docked mode draws the world into multisampled images and reads this copy of them:
+// without it (it was ignored) every effect worked on an old picture and old depth.
+void Downsample(void* cb, const void* src, const void* dst) {
+    CopyTextureToTexture(cb, src, nullptr, nullptr, dst, nullptr, nullptr, 0);
+}
+void DownsampleTextureView(void* cb, const void* src, const void* src_view, const void* dst, const void* dst_view) {
+    CopyTextureToTexture(cb, src, src_view, nullptr, dst, dst_view, nullptr, 0);
+}
 
 // ---- binds ----------------------------------------------------------------------------------------------
 void Append(void* cb, Cmd&& c);
@@ -919,6 +928,10 @@ const Proc kProcs[] = {
     P("nvnCommandBufferClearTexturei", ClearTexturei),
     P("nvnCommandBufferClearTextureui", ClearTextureui),
     P("nvnCommandBufferCopyTextureToTexture", CopyTextureToTexture),
+    P("nvnCommandBufferDownsample", Downsample),
+    P("nvnCommandBufferTiledDownsample", Downsample),
+    P("nvnCommandBufferDownsampleTextureView", DownsampleTextureView),
+    P("nvnCommandBufferTiledDownsampleTextureView", DownsampleTextureView),
     P("nvnCommandBufferDrawArrays", DrawArrays),
     P("nvnCommandBufferDrawArraysInstanced", DrawArraysInstanced),
     P("nvnCommandBufferDrawElements", DrawElements),

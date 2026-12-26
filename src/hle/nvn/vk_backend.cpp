@@ -868,6 +868,11 @@ public:
                     Begin();
                     EndRendering();
                     CopyImage(*src, c.copy->src_region, *dst, c.copy->dst_region, c.flags);
+                    // New depth without a draw: the copies made for shaders (DepthSnapshot, SampledCopy) are old.
+                    if (IsDepthFormat(dst->nvn_format)) {
+                        depth_gen_++;
+                        dst->attach_gen++;
+                    }
                     break;
                 }
                 case CmdType::CopyBufferToTexture: CopyBufferToTexture(c); break;

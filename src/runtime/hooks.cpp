@@ -28,6 +28,7 @@
 
 #include "runtime/hud_markers.h"
 #include "runtime/render_size.h"
+#include "runtime/docked_msaa.h"
 #include "runtime/builtin_cheats.h"
 #include "runtime/hud_hide.h"
 #include "runtime/runtime.h"
@@ -666,6 +667,21 @@ void ApplyHudMarkerFix(Runtime& rt, int width) {
             }
     }
     LOGI("hooks", "HUD marker fix: lock-on, enemy bars and damage numbers placed for a %d wide frame", width);
+}
+
+// Docked: the game's anti-aliasing path off, by its own setting's default (see docked_msaa.h).
+void ApplyDockedMsaaOff(Runtime& rt) {
+    const loader::NsoSegment &text = rt.main_nso.text, &ro = rt.main_nso.rodata;
+    const uint32_t* code = reinterpret_cast<const uint32_t*>(rt.main.base() + text.mem_offset);
+    const int64_t at = FindMsaaDefault(code, text.size / 4, text.mem_offset,
+                                       reinterpret_cast<const uint8_t*>(rt.main.base() + ro.mem_offset), ro.size,
+                                       ro.mem_offset);
+    std::string err = "not found";
+    if (at >= 0 && rt.main.PatchInstruction(text.mem_offset + uint64_t(at), code[at / 4], 0x52800002, &err))
+        LOGI("hooks", "docked: the game's multisampling is off (Boost.MSAA.Enable, main+0x%llx)",
+             (unsigned long long)(text.mem_offset + uint64_t(at)));
+    else
+        LOGW("hooks", "docked: the game's multisampling stays on (%s): two more full-size copies a frame", err.c_str());
 }
 
 // Achievements (logging for now). The Switch build keeps the PC version's trophy manager (FrpgTrophyMan_forWIN32,
@@ -1454,6 +1470,7 @@ void InstallGameHooks() {
             LOGI("hooks", "docked: the game's TV mode, 3D picture up to %dx%d (it may lower this itself under load)",
                  rt.config.frame_width, rt.config.frame_height);
     }
+    if (rt.config.docked) ApplyDockedMsaaOff(rt);
     ApplyFxClusterFix(rt);
     ApplyFileRequestFix(rt);
     if (rt.config.skip_intro) SkipIntroLogos(rt, b);
