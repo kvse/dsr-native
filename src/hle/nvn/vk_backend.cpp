@@ -3595,10 +3595,12 @@ private:
         vkCreateSemaphore(device_, &sci, nullptr, &acquire_sem_);
         vkCreateSemaphore(device_, &sci, nullptr, &render_sem_);
         dsr::spv::g_safe_spirv = dsr::GetRuntime().config.pvr_safe;
+        pvr_safe_ = dsr::spv::g_safe_spirv;
         OpenShaderCache();
         if (dsr::GetRuntime().config.pvr_safe)
             LOGI(kTag, "pvr_safe: plainer shaders (no debug names, no invariant position, no variable "
-                       "initializers), no pipeline cache");
+                       "initializers), no driver pipeline cache, separate recipe preload %s",
+                 dsr::GetRuntime().config.pipeline_preload && dsr::GetRuntime().config.async_pipelines ? "on" : "off");
         else
             LoadPipelineCache();
         VerifyBc1Astc();
@@ -5749,6 +5751,12 @@ private:
     struct Slot;
     // GPU time of a finished submission (its fence has signalled), added to the 10 s statistics.
     double gpu_busy_ms_ = 0;
+    // A submission's top-to-bottom interval can overlap the next one. Compare the
+    // sum with the enclosing GPU span and real time without changing pacing.
+    struct {
+        uint64_t first = 0, last = 0;
+        unsigned valid = 0, invalid = 0;
+    } pvr_timestamps_;
     double gpu_partial_ms_ = 0;  // GPU time of a list's earlier parts, not yet counted
     // ---- split submissions (settings.txt split_submit) ----
     // A list used to reach the GPU as one submission at its end: the GPU started a frame only once the render thread
@@ -5905,6 +5913,16 @@ private:
         sl.ts_written = false;
         uint64_t t[2] = {0, 0};
         const VkResult qr = vkGetQueryPoolResults(device_, sl.ts, 0, 2, sizeof(t), t, 8, VK_QUERY_RESULT_64_BIT);
+        if (pvr_safe_) {
+            auto& ts = pvr_timestamps_;
+            if (qr == VK_SUCCESS && t[1] > t[0]) {
+                if (!ts.valid || t[0] < ts.first) ts.first = t[0];
+                ts.last = std::max(ts.last, t[1]);
+                ++ts.valid;
+            } else {
+                ++ts.invalid;
+            }
+        }
         CheckSilentFault(sl, qr == VK_SUCCESS && t[1] > t[0]
                                  ? double(t[1] - t[0]) * props_.limits.timestampPeriod / 1e6 : 0.0);
         if (qr == VK_SUCCESS && t[1] > t[0]) {
@@ -9157,6 +9175,7 @@ private:
     struct PipelineJob {
         VkDevice device = VK_NULL_HANDLE;
         VkPipelineCache cache = VK_NULL_HANDLE;
+        bool safe_preload = false;
         VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
         std::vector<VkVertexInputBindingDescription> bindings;
         std::vector<VkVertexInputAttributeDescription> attributes;
@@ -9244,6 +9263,10 @@ private:
     bool pipeline_pending_ = false;  // the last GetPipeline returned null because it is still compiling
     uint64_t pending_key_ = 0;       // its key
     uint64_t one_shot_waits_ = 0;
+    bool pvr_safe_ = false;
+    std::shared_ptr<PipelineJob> pvr_preload_job_;
+    double pvr_brief_ms_ = 0, pvr_block_ms_ = 0, pvr_longest_ms_ = 0;
+    unsigned pvr_preload_failures_ = 0;
     // A draw whose pipeline is still compiling is skipped (async_pipelines): fine for what is drawn every frame
     // (it appears a frame or two later), not for something drawn once into a texture the game keeps (the player's
     // face is drawn into its texture when a character loads: skipped, the texture kept garbage). A draw into a
@@ -9257,7 +9280,17 @@ private:
         auto it = compiling_.find(pending_key_);
         if (it == compiling_.end()) return VK_NULL_HANDLE;
         const std::shared_ptr<PipelineJob> job = it->second.second;
+        using Clock = std::chrono::steady_clock;
+        const auto start = pvr_safe_ ? Clock::now() : Clock::time_point{};
         while (!job->done.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::microseconds(200));
+        if (pvr_safe_) {
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            pvr_block_ms_ += ms;
+            pvr_longest_ms_ = std::max(pvr_longest_ms_, ms);
+            if (ms >= 50)
+                LOGI(kTag, "pvr_safe: one-shot pipeline blocked render thread %.1f ms (driver build %.1f ms, "
+                           "preload %s)", ms, job->ms, job == pvr_preload_job_ ? "yes" : "no");
+        }
         one_shot_waits_++;
         pipeline_pending_ = false;
         return FinishCompile(pending_key_, it->second);
@@ -9310,7 +9343,8 @@ private:
         compile_ms_ += j.ms;
         if (j.result != VK_SUCCESS) LogOnce("pipeline", "vkCreateGraphicsPipelines failed: %d", j.result);
         const VkPipeline p = j.pipeline;
-        pipelines_[e.first] = p;
+        // A failed speculative build must not cache a permanent miss for gameplay.
+        if (p || !j.safe_preload) pipelines_[e.first] = p;
         if (p) pipelines_fast_.Insert(h, p);
         compiling_.erase(h);
         return p;
@@ -9340,7 +9374,8 @@ private:
         std::string p = PipelineCachePath();
         const size_t at = p.rfind("vk_pipelines_");
         if (at == std::string::npos) return std::string();
-        return p.substr(0, at) + "vk_preload_" + p.substr(at + 13);
+        // Older files may mix normal and safe-mode recipes. Never replay those in safe mode.
+        return p.substr(0, at) + (pvr_safe_ ? "vk_preload_pvr_" : "vk_preload_") + p.substr(at + 13);
     }
     static void PutBytes(std::vector<uint8_t>& b, const void* p, size_t n) {
         const uint8_t* c = static_cast<const uint8_t*>(p);
@@ -9426,7 +9461,9 @@ private:
     // Once, at the first present: the records of earlier sessions.
     void LoadPreload() {
         preload_loaded_ = true;
-        if (!dsr::GetRuntime().config.pipeline_preload || dsr::GetRuntime().config.pvr_safe) return;
+        if (!dsr::GetRuntime().config.pipeline_preload) return;
+        // Respect synchronous compilation on devices where background work is unsafe.
+        if (pvr_safe_ && !dsr::GetRuntime().config.async_pipelines) return;
         const std::string path = PreloadPath();
         if (path.empty()) return;
         FILE* f = fopen(path.c_str(), "rb");
@@ -9558,6 +9595,19 @@ private:
     // Each present (render thread): a few records, for at most ~1.5 ms, while the compile queue is short.
     void PreloadStep() {
         if (!preload_loaded_) LoadPreload();
+        // A safe-mode compile can take seconds. Allow only one speculative job, including
+        // time inside the driver after the worker has removed it from the queue.
+        if (pvr_preload_job_) {
+            if (!pvr_preload_job_->done.load(std::memory_order_acquire)) return;
+            if (!pvr_preload_job_->pipeline) {
+                ++pvr_preload_failures_;
+                LOGW(kTag, "pvr_safe: pipeline preload failed (%d), stopping preload for this session",
+                     pvr_preload_job_->result);
+                preload_queue_.clear();
+                preload_next_ = 0;
+            }
+            pvr_preload_job_.reset();
+        }
         if (preload_next_ >= preload_queue_.size()) {
             if (!preload_done_logged_ && !preload_queue_.empty()) {
                 bool idle;
@@ -9581,7 +9631,7 @@ private:
         }
         StartCompilers();
         const auto t0 = std::chrono::steady_clock::now();
-        const size_t max_queue = std::max<size_t>(2, compilers_.size() * 2);
+        const size_t max_queue = pvr_safe_ ? 1 : std::max<size_t>(2, compilers_.size() * 2);
         while (preload_next_ < preload_queue_.size()) {
             {
                 std::lock_guard<std::mutex> lk(compile_mutex_);
@@ -9593,6 +9643,7 @@ private:
                 break;
             }
             preload_next_++;
+            if (pvr_preload_job_) break;
             if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(1500)) break;
         }
         preload_render_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -9659,6 +9710,7 @@ private:
         auto job = std::make_shared<PipelineJob>();
         PipelineJob& j = *job;
         j.device = device_;
+        j.safe_preload = pvr_safe_ && preloading_;
         j.cache = pipeline_cache_;
         j.vs = vs->module;
         j.fs = fs->module;
@@ -9738,10 +9790,17 @@ private:
             compile_cv_.notify_one();
             auto& entry = compiling_[fk.h];
             entry = {std::move(key), job};
-            if (preloading_) return VK_NULL_HANDLE;  // taken in by FinishCompile when a draw asks for it
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(2500);
+            if (preloading_) {
+                if (pvr_safe_) pvr_preload_job_ = job;
+                return VK_NULL_HANDLE;  // taken in by FinishCompile when a draw asks for it
+            }
+            const auto wait_start = std::chrono::steady_clock::now();
+            const auto deadline = wait_start + std::chrono::microseconds(2500);
             while (!job->done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
+            if (pvr_safe_)
+                pvr_brief_ms_ += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - wait_start).count();
             pipeline = FinishCompile(fk.h, entry);
             if (!pipeline) {
                 pipeline_waits_++;
@@ -10516,6 +10575,15 @@ private:
     void ReportDraws() {
         auto now = std::chrono::steady_clock::now();
         if (now - last_report_ < std::chrono::seconds(10)) return;
+        if (pvr_safe_) {
+            const auto& ts = pvr_timestamps_;
+            const double elapsed = std::chrono::duration<double, std::milli>(now - last_report_).count();
+            const double period = props_.limits.timestampPeriod;
+            LOGI(kTag, "pvr_safe: GPU timestamps: %u valid, %u invalid, %.6f ns/tick, span %.1f ms, "
+                       "summed submissions %.1f ms, wall %.1f ms",
+                 ts.valid, ts.invalid, period, double(ts.last - ts.first) * period / 1e6, gpu_busy_ms_, elapsed);
+            pvr_timestamps_ = {};
+        }
         last_report_ = now;
         Drain();  // the recorder's counters below
         LOGI(kTag, "buffer binds saved (last 10 s): %llu vertex, %llu index",
@@ -10928,6 +10996,13 @@ private:
              "into a texture not drawn recently waited for theirs) | %llu fast-path draws | %llu descriptor sets reused",
              phases.c_str(), new_pipelines_, compile_ms_, (unsigned long long)pipeline_waits_,
              (unsigned long long)one_shot_waits_, (unsigned long long)fast_draws_, (unsigned long long)desc_reused_);
+        if (pvr_safe_) {
+            LOGI(kTag, "pvr_safe: render thread pipeline waits: initial %.1f ms, one-shot %.1f ms (%llu waits, "
+                       "longest %.1f ms); preload: %llu queued, %u failed, %zu recipes left",
+                 pvr_brief_ms_, pvr_block_ms_, (unsigned long long)one_shot_waits_, pvr_longest_ms_,
+                 (unsigned long long)preload_built_, pvr_preload_failures_, preload_queue_.size() - preload_next_);
+            pvr_brief_ms_ = pvr_block_ms_ = pvr_longest_ms_ = 0;
+        }
         pipeline_waits_ = 0;
         one_shot_waits_ = 0;
         desc_reused_ = 0;

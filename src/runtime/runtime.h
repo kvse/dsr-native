@@ -162,8 +162,9 @@ struct RuntimeConfig {
     // mali_barriers = 1 (PR #13): narrow layout-transition barriers (destination = the stages that use the image) and
     // render targets made readable when their pass ends, so a tile-based GPU (Mali) can overlap passes. Off by default.
     bool mali_barriers = false;
-    // pvr_safe = 1 (settings.txt): plainer SPIR-V (dsr::spv::g_safe_spirv), no pipeline cache, the first pipelines
+    // pvr_safe = 1 (settings.txt): plainer SPIR-V (dsr::spv::g_safe_spirv), no driver binary cache, first pipelines
     // logged as they are built. For PowerVR drivers that crash compiling the first pipeline.
+    // With async_pipelines and pipeline_preload, replay vk_preload_pvr_<driver>.bin one job at a time.
     bool pvr_safe = false;
     // depth_discard = 1 (settings.txt; off by default, experimental): a pass's depth is not stored when what comes next never reads it
     // (learned per pass over 30 frames; see vk_backend DepthStoreOp). Saves tile-based GPUs (Mali, Adreno) memory
