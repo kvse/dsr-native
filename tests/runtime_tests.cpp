@@ -1937,10 +1937,11 @@ static void TestDriverCost() {
     }
     CHECK(timed == 3 && g_fake_calls == int(DriverCost::kEvery) * 6);
     const auto& e = c.entries[int(DriverCall::Draw)];
-    CHECK(e.calls + e.long_calls == 3);
+    CHECK(e.calls == 3);
     c.Add(DriverCall::Barrier, DriverCost::kLongNs + 1);
     c.Add(DriverCall::Index, 5000);
     const std::string s = c.Take(0);
+    CHECK(s.find("barrier 0.2 ms (1 calls, 200.00 us each; 1 over 0.2 ms: 0.2 ms)") != std::string::npos);
     CHECK(s.find("3 of 51 command buffers") == 0 && s.find("index buffer 0.0 ms (1 calls, 5.00 us each)") != std::string::npos);
     CHECK(c.entries[int(DriverCall::Barrier)].long_calls == 0 && c.buffers == 0);
 }

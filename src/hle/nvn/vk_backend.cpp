@@ -212,6 +212,8 @@ void LoadDeviceFunctions(VkDevice device) {
     WrapDriverCall<DriverCall::Bias>(vkCmdSetDepthBias);
     WrapDriverCall<DriverCall::Draw>(vkCmdDraw);
     WrapDriverCall<DriverCall::DrawIndexed>(vkCmdDrawIndexed);
+    WrapDriverCall<DriverCall::BeginPassObject>(vkCmdBeginRenderPass);
+    WrapDriverCall<DriverCall::EndPassObject>(vkCmdEndRenderPass);
     WrapDriverCall<DriverCall::Barrier>(vkCmdPipelineBarrier);
     WrapDriverCall<DriverCall::Timestamp>(vkCmdWriteTimestamp);
     WrapDriverCall<DriverCall::End>(vkEndCommandBuffer);
@@ -3544,11 +3546,20 @@ private:
         // pre-pass and main pass at 1280x720 kept depth only where x < 640 and y < 360 after 640x360 depth passes),
         // so fog, ambient occlusion and lighting were wrong over the rest. Render pass objects fix it (tester).
         const bool xclipse = props_.vendorID == 0x144D || strstr(props_.deviceName, "Xclipse") != nullptr;
+        // Qualcomm's own driver: vkCmdBeginRendering takes 42 us a pass where Turnip takes 3 (Adreno 740, Thor,
+        // 2026-12-26: 1.9 of the recorder's 4.9 ms a frame, and the resets of what it allocates more on top). Prepared
+        // render passes and framebuffers are made once and reused, as on the older Adreno drivers without it.
+        const bool qualcomm = props_.vendorID == 0x5143 && !strstr(props_.deviceName, "Turnip");
+        const bool cheap_passes = en13.dynamicRendering && qualcomm && dsr::GetRuntime().config.driver_lean &&
+                                  !dsr::GetRuntime().config.render_pass_objects;
         if (en13.dynamicRendering && dsr::GetRuntime().config.render_pass_objects)
             LOGI(kTag, "settings render_pass_objects = 1: render pass objects instead of the driver's dynamic rendering");
         else if (en13.dynamicRendering && xclipse)
             LOGI(kTag, "Samsung Xclipse: render pass objects instead of the driver's dynamic rendering (depth was "
                        "only written in part of the screen with it)");
+        else if (cheap_passes)
+            LOGI(kTag, "Qualcomm driver: render pass objects instead of the driver's dynamic rendering (its passes cost "
+                       "much more to start; driver_lean = 0 turns this off)");
         else if (en13.dynamicRendering) {
             begin_rendering_ = reinterpret_cast<PFN_vkCmdBeginRendering>(vkGetDeviceProcAddr(device_, "vkCmdBeginRendering"));
             end_rendering_ = reinterpret_cast<PFN_vkCmdEndRendering>(vkGetDeviceProcAddr(device_, "vkCmdEndRendering"));
@@ -3578,7 +3589,8 @@ private:
             begin_rendering_ = nullptr;
             end_rendering_ = nullptr;
             rp_fallback_ = true;
-            lean_images_ = dsr::GetRuntime().config.gpu_compression;
+            // Only the passes change for cheap_passes: images are made as with dynamic rendering.
+            lean_images_ = dsr::GetRuntime().config.gpu_compression && !cheap_passes;
             LOGI(kTag, "no dynamic rendering: using render pass objects instead%s",
                  lean_images_ ? "; storage usage only on images written as storage images" : "");
         }

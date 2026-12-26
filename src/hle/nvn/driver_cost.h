@@ -17,17 +17,20 @@ namespace dsr::hle::nvn {
 
 enum class DriverCall : int {
     Pipeline, BindSets, AllocSets, WriteSets, Vertex, Index, Push, Viewport, Scissor, Blend, StencilRef, StencilWrite,
-    StencilCompare, Bias, Draw, DrawIndexed, BeginPass, EndPass, Barrier, Timestamp, Reset, Begin, End, Count
+    StencilCompare, Bias, Draw, DrawIndexed, BeginPass, EndPass, BeginPassObject, EndPassObject, Barrier, Timestamp, Reset, Begin, End, Count
 };
 inline constexpr const char* kDriverCallNames[int(DriverCall::Count)] = {
     "pipeline", "bind sets", "allocate sets", "write sets", "vertex buffers", "index buffer", "push constants",
     "viewport", "scissor", "blend constants", "stencil reference", "stencil write mask", "stencil compare mask",
-    "depth bias", "draw", "draw indexed", "begin pass", "end pass", "barrier", "timestamp", "reset commands",
+    "depth bias", "draw", "draw indexed", "begin pass", "end pass", "begin pass object", "end pass object",
+    "barrier", "timestamp", "reset commands",
     "begin commands", "end commands"};
 
 struct DriverCost {
     static constexpr uint32_t kEvery = 17;            // no common factor with the slots or the submissions of a frame
-    static constexpr int64_t kLongNs = 200'000;       // longer: the thread was most likely off its core; kept apart
+    // Counted again on their own. Qualcomm's driver spends about 0.5 ms in most resets and some ends (Thor, 2026-12-26):
+    // real work, not the thread losing its core.
+    static constexpr int64_t kLongNs = 200'000;
     struct Entry {
         uint64_t calls = 0, ns = 0, long_calls = 0, long_ns = 0;
     };
@@ -46,24 +49,20 @@ struct DriverCost {
     void EndBuffer() { on = false; }
     void Add(DriverCall c, int64_t ns) {
         Entry& e = entries[int(c)];
+        e.calls++;
+        e.ns += uint64_t(ns > 0 ? ns : 0);
         if (ns > kLongNs) {
             e.long_calls++;
             e.long_ns += uint64_t(ns);
-        } else {
-            e.calls++;
-            e.ns += uint64_t(ns > 0 ? ns : 0);
         }
     }
     // One line, the most expensive first; starts over. `clock_ns`: what reading the clock adds to each call.
     std::string Take(double clock_ns) {
         struct Row { int i; double ms; } rows[int(DriverCall::Count)];
         int n = 0;
-        double total = 0, long_ms = 0;
-        uint64_t long_calls = 0;
+        double total = 0;
         for (int i = 0; i < int(DriverCall::Count); i++) {
             const Entry& e = entries[i];
-            long_calls += e.long_calls;
-            long_ms += double(e.long_ns) / 1e6;
             if (!e.calls) continue;
             const double ns = double(e.ns) - clock_ns * double(e.calls);
             rows[n++] = {i, ns > 0 ? ns / 1e6 : 0.0};
@@ -71,18 +70,21 @@ struct DriverCost {
         }
         for (int a = 1; a < n; a++)
             for (int b = a; b > 0 && rows[b].ms > rows[b - 1].ms; b--) std::swap(rows[b], rows[b - 1]);
-        char s[128];
+        char s[192];
         snprintf(s, sizeof(s), "%u of %u command buffers timed, %.1f ms in the driver:", sampled, buffers, total);
         std::string out = s;
         for (int k = 0; k < n; k++) {
             const Entry& e = entries[rows[k].i];
-            snprintf(s, sizeof(s), " %s %.1f ms (%llu calls, %.2f us each);", kDriverCallNames[rows[k].i], rows[k].ms,
+            snprintf(s, sizeof(s), " %s %.1f ms (%llu calls, %.2f us each", kDriverCallNames[rows[k].i], rows[k].ms,
                      (unsigned long long)e.calls, rows[k].ms * 1000.0 / double(e.calls));
             out += s;
+            if (e.long_calls) {
+                snprintf(s, sizeof(s), "; %llu over 0.2 ms: %.1f ms", (unsigned long long)e.long_calls,
+                         double(e.long_ns) / 1e6);
+                out += s;
+            }
+            out += ");";
         }
-        snprintf(s, sizeof(s), " calls over 0.2 ms, not counted above: %llu (%.1f ms)", (unsigned long long)long_calls,
-                 long_ms);
-        out += s;
         for (Entry& e : entries) e = {};
         buffers = sampled = 0;
         return out;
