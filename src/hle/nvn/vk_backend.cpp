@@ -8591,14 +8591,14 @@ private:
                 !(st_.scissor[0] <= 0 && st_.scissor[1] <= 0 && st_.scissor[2] >= int(dyn_extent.width) &&
                   st_.scissor[3] >= int(dyn_extent.height))) {
                 const float kx = float(hud_box_w_) / 1280.0f, ky = float(hud_box_h_) / 720.0f;
-                l = std::max(l, x0 + float(st_.scissor[0]) * kx);
-                t = std::max(t, y0 + float(st_.scissor[1]) * ky);
+                l = std::max(l, x0 + float(st_.scissor[0]) / layout_k_ * kx);
+                t = std::max(t, y0 + float(st_.scissor[1]) / layout_k_ * ky);
                 // The game cuts its rectangles at the frame's edges (960 on a 4:3 frame, 540 high at a 0.75 render
                 // scale), which in layout units are not the layout's edges: one ending there runs to them.
                 const float right = st_.scissor[0] + st_.scissor[2] >= float(dyn_extent.width) - 0.5f
-                                        ? 1280.0f : st_.scissor[0] + st_.scissor[2];
+                                        ? 1280.0f : (st_.scissor[0] + st_.scissor[2]) / layout_k_;
                 const float bottom = st_.scissor[1] + st_.scissor[3] >= float(fh) - 0.5f
-                                         ? 720.0f : st_.scissor[1] + st_.scissor[3];
+                                         ? 720.0f : (st_.scissor[1] + st_.scissor[3]) / layout_k_;
                 r = std::min(r, x0 + right * kx);
                 b = std::min(b, y0 + bottom * ky);
             }
@@ -11195,8 +11195,18 @@ private:
         if (m[1] != 0.0f || m[4] != 0.0f || std::fabs(m[3] + 1.0f) > 1e-4f || std::fabs(m[7] - 1.0f) > 1e-4f) return false;
         *sx = m[0];
         *sy = m[5];
+        // Docked, the game's 2D layout is 1920x1080: the 1280x720 one, projection, positions and clip rectangles all
+        // times 1.5. Everything here works in the 1280x720 one (layout_k_ converts).
+        layout_k_ = 1.0f;
+        if (dsr::GetRuntime().config.docked && std::fabs(m[0] - 2.0f / 1920.0f) < 1e-6f &&
+            std::fabs(m[5] + 2.0f / 1080.0f) < 1e-6f) {
+            layout_k_ = 1.5f;
+            *sx *= 1.5f;
+            *sy *= 1.5f;
+        }
         return true;
     }
+    float layout_k_ = 1.0f;  // the 2D layout of the draw Projection2D looked at last, in 1280x720 layouts
     // Reads the 2D position (attribute location 0) of a draw's vertices from guest memory, one by one.
     struct PosReader {
         const uint8_t* idx = nullptr;
@@ -11204,6 +11214,7 @@ private:
         uint32_t stride = 0, offset = 0;
         uint64_t vb_addr = 0, vb_size = 0;
         int64_t first = 0, base = 0;
+        float k = 1.0f;  // positions: to the 1280x720 layout (layout_k_)
     };
     static float HalfToFloat(uint16_t h) {
         const uint32_t sign = uint32_t(h >> 15) << 31;
@@ -11277,6 +11288,7 @@ private:
         r->vb_size = vb.size;
         r->first = p.first;
         r->base = p.base_vertex;
+        r->k = loc == 0 ? 1.0f / layout_k_ : 1.0f;
         return true;
     }
     bool PosAt(const PosReader& r, int k, float* x, float* y) {
@@ -11326,6 +11338,8 @@ private:
                 break;
             }
         }
+        *x *= r.k;
+        *y *= r.k;
         return std::isfinite(*x) && std::isfinite(*y);
     }
     // The 2D extent of a draw's vertices (position attribute at location 0), read from guest memory; false if it

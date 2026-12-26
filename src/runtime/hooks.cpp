@@ -29,6 +29,7 @@
 #include "runtime/hud_markers.h"
 #include "runtime/render_size.h"
 #include "runtime/docked_msaa.h"
+#include "runtime/docked_images.h"
 #include "runtime/builtin_cheats.h"
 #include "runtime/hud_hide.h"
 #include "runtime/runtime.h"
@@ -643,7 +644,8 @@ void ApplyFxClusterFix(Runtime& rt) {
 }
 
 // Lock-on cursor, enemy bars and damage numbers at the right height when the frame is not 1280x720: see hud_markers.h.
-void ApplyHudMarkerFix(Runtime& rt, int width) {
+// limits_only: leaves the heights alone.
+void ApplyHudMarkerFix(Runtime& rt, int width, bool limits_only) {
     const HudSites* f = nullptr;
     for (const HudSites& x : HudSiteBuilds())
         if (rt.main_nso.build_id_hex.rfind(x.build_id, 0) == 0) f = &x;
@@ -658,6 +660,7 @@ void ApplyHudMarkerFix(Runtime& rt, int width) {
         }
     std::string err;
     for (const HudSite& s : f->sites) {
+        if (limits_only && s.kind == HudSite::Height) continue;
         uint32_t to[3];
         s.Patched(width, to);
         for (int i = 0; i < 3; ++i)
@@ -1433,7 +1436,18 @@ void InstallGameHooks() {
             ar_ok = false;
         }
         const float scale = std::clamp(rt.config.render_scale, 0.4f, 1.0f);
-        const RenderSize size = ComputeRenderSize(ar, scale, rt.config.docked);
+        RenderSize size = ComputeRenderSize(ar, scale, rt.config.docked);
+        std::vector<DockedImageSite> docked_images;
+        if (rt.config.docked && (size.frame_width != 1920 || size.frame_height != 1080)) {
+            const loader::NsoSegment& text = rt.main_nso.text;
+            docked_images = FindDockedImages(reinterpret_cast<const uint32_t*>(rt.main.base() + text.mem_offset),
+                                             text.size / 4, text.mem_offset, b.display_width);
+            if (docked_images.empty()) {
+                LOGW("hooks", "docked: the game's 1080p images were not found: 16:9 at a 100%% render scale instead");
+                size = ComputeRenderSize(16.0f / 9.0f, 1.0f, true);
+                rt.config.render_scale = 1.0f;
+            }
+        }
         const int width = size.width, height = size.height;
         bool patched = true;
         if (width != 1280 || height != 720) {
@@ -1448,16 +1462,22 @@ void InstallGameHooks() {
                 ok = ok && rt.main.PatchInstruction(b.height_cfg, 0x52805A02, mov(2, height), &err) &&
                      rt.main.PatchInstruction(b.height_get, 0x52805A02, mov(2, height), &err) &&
                      rt.main.PatchInstruction(b.display_height, 0x52805A02, mov(2, height), &err);
+            for (const DockedImageSite& s : docked_images)
+                ok = ok && rt.main.PatchInstruction(s.at_width, s.width_insn, mov(1, width * s.num / s.den), &err) &&
+                     rt.main.PatchInstruction(s.at_height, s.height_insn, mov(2, height * s.num / s.den), &err);
             if (ok) {
+                if (!docked_images.empty())
+                    LOGI("hooks", "docked: the game's own images are %dx%d and %dx%d (were 1920x1080 and 1600x900)",
+                         size.frame_width, size.frame_height, width * 5 / 4, height * 5 / 4);
                 LOGI("hooks", "aspect ratio %s (%.3f), render scale %.2f: the game renders at %dx%d (was 1280x720)",
                      ar_ok ? rt.config.aspect_ratio.c_str() : "16:9", ar, scale, width, height);
                 g_aspect = float(width) / float(height);
                 rt.config.render_width = width;
                 rt.config.render_height = height;
                 ApplyScreenSizeDefaults(rt, b, width, height);
-                // Docked at 16:9 the game's marker code is right as it is, also when it lowers the level under load.
-                if (!rt.config.docked || std::fabs(g_aspect - 16.0f / 9.0f) > 0.01f)
-                    ApplyHudMarkerFix(rt, size.frame_width);
+                // Docked at 16:9 the game's heights are right as they are, also when it lowers its level under load.
+                ApplyHudMarkerFix(rt, size.frame_width,
+                                  rt.config.docked && std::fabs(g_aspect - 16.0f / 9.0f) <= 0.01f);
                 if (std::fabs(g_aspect - 16.0f / 9.0f) > 0.01f) std::thread(CameraAspectThread).detach();
             } else {
                 LOGW("hooks", "resolution patch failed: %s", err.c_str());

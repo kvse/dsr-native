@@ -46,6 +46,7 @@ static int g_failures = 0;
 #include "runtime/hud_markers.h"
 #include "runtime/render_size.h"
 #include "runtime/docked_msaa.h"
+#include "runtime/docked_images.h"
 
 #define CHECK(cond)                                                              \
     do {                                                                         \
@@ -1107,6 +1108,30 @@ static void TestDockedMsaa() {
     CHECK(find() == -1);
 }
 
+static void TestDockedImages() {
+    std::vector<uint32_t> text(256, 0xD503201F);
+    auto surface = [&](size_t i, uint32_t a, uint32_t b) {
+        text[i] = a, text[i + 1] = b, text[i + 2] = 0x320003E4, text[i + 4] = 0xAA1F03E5;
+    };
+    surface(10, 0x52808702, 0x32190FE1);  // mov w2, #1080 / mov w1, #1920
+    surface(30, 0x52808702, 0x32190FE1);
+    surface(50, 0x5280C801, 0x52807082);  // mov w1, #1600 / mov w2, #900
+    surface(70, 0x5280C801, 0x52807082);
+    surface(90, 0x52808702, 0x32190FE1);
+    text[120] = 0x5280A001;  // the handheld screen's width, then the docked screen's size
+    text[125] = 0x52808702, text[126] = 0x32190FE1;
+    text[200] = 0x52808702, text[201] = 0x32190FE1;  // another 1920x1080 (the movie player's): left alone
+    auto s = dsr::FindDockedImages(text.data(), text.size(), 0x1000, 0x1000 + 120 * 4);
+    CHECK(s.size() == 6);
+    if (s.size() == 6) {
+        CHECK(s[0].at_width == 0x1000 + 11 * 4 && s[0].at_height == 0x1000 + 10 * 4 && s[0].num == 3 && s[0].den == 2);
+        CHECK(s[2].at_width == 0x1000 + 50 * 4 && s[2].width_insn == 0x5280C801 && s[2].num == 5 && s[2].den == 4);
+        CHECK(s[5].at_width == 0x1000 + 126 * 4 && s[5].height_insn == 0x52808702);
+    }
+    text[90] = 0xD503201F;  // one missing: nothing is changed
+    CHECK(dsr::FindDockedImages(text.data(), text.size(), 0x1000, 0x1000 + 120 * 4).empty());
+}
+
 static void TestRenderSize() {
     auto is = [](dsr::RenderSize r, int w, int h, int fw, int fh) {
         return r.width == w && r.height == h && r.frame_width == fw && r.frame_height == fh;
@@ -1992,6 +2017,7 @@ int main() {
         {"hud_markers", TestHudMarkers},
         {"render_size", TestRenderSize},
         {"docked_msaa", TestDockedMsaa},
+        {"docked_images", TestDockedImages},
         {"bc_decode_rows", TestBcDecodeRows},
         {"tex_disk_cache", TestTexDiskCache},
         {"cheats", TestCheats},
