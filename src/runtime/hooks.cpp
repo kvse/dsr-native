@@ -27,6 +27,7 @@
 #include <atomic>
 
 #include "runtime/hud_markers.h"
+#include "runtime/render_size.h"
 #include "runtime/builtin_cheats.h"
 #include "runtime/hud_hide.h"
 #include "runtime/runtime.h"
@@ -1397,7 +1398,9 @@ void InstallGameHooks() {
     // The game draws less and the frame is enlarged to the screen at the end. Heights stay at or below 720 (the
     // fixed half- and quarter-size buffers are then larger than needed). One half-size target is sized from the
     // engine's screen size defaults instead (ApplyScreenSizeDefaults), which follow the render size.
-    if (!rt.config.docked) {
+    // Docked (settings docked): the game's own TV renderer draws at 1.5 times this resolution (see render_size.h),
+    // so the same patches apply underneath it.
+    {
         float ar = 16.0f / 9.0f;
         bool ar_ok = true;
         if (rt.config.aspect_ratio == "auto") {
@@ -1414,8 +1417,9 @@ void InstallGameHooks() {
             ar_ok = false;
         }
         const float scale = std::clamp(rt.config.render_scale, 0.4f, 1.0f);
-        const int height = std::clamp(int(std::lround(720.0f * scale / 8.0f)) * 8, 288, 720);
-        const int width = std::clamp(int(std::lround(float(height) * ar / 8.0f)) * 8, 320, 1920);
+        const RenderSize size = ComputeRenderSize(ar, scale, rt.config.docked);
+        const int width = size.width, height = size.height;
+        bool patched = true;
         if (width != 1280 || height != 720) {
             std::string err;
             auto mov = [](int rd, int v) { return 0x52800000u | (uint32_t(v) << 5) | uint32_t(rd); };
@@ -1435,12 +1439,20 @@ void InstallGameHooks() {
                 rt.config.render_width = width;
                 rt.config.render_height = height;
                 ApplyScreenSizeDefaults(rt, b, width, height);
-                ApplyHudMarkerFix(rt, width);
+                // Docked at 16:9 the game's marker code is right as it is, also when it lowers the level under load.
+                if (!rt.config.docked || std::fabs(g_aspect - 16.0f / 9.0f) > 0.01f)
+                    ApplyHudMarkerFix(rt, size.frame_width);
                 if (std::fabs(g_aspect - 16.0f / 9.0f) > 0.01f) std::thread(CameraAspectThread).detach();
             } else {
                 LOGW("hooks", "resolution patch failed: %s", err.c_str());
+                patched = false;
             }
         }
+        rt.config.frame_width = patched ? size.frame_width : (rt.config.docked ? 1920 : 1280);
+        rt.config.frame_height = patched ? size.frame_height : (rt.config.docked ? 1080 : 720);
+        if (rt.config.docked)
+            LOGI("hooks", "docked: the game's TV mode, 3D picture up to %dx%d (it may lower this itself under load)",
+                 rt.config.frame_width, rt.config.frame_height);
     }
     ApplyFxClusterFix(rt);
     ApplyFileRequestFix(rt);

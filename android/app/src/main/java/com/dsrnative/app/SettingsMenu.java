@@ -2278,6 +2278,7 @@ public final class SettingsMenu {
         choice("anisotropy", Strings.t("aniso_t"), Strings.t("aniso_n") + " " + Strings.t("changes_next"),
                 new String[] {"-1", "0", "2", "4", "8", "16"},
                 new String[] {Strings.t("aniso_game"), Strings.t("off"), "2x", "4x", "8x", "16x"}, "-1");
+        toggle("docked", Strings.t("docked_t"), Strings.t("docked_n") + " " + Strings.t("changes_next"), "1", "0", "0");
         toggle("performance_mode", Strings.t("perf_t"), Strings.t("perf_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
         toggle("fsr", Strings.t("fsr_t"), Strings.t("fsr_n") + " " + Strings.t("changes_next"), "1", "0", "0");
@@ -2730,6 +2731,15 @@ public final class SettingsMenu {
         int h = Math.max(288, Math.min(720, Math.round(720f * s / 8f) * 8));
         int w = Math.max(320, Math.min(1920, Math.round(h * aspect / 8f) * 8));
         if (Math.abs(aspect - 16f / 9f) < 0.01f && h == 720) w = 1280;
+        // Docked, the game draws at 1.5 times this size, inside 1920x1080 (see render_size.h).
+        if ("1".equals(mValues.get("docked"))) {
+            if (w > 1280) {
+                w = 1280;
+                h = Math.max(288, Math.min(720, Math.round(1280f / aspect / 8f) * 8));
+            }
+            w = w * 3 / 2;
+            h = h * 3 / 2;
+        }
         return new int[] {w, h};
     }
 
@@ -4483,6 +4493,7 @@ public final class SettingsMenu {
 
     private void applyChoice(String key, String title, String value) {
         if (key.equals("performance_mode")) performanceScale("1".equals(value));
+        if (key.equals("docked")) updateScaleLabel(parse(mValues.get("render_scale"), 1.0f));
         if (key.startsWith("cheat_") && "1".equals(value)) backupSaveOnce();
         boolean now = false;
         try {

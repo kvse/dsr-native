@@ -30,7 +30,12 @@ uint64_t PackCode(const char* s) {
 
 // ===== nn::oe ======================================================================================
 HLE_FUNC(_ZN2nn2oe10InitializeEv, void, oe_Initialize, ()) {}
-HLE_FUNC(_ZN2nn2oe16GetOperationModeEv, int, oe_GetOperationMode, ()) { return dsr::GetRuntime().config.docked ? 1 : 0; }
+HLE_FUNC(_ZN2nn2oe16GetOperationModeEv, int, oe_GetOperationMode, ()) {
+    const bool docked = dsr::GetRuntime().config.docked;
+    static bool logged = false;
+    if (!logged) LOGI("oe", "operation mode asked: %s", docked ? "docked (TV)" : "handheld"), logged = true;
+    return docked ? 1 : 0;
+}
 HLE_FUNC(_ZN2nn2oe20GetCurrentFocusStateEv, int, oe_GetCurrentFocusState, ()) { return 1; /* InFocus */ }
 // The Switch reports Chinese as the script codes zh-Hans / zh-Hant (the region codes zh-CN / zh-TW are only
 // legacy enum values), and the game looks for exactly those strings: given zh-CN or zh-TW it fell back to English.

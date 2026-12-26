@@ -237,6 +237,30 @@ final class Strings {
         put("sec_game", "Game", "Jeu", "Spiel", "Gioco", "Juego", "Jogo", "Игра", "ゲーム", "게임", "游戏", "遊戲");
         put("sec_quality", "Quality", "Qualité", "Qualität", "Qualità", "Calidad", "Qualidade", "Качество", "画質", "품질",
                 "画质", "畫質");
+        put("docked_t",
+                "Docked mode (1080p)",
+                "Mode TV (1080p)",
+                "TV-Modus (1080p)",
+                "Modalità TV (1080p)",
+                "Modo TV (1080p)",
+                "Modo TV (1080p)",
+                "Режим ТВ (1080p)",
+                "TVモード (1080p)",
+                "TV 모드 (1080p)",
+                "电视模式 (1080p)",
+                "電視模式 (1080p)");
+        put("docked_n",
+                "The game's own TV mode: up to 1080p at 100% render scale. Much heavier on the GPU.",
+                "Le mode TV du jeu : jusqu'à 1080p à 100% d'échelle de rendu. Bien plus lourd pour le GPU.",
+                "Der TV-Modus des Spiels: bis 1080p bei 100% Renderskalierung. Belastet die GPU deutlich mehr.",
+                "La modalità TV del gioco: fino a 1080p al 100% di scala di rendering. Molto più pesante per la GPU.",
+                "El modo TV del juego: hasta 1080p al 100% de escala de renderizado. Exige mucho más a la GPU.",
+                "O modo TV do jogo: até 1080p com escala de renderização em 100%. Muito mais pesado para a GPU.",
+                "Режим ТВ самой игры: до 1080p при масштабе рендера 100%. Намного тяжелее для GPU.",
+                "ゲーム本来のTVモード。レンダリングスケール100%で最大1080p。GPUの負荷が大幅に増えます。",
+                "게임의 자체 TV 모드: 렌더링 배율 100%에서 최대 1080p. GPU 부담이 훨씬 큽니다.",
+                "游戏自带的电视模式：渲染比例 100% 时最高 1080p。GPU 负担大得多。",
+                "遊戲內建的電視模式：渲染比例 100% 時最高 1080p。GPU 負擔大得多。");
         put("perf_t", "Performance mode", "Mode performance", "Leistungsmodus", "Modalità prestazioni",
                 "Modo rendimiento", "Modo desempenho", "Режим производительности", "パフォーマンスモード", "성능 모드",
                 "性能模式", "效能模式");

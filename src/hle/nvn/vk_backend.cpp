@@ -1585,7 +1585,8 @@ public:
         }
         if (depth) raw_bpp = HasDepth(img.nvn_format) ? 4 : 0;
         // Depth up to 2048x2048 (shadow maps, 16 MB raw), the rest up to the screen size.
-        const uint32_t max_px = depth ? 2048u * 2048u : 1280u * 720u;
+        const uint32_t max_px = depth ? 2048u * 2048u
+                                     : dsr::GetRuntime().config.docked ? 1920u * 1080u : 1280u * 720u;
         if (raw_bpp && img.type == VK_IMAGE_TYPE_2D && it.src_w * it.src_h <= max_px) {
             // Array images: up to 4 layers, stacked vertically (flag 16).
             const uint32_t layers = uint32_t(std::min(6, std::max(1, img.layers)));
@@ -1778,6 +1779,11 @@ public:
         marker_follow_ = 99;
         present_count_++;
         frame_world_draws_ = 0;
+        if (frame3d_w_ && (frame3d_w_ != frame3d_logged_w_ || frame3d_h_ != frame3d_logged_h_) && frame3d_logs_ < 100) {
+            LOGI(kTag, "docked: the game's 3D picture is %dx%d", frame3d_w_, frame3d_h_);
+            frame3d_logged_w_ = frame3d_w_, frame3d_logged_h_ = frame3d_h_, frame3d_logs_++;
+        }
+        frame3d_w_ = frame3d_h_ = 0;
         hud_prev_group_ = -1;
         hud_prev_vs_ = 0;
         hud_bc_age_ = 99;
@@ -3465,16 +3471,17 @@ private:
         if (const int rw = dsr::GetRuntime().config.render_width, rh = dsr::GetRuntime().config.render_height;
             (rw != 1280 || rh != 720) && rw > 0 && rh > 0 && dsr::GetRuntime().config.hud_box) {
             // The largest 16:9 box in the frame (the whole frame at 16:9, e.g. with a render scale).
-            hud_box_w_ = std::min(rw, rh * 16 / 9);
-            hud_box_h_ = std::min(rh, hud_box_w_ * 9 / 16);
-            LOGI(kTag, "aspect ratio: HUD and menus drawn in a centred %dx%d box of the %dx720 frame", hud_box_w_,
-                 hud_box_h_, rw);
+            const int fw = dsr::GetRuntime().config.frame_width, fh = dsr::GetRuntime().config.frame_height;
+            hud_box_w_ = std::min(fw, fh * 16 / 9);
+            hud_box_h_ = std::min(fh, hud_box_w_ * 9 / 16);
+            LOGI(kTag, "aspect ratio: HUD and menus drawn in a centred %dx%d box of the %dx%d frame", hud_box_w_,
+                 hud_box_h_, fw, fh);
         }
         // FXAA and FSR 1 work on the image the HUD is drawn into (the 3D picture filtered into it). FSR 1 enlarges, so
         // it makes that image screen-sized like sharp_hud; FXAA alone keeps it at the game's size (a Mali G68 log:
         // FXAA at 720p, then enlarged to 1080p with the HUD drawn there, ~13 ms a frame more than without FXAA).
         if (const dsr::RuntimeConfig& rc = dsr::GetRuntime().config; rc.sharp_hud || rc.fxaa || rc.fsr) {
-            const int rw = rc.render_width, rh = rc.render_height;
+            const int rw = rc.frame_width, rh = rc.frame_height;
             const bool postfx = rc.fxaa || rc.fsr;
             // Performance mode caps the screen-sized image at 720 lines: at 1080 the enlarge, FSR/FXAA and the HUD
             // draws cost a slow GPU about what a 0.75 render scale saves (a Mali G68 log: 1922x1080, ~28 ms frames).
@@ -7881,6 +7888,11 @@ private:
             }
         }
         if (depth && depth->width >= 256 && (st_.depth.depth_test || st_.depth.depth_write)) frame_world_draws_++;
+        if (dsr::GetRuntime().config.docked && depth && !colors.empty() && st_.depth.depth_write && st_.viewport_set) {
+            // The largest non-square viewport of the frame that writes depth (square ones: shadow and cube maps).
+            const int w = int(std::fabs(st_.viewport[2])), h = int(std::fabs(st_.viewport[3]));
+            if (w > h && w * h > frame3d_w_ * frame3d_h_) frame3d_w_ = w, frame3d_h_ = h;
+        }
         // The player's HUD layout: a 2D draw whose triangles belong to different zones is drawn in pieces (HudSplit).
         // The game's frame buffers are 1920x1080 (the docked limit) with the game drawing into the render size's
         // corner: at 100% the frame is larger than the render size (only the sharp image, below 100%, is that size).
@@ -8556,8 +8568,8 @@ private:
         // quads (fades, dimming behind menus) still cover the whole frame.
         bool hud_boxed_now = false;
         marker_fix_ = false;
-        if (hud_box_w_ && int(dyn_extent.height) == dsr::GetRuntime().config.render_height &&
-            int(dyn_extent.width) == dsr::GetRuntime().config.render_width && HudBoxed(p, vin)) {
+        if (hud_box_w_ && int(dyn_extent.height) == dsr::GetRuntime().config.frame_height &&
+            int(dyn_extent.width) == dsr::GetRuntime().config.frame_width && HudBoxed(p, vin)) {
             hud_boxed_now = true;
             const int fh = int(dyn_extent.height);
             const float sx = float(hud_box_w_) / float(dyn_extent.width), sy = float(hud_box_h_) / float(fh);
@@ -8610,8 +8622,8 @@ private:
         if (dsr::hud::Active() && HudInWorld() && int(dyn_extent.height) >= dsr::GetRuntime().config.render_height &&
             int(dyn_extent.width) >= dsr::GetRuntime().config.render_width && (!hud_box_w_ || hud_boxed_now))
             HudLayoutApply(p, vin,
-                           VkExtent2D{uint32_t(dsr::GetRuntime().config.render_width),
-                                      uint32_t(dsr::GetRuntime().config.render_height)},
+                           VkExtent2D{uint32_t(dsr::GetRuntime().config.frame_width),
+                                      uint32_t(dsr::GetRuntime().config.frame_height)},
                            hud_boxed_now, &d.dyn);
         if (sharp_src) {
             const float kx = float(extent.width) / float(sharp_rw_), ky = float(extent.height) / float(sharp_rh_);
@@ -11425,8 +11437,8 @@ private:
         // or its whole height on a narrower one, spans the frame that way as the game made it: in the box it ended
         // at the box's edges, a hard line across the picture. (Along the other axis the box is the whole frame.)
         const RuntimeConfig& cfg = dsr::GetRuntime().config;
-        const bool band = !full && ((full_w && hud_box_w_ < cfg.render_width && hud_box_h_ >= cfg.render_height) ||
-                                    (full_h && hud_box_h_ < cfg.render_height && hud_box_w_ >= cfg.render_width));
+        const bool band = !full && ((full_w && hud_box_w_ < cfg.frame_width && hud_box_h_ >= cfg.frame_height) ||
+                                    (full_h && hud_box_h_ < cfg.frame_height && hud_box_w_ >= cfg.frame_width));
         const uint64_t hash = st_.program[0]->hash;
         const int kind = full ? 1 : band ? 2 : 0;
         if (hud_box_logged_.insert(hash * 4 + uint64_t(kind)).second)
@@ -11574,6 +11586,7 @@ private:
     // depth-tested draws into a full-size depth buffer) and their text and effects, some in the corner zones, were
     // moved and bunched up. The HUD comes after the world in a frame, so the count is known by then.
     uint64_t frame_world_draws_ = 0;
+    int frame3d_w_ = 0, frame3d_h_ = 0, frame3d_logged_w_ = 0, frame3d_logged_h_ = 0, frame3d_logs_ = 0;
     bool HudInWorld() const { return frame_world_draws_ >= 64; }
     // Counts a 2D HUD draw that stays where the game puts it (kind 0: its vertices cannot be read, 1: in no zone, 2:
     // drawn after a full-screen draw) and logs the first few different ones: what they are decides whether

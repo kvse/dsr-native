@@ -44,6 +44,7 @@ static int g_failures = 0;
 #include "hle/nvn/tex_disk_cache.h"
 #include "runtime/cheat_vm.h"
 #include "runtime/hud_markers.h"
+#include "runtime/render_size.h"
 
 #define CHECK(cond)                                                              \
     do {                                                                         \
@@ -1063,6 +1064,20 @@ static void TestFlatMapSweep() {
     CHECK(m.size() == 1 && m.Find(1) && *m.Find(1) == 10);
 }
 
+static void TestRenderSize() {
+    auto is = [](dsr::RenderSize r, int w, int h, int fw, int fh) {
+        return r.width == w && r.height == h && r.frame_width == fw && r.frame_height == fh;
+    };
+    const float wide = 16.0f / 9.0f;
+    CHECK(is(dsr::ComputeRenderSize(wide, 1.0f, false), 1280, 720, 1280, 720));
+    CHECK(is(dsr::ComputeRenderSize(wide, 1.0f, true), 1280, 720, 1920, 1080));
+    CHECK(is(dsr::ComputeRenderSize(wide, 0.75f, true), 968, 544, 1452, 816));  // heights in steps of 8
+    CHECK(is(dsr::ComputeRenderSize(4.0f / 3.0f, 1.0f, true), 960, 720, 1440, 1080));
+    // Wider than 16:9: handheld keeps 720 lines, docked stays within the 1920 wide frame buffers.
+    CHECK(is(dsr::ComputeRenderSize(20.0f / 9.0f, 1.0f, false), 1600, 720, 1600, 720));
+    CHECK(is(dsr::ComputeRenderSize(20.0f / 9.0f, 1.0f, true), 1280, 576, 1920, 864));
+}
+
 static void TestHudMarkers() {
     CHECK(dsr::HudSiteBuilds().size() == 3);
     for (const auto& build : dsr::HudSiteBuilds())
@@ -1932,6 +1947,7 @@ int main() {
         {"geometry_spill", TestGeometrySpill},
         {"depth_pass", TestDepthPass},
         {"hud_markers", TestHudMarkers},
+        {"render_size", TestRenderSize},
         {"bc_decode_rows", TestBcDecodeRows},
         {"tex_disk_cache", TestTexDiskCache},
         {"cheats", TestCheats},
