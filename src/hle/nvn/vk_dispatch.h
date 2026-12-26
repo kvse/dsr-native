@@ -115,6 +115,7 @@
     X(vkQueueSubmit)                 \
     X(vkQueueWaitIdle)               \
     X(vkResetCommandBuffer)          \
+    X(vkResetCommandPool)            \
     X(vkResetDescriptorPool)         \
     X(vkResetFences)                 \
     X(vkUnmapMemory)                 \

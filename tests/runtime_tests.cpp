@@ -20,6 +20,7 @@
 #include "hle/nvn.h"
 #include "hle/nvn/backend.h"
 #include "hle/nvn/draw_bindings.h"
+#include "hle/nvn/driver_cost.h"
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
 #include "hle/nvn/depth_pass.h"
@@ -1873,6 +1874,77 @@ static void TestAsyncDrawGuard() {
     CHECK(b.exhausted == 2 && b.peak == Us{4100} && b.spent == Us{7600});
 }
 
+// Every draw must see the sets and offsets it asked for, whichever calls were left out.
+static void TestSetBindings() {
+    using namespace dsr::hle::nvn;
+    for (bool lean : {false, true}) {
+        SetBindings<int, uint32_t> b;
+        std::mt19937 rng(173);
+        uint32_t gpu_set[2] = {}, gpu_off[2][36] = {}, gpu_n[2] = {}, left = 0, singles = 0;
+        int gpu_layout = -1;
+        for (int i = 0; i < 20000; i++) {
+            if (rng() % 500 == 0) b = {}, gpu_layout = -1;  // a new command buffer
+            const int layout = 1 + int(rng() % 40 == 0);
+            const uint32_t n[2] = {uint32_t(rng() % 4), uint32_t(rng() % 3)};
+            const uint32_t sets[2] = {1 + uint32_t(rng() % 2), 1 + uint32_t(rng() % 2)};
+            uint32_t off[36];
+            for (uint32_t k = 0; k < n[0] + n[1]; k++) off[k] = (rng() % 2) * 256;
+            int calls = 0;
+            left += b.Update(layout, sets, off, n[0], n[1], lean,
+                             [&](uint32_t first, const uint32_t* s, uint32_t count, uint32_t n_off, const uint32_t* o) {
+                calls++;
+                singles += count == 1;
+                CHECK(first + count <= 2);
+                if (layout != gpu_layout) CHECK(first == 0 && count == 2);  // the other set would be disturbed
+                gpu_layout = layout;
+                uint32_t at = 0;
+                for (uint32_t k = 0; k < count; k++) {
+                    gpu_set[first + k] = s[k];
+                    gpu_n[first + k] = n[first + k];
+                    for (uint32_t j = 0; j < n[first + k]; j++) gpu_off[first + k][j] = o[at++];
+                }
+                CHECK(at == n_off);
+            });
+            CHECK(calls <= 1 && gpu_layout == layout);
+            uint32_t at = 0;
+            for (int k = 0; k < 2; k++) {
+                CHECK(gpu_set[k] == sets[k] && gpu_n[k] == n[k]);
+                for (uint32_t j = 0; j < n[k]; j++) CHECK(gpu_off[k][j] == off[at++]);
+            }
+        }
+        CHECK(left == singles && (lean ? singles > 1000 : singles == 0));
+    }
+}
+
+static int g_fake_calls = 0;
+static int FakeDriverCall(int a, int b) { return ++g_fake_calls, a * 10 + b; }
+static void TestDriverCost() {
+    using namespace dsr::hle::nvn;
+    int (*fn)(int, int) = &FakeDriverCall;
+    WrapDriverCall<DriverCall::Draw>(fn);
+    auto* wrapped = fn;
+    WrapDriverCall<DriverCall::Draw>(fn);  // again: must not wrap itself (it would never return)
+    CHECK(fn == wrapped && fn != &FakeDriverCall);
+    DriverCost& c = g_driver_cost;
+    c = {};
+    int timed = 0;
+    for (uint32_t i = 0; i < DriverCost::kEvery * 3; i++) {
+        c.BeginBuffer();
+        timed += c.on;
+        CHECK(fn(4, 2) == 42);
+        c.EndBuffer();
+        CHECK(fn(1, 1) == 11);
+    }
+    CHECK(timed == 3 && g_fake_calls == int(DriverCost::kEvery) * 6);
+    const auto& e = c.entries[int(DriverCall::Draw)];
+    CHECK(e.calls + e.long_calls == 3);
+    c.Add(DriverCall::Barrier, DriverCost::kLongNs + 1);
+    c.Add(DriverCall::Index, 5000);
+    const std::string s = c.Take(0);
+    CHECK(s.find("3 of 51 command buffers") == 0 && s.find("index buffer 0.0 ms (1 calls, 5.00 us each)") != std::string::npos);
+    CHECK(c.entries[int(DriverCall::Barrier)].long_calls == 0 && c.buffers == 0);
+}
+
 static void TestDrawBindings() {
     dsr::hle::nvn::DrawBindings<uint32_t, uint64_t, int> state;
     struct Binding { uint32_t binding, buf; uint64_t off; };
@@ -1948,6 +2020,8 @@ int main() {
         {"movie_source", TestMovieSource},
         {"async_draw_guard", TestAsyncDrawGuard},
         {"draw_bindings", TestDrawBindings},
+        {"set_bindings", TestSetBindings},
+        {"driver_cost", TestDriverCost},
         {"lz4", TestLz4},
         {"shader_disk_cache", TestShaderDiskCache},
         {"sha256", TestSha256},

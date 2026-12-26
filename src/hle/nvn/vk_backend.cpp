@@ -56,6 +56,7 @@
 #include "hle/nvn/backend.h"
 #include "hle/nvn/async_draw_guard.h"
 #include "hle/nvn/draw_bindings.h"
+#include "hle/nvn/driver_cost.h"
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
 #include "hle/nvn/depth_pass.h"
@@ -196,6 +197,24 @@ void LoadDeviceFunctions(VkDevice device) {
     if (auto f = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name))) name = f;
     DSR_VK_DEVICE_FUNCS(DSR_VK_LOAD)
 #undef DSR_VK_LOAD
+    // The recorder's calls, timed on a few command buffers (driver_cost.h).
+    WrapDriverCall<DriverCall::Pipeline>(vkCmdBindPipeline);
+    WrapDriverCall<DriverCall::BindSets>(vkCmdBindDescriptorSets);
+    WrapDriverCall<DriverCall::Vertex>(vkCmdBindVertexBuffers);
+    WrapDriverCall<DriverCall::Index>(vkCmdBindIndexBuffer);
+    WrapDriverCall<DriverCall::Push>(vkCmdPushConstants);
+    WrapDriverCall<DriverCall::Viewport>(vkCmdSetViewport);
+    WrapDriverCall<DriverCall::Scissor>(vkCmdSetScissor);
+    WrapDriverCall<DriverCall::Blend>(vkCmdSetBlendConstants);
+    WrapDriverCall<DriverCall::StencilRef>(vkCmdSetStencilReference);
+    WrapDriverCall<DriverCall::StencilWrite>(vkCmdSetStencilWriteMask);
+    WrapDriverCall<DriverCall::StencilCompare>(vkCmdSetStencilCompareMask);
+    WrapDriverCall<DriverCall::Bias>(vkCmdSetDepthBias);
+    WrapDriverCall<DriverCall::Draw>(vkCmdDraw);
+    WrapDriverCall<DriverCall::DrawIndexed>(vkCmdDrawIndexed);
+    WrapDriverCall<DriverCall::Barrier>(vkCmdPipelineBarrier);
+    WrapDriverCall<DriverCall::Timestamp>(vkCmdWriteTimestamp);
+    WrapDriverCall<DriverCall::End>(vkEndCommandBuffer);
 }
 constexpr VkDeviceSize kStreamSize = 48ull << 20;  // per slot (four slots)
 constexpr VkDeviceSize kMaxUniformRange = 65536;
@@ -2156,6 +2175,8 @@ private:
         if (pipeline_cache_) vkDestroyPipelineCache(d, pipeline_cache_, nullptr);
         for (VkSemaphore sem : {acquire_sem_, render_sem_})
             if (sem) vkDestroySemaphore(d, sem, nullptr);
+        for (Slot& sl : slots_)
+            if (sl.cmd_pool) vkDestroyCommandPool(d, sl.cmd_pool, nullptr);
         if (pool_) vkDestroyCommandPool(d, pool_, nullptr);  // and its command buffers
         vkDestroyDevice(d, nullptr);
         device_ = VK_NULL_HANDLE;
@@ -3531,6 +3552,8 @@ private:
         else if (en13.dynamicRendering) {
             begin_rendering_ = reinterpret_cast<PFN_vkCmdBeginRendering>(vkGetDeviceProcAddr(device_, "vkCmdBeginRendering"));
             end_rendering_ = reinterpret_cast<PFN_vkCmdEndRendering>(vkGetDeviceProcAddr(device_, "vkCmdEndRendering"));
+            WrapDriverCall<DriverCall::BeginPass>(begin_rendering_);
+            WrapDriverCall<DriverCall::EndPass>(end_rendering_);
         }
         if (dsr::GetRuntime().config.bc_astc)
             LOGI(kTag, "settings bc_astc = 1 (experimental): %s", features_.textureCompressionASTC_LDR
@@ -3570,6 +3593,14 @@ private:
         for (Slot& sl : slots_) {
             VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
             cai.commandPool = pool_;
+            if (dsr::GetRuntime().config.driver_lean) {
+                // A pool of its own: reset as a whole, its memory is kept for the next recording.
+                VkCommandPoolCreateInfo spi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+                spi.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+                spi.queueFamilyIndex = family_;
+                if (vkCreateCommandPool(device_, &spi, nullptr, &sl.cmd_pool) == VK_SUCCESS) cai.commandPool = sl.cmd_pool;
+                else sl.cmd_pool = VK_NULL_HANDLE;
+            }
             cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             cai.commandBufferCount = 1;
             vkAllocateCommandBuffers(device_, &cai, &sl.cmd);
@@ -5729,8 +5760,7 @@ private:
     // Everything recorded state-skipping relies on starts over with a new command buffer.
     void InvalidateBoundState() {
         bound_pipeline_ = VK_NULL_HANDLE;
-        bound_layout_ = VK_NULL_HANDLE;
-        bound_sets_[0] = bound_sets_[1] = VK_NULL_HANDLE;
+        bound_sets_ = {};
         dyn_valid_ = false;
         bindings_ = {};
         push_valid_ = false;
@@ -5740,10 +5770,19 @@ private:
         Rec([this, i = slot_](VkCommandBuffer) {
             cmd_ = slots_[i].cmd;
             InvalidateBoundState();
-            vkResetCommandBuffer(cmd_, 0);
+            DriverCost& cost = g_driver_cost;
+            cost.BeginBuffer();
+            const int64_t t0 = cost.on ? DriverCost::Now() : 0;
+            if (slots_[i].cmd_pool) vkResetCommandPool(device_, slots_[i].cmd_pool, 0);
+            else vkResetCommandBuffer(cmd_, 0);
+            const int64_t t1 = cost.on ? DriverCost::Now() : 0;
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             vkBeginCommandBuffer(cmd_, &bi);
+            if (cost.on) {
+                cost.Add(DriverCall::Reset, t1 - t0);
+                cost.Add(DriverCall::Begin, DriverCost::Now() - t1);
+            }
             if (VkQueryPool occ = slots_[i].occ) vkCmdResetQueryPool(cmd_, occ, 0, kOccQueries);
             if (VkQueryPool ts = slots_[i].ts) {
                 vkCmdResetQueryPool(cmd_, ts, 0, 2);
@@ -5969,6 +6008,7 @@ private:
         }
         if (sl.ts) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sl.ts, 1);
         vkEndCommandBuffer(cmd_);
+        g_driver_cost.EndBuffer();
         VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
@@ -8967,14 +9007,17 @@ private:
         dk.Add(layouts[0]);
         dk.Add(layouts[1]);
         uint32_t dyn_offsets[36];
-        uint32_t dyn_count = 0;
+        uint32_t dyn_count = 0, dyn_set[2] = {};  // in all, and of each set (the writes are in set order)
         bool persistable = true;
         for (uint32_t i = 0; i < d.n_ubo; i++) {
             const UboWrite& u = ubo_writes[i];
             dk.Add(u.set);
             dk.Add(u.binding);
             dk.Add(u.info);  // for dynamic ones: buffer, 0, range (the same for every draw of the list)
-            if (u.dynamic && dyn_count < 36) dyn_offsets[dyn_count++] = u.dyn_offset;
+            if (u.dynamic && dyn_count < 36) {
+                dyn_offsets[dyn_count++] = u.dyn_offset;
+                dyn_set[u.set & 1]++;
+            }
             // Only sets whose uniform buffers all take dynamic offsets can outlive the list: a fixed offset
             // points at this list's data in the stream, which a later list overwrites.
             persistable &= u.dynamic;
@@ -9001,6 +9044,8 @@ private:
             desc_reused_++;
         } else {
             bool persistent = false;
+            const bool timed = g_driver_cost.on;
+            const int64_t t0 = timed ? DriverCost::Now() : 0;
             if (persist_pool_ && persistable && !persist_full_) {
                 VkDescriptorSetAllocateInfo pai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
                 pai.descriptorPool = persist_pool_;
@@ -9015,6 +9060,8 @@ private:
                 skipped_desc_++;
                 return;
             }
+            const int64_t t1 = timed ? DriverCost::Now() : 0;
+            if (timed) g_driver_cost.Add(DriverCall::AllocSets, t1 - t0);
             VkWriteDescriptorSet writes[192];  // at most 36 uniform + 144 texture/image bindings
             uint32_t n = 0;
             for (uint32_t i = 0; i < d.n_ubo && n < 192; i++) {
@@ -9038,6 +9085,7 @@ private:
                 w.pImageInfo = &t.info;
             }
             if (n) vkUpdateDescriptorSets(device_, n, writes, 0, nullptr);
+            if (timed) g_driver_cost.Add(DriverCall::WriteSets, DriverCost::Now() - t1);
             desc_cache_.Insert(dk.h, {sets[0], sets[1]});
             if (persistent) persist_cache_.Insert(dk.h, {sets[0], sets[1]});
         }
@@ -9046,16 +9094,13 @@ private:
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipeline);
             bound_pipeline_ = d.pipeline;
         }
-        if (d.layout != bound_layout_ || sets[0] != bound_sets_[0] || sets[1] != bound_sets_[1] ||
-            dyn_count != bound_dyn_count_ || memcmp(dyn_offsets, bound_dyn_, dyn_count * 4) != 0) {
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d.layout, 0, 2, sets, dyn_count, dyn_offsets);
-            if (d.layout != bound_layout_) push_valid_ = false;
-            bound_layout_ = d.layout;
-            bound_sets_[0] = sets[0];
-            bound_sets_[1] = sets[1];
-            bound_dyn_count_ = dyn_count;
-            memcpy(bound_dyn_, dyn_offsets, dyn_count * 4);
-        }
+        if (d.layout != bound_sets_.layout) push_valid_ = false;
+        saved_set_binds_ += bound_sets_.Update(d.layout, sets, dyn_offsets, dyn_set[0], dyn_set[1],
+            dsr::GetRuntime().config.driver_lean,
+            [&](uint32_t first, const VkDescriptorSet* s, uint32_t count, uint32_t n_off, const uint32_t* off) {
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d.layout, first, count, s, n_off, off);
+                set_binds_++;
+            });
         saved_vertex_binds_ += bindings_.Vertices(vb, d.n_vb,
             [cb](uint32_t first, uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets) {
                 vkCmdBindVertexBuffers(cb, first, count, buffers, offsets);
@@ -10565,6 +10610,17 @@ private:
         LOGI(kTag, "buffer binds saved (last 10 s): %llu vertex, %llu index",
              (unsigned long long)saved_vertex_binds_, (unsigned long long)saved_index_binds_);
         saved_vertex_binds_ = saved_index_binds_ = 0;
+        LOGI(kTag, "descriptor binds (last 10 s): %llu calls, %llu of them with only the set that changed (driver_lean %d)",
+             (unsigned long long)set_binds_, (unsigned long long)saved_set_binds_,
+             int(dsr::GetRuntime().config.driver_lean));
+        set_binds_ = saved_set_binds_ = 0;
+        {
+            // What one pair of clock reads adds to a timed call.
+            const int64_t c0 = DriverCost::Now();
+            for (int i = 0; i < 255; i++) (void)DriverCost::Now();
+            const double clock_ns = double(DriverCost::Now() - c0) / 256.0;
+            LOGI(kTag, "driver calls (last 10 s): %s", g_driver_cost.Take(clock_ns).c_str());
+        }
         if (rec_started_) {
             LOGI(kTag, "recorder thread: busy %.0f ms in the last 10 s; render thread waited %.0f ms for it; %llu batches "
                  "(%llu woke it); %llu extra descriptor pools; %llu draws without descriptor sets",
@@ -13170,6 +13226,7 @@ private:
     };
     struct Slot {
         VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkCommandPool cmd_pool = VK_NULL_HANDLE;  // driver_lean: holds cmd alone (else cmd is from pool_)
         VkFence fence = VK_NULL_HANDLE;
         bool pending = false;
         std::vector<Readback> readbacks;
@@ -13222,10 +13279,8 @@ private:
     uint64_t saved_vertex_binds_ = 0, saved_index_binds_ = 0;
     float bound_push_[4] = {};
     bool push_valid_ = false;
-    VkPipelineLayout bound_layout_ = VK_NULL_HANDLE;
-    VkDescriptorSet bound_sets_[2] = {};
-    uint32_t bound_dyn_[36] = {};
-    uint32_t bound_dyn_count_ = 0;
+    SetBindings<VkPipelineLayout, VkDescriptorSet> bound_sets_;
+    uint64_t set_binds_ = 0, saved_set_binds_ = 0;
 
     // diagnostics
     uint64_t last_video_present_ = 0, video_cadence_[5] = {};

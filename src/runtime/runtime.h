@@ -202,6 +202,10 @@ struct RuntimeConfig {
     // short stall). Performance mode sets 64.
     int geo_cache_mb = 192;
     bool geo_spill = true;  // 0 waits for the next busy segment instead of using spare stream space.
+    // driver_lean: fewer and cheaper calls into the Vulkan driver while recording (the recorder is what limits an
+    // Adreno 810 on its system driver, #173): a command pool per submission, reset as a whole, and only the descriptor
+    // set that changed bound again. 0 = as before, for comparison.
+    bool driver_lean = true;
     bool geo_incremental = true;  // 0 times the original full geometry table rebuild for comparison.
     // geo_watch: geometry ranges that stayed the same are watched for writes (page protection, hle/os/write_watch.h)
     // instead of being hashed again every frame; 0 = hash them every frame as before.

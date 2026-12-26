@@ -829,6 +829,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "geo_cache_mb")) cfg->geo_cache_mb = std::clamp(v, 32, 512);
             else if (!strcmp(key, "geo_incremental")) cfg->geo_incremental = v != 0;
             else if (!strcmp(key, "geo_spill")) cfg->geo_spill = v != 0;
+            else if (!strcmp(key, "driver_lean")) cfg->driver_lean = v != 0;
             else if (!strcmp(key, "geo_watch")) cfg->geo_watch = v != 0;
             else if (!strcmp(key, "pipeline_preload")) cfg->pipeline_preload = v != 0;
             else if (!strcmp(key, "anisotropy")) cfg->anisotropy = v < 0 ? -1 : std::min(v, 16);
@@ -1081,7 +1082,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
     LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, depth_discard %d, pvr_safe %d, perf_hints %d, pipeline_preload %d",
          cfg->cpu_scaling, cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu), int(cfg->depth_discard),
          int(cfg->pvr_safe), int(cfg->perf_hints), int(cfg->pipeline_preload));
-    LOGI(kTag, "settings: early_depth %d", int(cfg->early_depth));
+    LOGI(kTag, "settings: early_depth %d, driver_lean %d", int(cfg->early_depth), int(cfg->driver_lean));
     if (!g_custom_game_dir.empty()) LOGI(kTag, "settings: game_dir %s", g_custom_game_dir.c_str());
     LOGI(kTag, "settings: touch controls %s, opacity %.2f, camera speed %.2f%s", g_touch.enabled ? "on" : "off",
          g_touch.opacity, g_touch.camera_speed, g_touch.camera_invert ? ", camera inverted" : "");
