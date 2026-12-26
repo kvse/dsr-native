@@ -597,14 +597,22 @@ public final class TouchControls extends View implements InputManager.InputDevic
     private int mStickPointer = -1;
     // Dynamic stick: the left stick fades out after STICK_IDLE_MS untouched (STICK_FADE_MS long) and shows again
     // under the finger. With the stick fixed in place it always stays.
-    private static final long STICK_IDLE_MS = 4000, STICK_FADE_MS = 500;
+    private static final long STICK_IDLE_MS = 4000, STICK_FADE_MS = 500, STICK_HELD_MS = 500;
     private long mStickIdleSince = android.os.SystemClock.uptimeMillis();
     private final Runnable mStickFadeTick = new Runnable() {
         @Override
         public void run() {
+            if (!sDynStick) return;  // turned on again: dynStickChanged starts it
+            // Held (or being edited): nothing fades, only looked at again now and then. Its idle time still counts
+            // from the last release, so the wait below came out negative and this ran back to back on the UI thread
+            // for as long as the stick was held (issue #181: ~100 MB/s of garbage, frames over 33 ms while walking).
+            if (mStickPointer >= 0 || mEditing) {
+                postDelayed(this, STICK_HELD_MS);
+                return;
+            }
             final float a = stickAlpha();
             invalidate();
-            if (a > 0f) postDelayed(this, a < 1f ? 16 : STICK_IDLE_MS - stickIdleMs() + 1);
+            if (a > 0f) postDelayed(this, a < 1f ? 16 : Math.max(16, STICK_IDLE_MS - stickIdleMs() + 1));
         }
     };
 
@@ -1984,7 +1992,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
     private static final int SP_BASE = 0, SP_BASE_ON = 1, SP_NUB = 2, SP_NUB_ON = 3, SP_RING = 4, SP_RNUB = 5,
             SP_BUTTONS = 6;  // button i: SP_BUTTONS + 2 i (+ 1 pressed)
     private int[] mSprites;  // per sprite: x, y, w, h in the atlas
-    private String mAtlasSig;
+    private long mAtlasSig;  // of the looks in the atlas (atlasSig)
     private final float[] mQuads = new float[9 * 64];
     private boolean mGpuActive;  // the renderer draws the controls
     private boolean mCpuHolds;   // this view's layer still shows controls drawn here
@@ -2110,16 +2118,33 @@ public final class TouchControls extends View implements InputManager.InputDevic
         return n + 1;
     }
 
+    /** Everything the atlas depends on, as one number (compared at every touch: it must not allocate). */
+    private long atlasSig(Map<String, Bitmap> skin) {
+        long h = mix(0xCBF29CE484222325L, System.identityHashCode(skin));
+        h = mix(h, Float.floatToIntBits(mStickRadius));
+        h = mix(h, Float.floatToIntBits(mRRadius));
+        h = mix(h, Float.floatToIntBits(mText.getTextSize()));
+        h = mix(h, Float.floatToIntBits(mStroke.getStrokeWidth()));
+        for (int i = 0; i < mButtons.size(); i++) {
+            final Button b = mButtons.get(i);
+            h = mix(h, Float.floatToIntBits(b.w));
+            h = mix(h, Float.floatToIntBits(b.h));
+            h = mix(h, b.round ? 1 : 0);
+            h = mix(h, b.bit);
+        }
+        return h;
+    }
+
+    private static long mix(long h, long v) {
+        h = (h ^ v) * 0x9E3779B97F4A7C15L;
+        return h ^ (h >>> 32);
+    }
+
     /** Draws every part's looks into an atlas and sends it, when the looks changed. */
     private void ensureAtlas() {
         final Map<String, Bitmap> skin = sSkin;
-        StringBuilder sig = new StringBuilder();
-        sig.append(System.identityHashCode(skin)).append('/').append(mStickRadius).append('/').append(mRRadius)
-                .append('/').append(mText.getTextSize()).append('/').append(mStroke.getStrokeWidth());
-        for (Button b : mButtons)
-            sig.append('|').append(b.w).append(',').append(b.h).append(',').append(b.round).append(',').append(b.bit);
-        final String key = sig.toString();
-        if (key.equals(mAtlasSig) && mSprites != null) return;
+        final long key = atlasSig(skin);
+        if (key == mAtlasSig && mSprites != null) return;
         // Sizes: each part's box plus room for its outline.
         final int pad = (int) Math.ceil(mStroke.getStrokeWidth()) + 3;
         final int count = SP_BUTTONS + 2 * mButtons.size();
