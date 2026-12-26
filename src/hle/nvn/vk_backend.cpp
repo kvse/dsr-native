@@ -58,6 +58,7 @@
 #include "hle/nvn/draw_bindings.h"
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
+#include "hle/nvn/gpu_speed.h"
 #include "hle/nvn/depth_pass.h"
 #include "hle/nvn/bc_decode.h"
 #include "hle/nvn/astc_encode.h"
@@ -1479,6 +1480,26 @@ public:
         prof_presented_ = presented_;
         return first;
     }
+    // Whether the phone holds the GPU's clock down (heat, power): once when it starts, once when it ends, and with the
+    // 10 s of samples in between.
+    GpuSpeed gpu_speed_;
+    void NoteGpuSpeed(const std::string& pass, double ms, double frame_ms) {
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        const double budget = 1000.0 / std::max(1, dsr::FrameRateNow());
+        const GpuSpeed::Change change = gpu_speed_.Sample(pass, ms, frame_ms, budget, now);
+        if (!gpu_speed_.speed) return;
+        const std::string phone = dsr::platform::PhoneState();
+        if (change == GpuSpeed::Change::Started)
+            LOGW(kTag, "GPU THROTTLING started about %.0f s ago: the phone runs the GPU at %.0f%% of its best speed this "
+                 "session although a frame needs %.1f ms of the %.1f available (heat or power limit) | %s",
+                 now - gpu_speed_.since_s, gpu_speed_.speed * 100, frame_ms, budget, phone.c_str());
+        else if (change == GpuSpeed::Change::Ended)
+            LOGW(kTag, "GPU throttling ended: back at %.0f%% of its best speed; throttled %.0f s in all this session, %d "
+                 "times | %s", gpu_speed_.speed * 100, gpu_speed_.LimitedSeconds(now), gpu_speed_.episodes, phone.c_str());
+        else
+            LOGI(kTag, "GPU speed: %.0f%% of the best this session%s (throttled %.0f s so far)", gpu_speed_.speed * 100,
+                 gpu_speed_.limited ? ", THROTTLED" : "", gpu_speed_.LimitedSeconds(now));
+    }
     // A few frames later: reads the timestamps (no waiting) and logs the frame's GPU time by pass.
     void ProfCollect() {
         if (prof_state_ != kProfPending || presented_ < prof_presented_ + 3) return;
@@ -1526,6 +1547,11 @@ public:
         for (size_t i = 0; i < v.size() && i < 14; i++) line += v[i].second;
         LOGI(kTag, "GPU time by pass (one frame: %.1f ms, %u passes%s):%s", total, passes,
              prof_count_ >= kProfMax ? ", cut short" : "", line.c_str());
+        for (auto& [label, a] : by)  // the pass whose work never changes (gpu_speed.h)
+            if (label.rfind("no targets ", 0) == 0 && a.passes == 1 && a.draws == 1) {
+                NoteGpuSpeed(label, a.ms, total);
+                break;
+            }
         // The shaders of the costliest passes: each one's biggest draw (in its slowest interval).
         std::vector<std::pair<double, std::string>> bigs;
         for (auto& [label, a] : by) {

@@ -478,6 +478,61 @@ void SetPaused(bool paused) {
                                   : "resumed");
 }
 bool IsPaused() { return g_paused.load(std::memory_order_relaxed); }
+namespace {
+std::mutex g_phone_state_mutex;
+std::string g_phone_state;
+long ReadLong(const std::string& path) {
+    long v = -1;
+    if (FILE* f = fopen(path.c_str(), "r")) {
+        if (fscanf(f, "%ld", &v) != 1) v = -1;
+        fclose(f);
+    }
+    return v;
+}
+}  // namespace
+void SetPhoneState(const std::string& s) {
+    std::lock_guard<std::mutex> lk(g_phone_state_mutex);
+    g_phone_state = s;
+}
+std::string PhoneState() {
+    std::lock_guard<std::mutex> lk(g_phone_state_mutex);
+    return g_phone_state;
+}
+std::string ClockLimits() {
+    std::string out;
+    int first = -1;
+    long limit = 0, highest = 0;
+    auto flush = [&](int last) {
+        if (first < 0) return;
+        char s[80];
+        const std::string cpus = std::to_string(first) + (last > first ? "-" + std::to_string(last) : "");
+        snprintf(s, sizeof(s), "%s %s %ld of %ld MHz", out.empty() ? "CPU limits" : ",", cpus.c_str(), limit / 1000,
+                 highest / 1000);
+        out += s;
+        first = -1;
+    };
+    for (int cpu = 0; cpu < 16; cpu++) {
+        const std::string dir = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpufreq/";
+        const long l = ReadLong(dir + "scaling_max_freq"), h = ReadLong(dir + "cpuinfo_max_freq");
+        if (l <= 0 || h <= 0) {
+            flush(cpu - 1);
+            continue;
+        }
+        if (first >= 0 && (l != limit || h != highest)) flush(cpu - 1);
+        if (first < 0) first = cpu, limit = l, highest = h;
+    }
+    flush(15);
+    if (out.empty()) out = "CPU limits not readable";
+    const std::string gpu = "/sys/class/kgsl/kgsl-3d0/";  // Adreno; closed to apps on most phones
+    const long clk = ReadLong(gpu + "gpuclk"), top = ReadLong(gpu + "max_gpuclk");
+    if (clk > 0) {
+        out += ", GPU clock " + std::to_string(clk / 1000000) + " MHz";
+        if (top > 0) out += " (limit " + std::to_string(top / 1000000) + ")";
+    } else {
+        out += ", GPU clock not readable";
+    }
+    return out;
+}
 double WaitWhilePaused(int grace_ms) {
     if (!g_paused.load(std::memory_order_acquire)) return 0;
     const auto start = std::chrono::steady_clock::now();
