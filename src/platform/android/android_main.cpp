@@ -1995,21 +1995,54 @@ bool g_start_retry = false;  // StartGame wants another try on the next poll tim
 
 // Android's thermal status (AThermal, API 30+), every 2 s, for fps = auto's heat cap (dsr::SetThermalStatus).
 // Looked up at run time: the app's minimum API level is lower.
-void StartThermalWatch() {
-    std::thread([] {
+// Every 10 s it also logs the phone's state: battery temperature, charge and saver, Android's thermal headroom and the
+// clock limits, for reports of a game that slows down after a while (#173).
+std::string PhoneStateFromJava(JavaVM* vm) {
+    JNIEnv* env = nullptr;
+    if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return "";
+    std::string s;
+    if (jobject activity = CurrentActivity(env)) {
+        jclass cls = env->GetObjectClass(activity);
+        jmethodID m = cls ? env->GetMethodID(cls, "phoneState", "()Ljava/lang/String;") : nullptr;
+        if (m && !env->ExceptionCheck()) {
+            jstring js = static_cast<jstring>(env->CallObjectMethod(activity, m));
+            if (!env->ExceptionCheck() && js) s = JString(env, js);
+        }
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    vm->DetachCurrentThread();  // frees the local references
+    return s;
+}
+void StartThermalWatch(JavaVM* vm) {
+    std::thread([vm] {
         pthread_setname_np(pthread_self(), "dsr-thermal");
         void* lib = dlopen("libandroid.so", RTLD_NOW);
         using Acquire = void* (*)();
         using Status = int (*)(void*);
         auto acquire = lib ? reinterpret_cast<Acquire>(dlsym(lib, "AThermal_acquireManager")) : nullptr;
         auto status = lib ? reinterpret_cast<Status>(dlsym(lib, "AThermal_getCurrentThermalStatus")) : nullptr;
+        using Headroom = float (*)(void*, int);  // API 31
+        auto headroom = lib ? reinterpret_cast<Headroom>(dlsym(lib, "AThermal_getThermalHeadroom")) : nullptr;
         void* mgr = acquire && status ? acquire() : nullptr;
-        if (!mgr) {
-            LOGI(kTag, "thermal status: not available on this Android version (fps auto has no heat cap)");
-            return;
-        }
-        for (;;) {
-            dsr::SetThermalStatus(status(mgr));
+        if (!mgr) LOGI(kTag, "thermal status: not available on this Android version (fps auto has no heat cap)");
+        for (int n = 0;; n++) {
+            const int st = mgr ? status(mgr) : -1;
+            if (mgr) dsr::SetThermalStatus(st);
+            if (n % 5 == 0 && !dsr::platform::IsPaused()) {
+                std::string s = PhoneStateFromJava(vm);
+                static const char* kNames[] = {"none", "light", "moderate", "severe", "critical", "emergency", "shutdown"};
+                s += std::string(s.empty() ? "" : ", ") + "thermal status " + (st >= 0 && st <= 6 ? kNames[st] : "unknown");
+                // Asked for at most every 10 s: more often, Android answers NaN.
+                const float h = mgr && headroom ? headroom(mgr, 0) : NAN;
+                if (std::isfinite(h)) {
+                    char t[64];
+                    snprintf(t, sizeof(t), ", heat %.0f%% of the way to severe throttling", h * 100);
+                    s += t;
+                }
+                s += ", " + dsr::platform::ClockLimits();
+                dsr::platform::SetPhoneState(s);
+                LOGI(kTag, "phone state: %s", s.c_str());
+            }
             std::this_thread::sleep_for(std::chrono::seconds(2));
         }
     }).detach();
@@ -2181,7 +2214,7 @@ void StartGame(android_app* app) {
     StartRumble(app);
     StartSettingsMenu(app, base, cfg);
     const dsr::RuntimeConfig run_cfg = cfg;
-    StartThermalWatch();
+    StartThermalWatch(app->activity->vm);
     std::thread([run_cfg] {
         std::string err;
         if (!dsr::LoadGame(run_cfg, &err)) {

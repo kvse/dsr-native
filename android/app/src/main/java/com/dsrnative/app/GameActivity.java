@@ -6,13 +6,16 @@ import android.app.Dialog;
 import android.app.NativeActivity;
 import android.content.ClipData;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.ParcelFileDescriptor;
+import android.os.PowerManager;
 import android.os.StatFs;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
@@ -71,6 +74,28 @@ public class GameActivity extends NativeActivity {
 
     public static int storageAccess() {
         return sStorage;
+    }
+
+    /** Battery and power state for the log (read by native code every 10 s): these explain a slowed-down GPU. */
+    public String phoneState() {
+        StringBuilder s = new StringBuilder();
+        Intent b = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (b != null) {
+            int temp = b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0);
+            int level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1), scale = b.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+            int plugged = b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0), status = b.getIntExtra(BatteryManager.EXTRA_STATUS, 0);
+            s.append(String.format(Locale.ROOT, "battery %.1f C, %d%%, ", temp / 10f, scale > 0 ? level * 100 / scale : level));
+            s.append(status == BatteryManager.BATTERY_STATUS_CHARGING ? "charging"
+                    : status == BatteryManager.BATTERY_STATUS_FULL ? "full"
+                    : plugged != 0 ? "plugged in but not charging" : "not charging");
+            if (plugged != 0)
+                s.append(plugged == BatteryManager.BATTERY_PLUGGED_AC ? " (charger)"
+                        : plugged == BatteryManager.BATTERY_PLUGGED_USB ? " (USB)"
+                        : plugged == BatteryManager.BATTERY_PLUGGED_WIRELESS ? " (wireless)" : " (other)");
+        }
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        if (pm != null) s.append(s.length() > 0 ? ", " : "").append("battery saver ").append(pm.isPowerSaveMode() ? "ON" : "off");
+        return s.toString();
     }
 
     /** The app folder (AppFolder), or null while the player chooses it or its files are moved. Read by native code. */

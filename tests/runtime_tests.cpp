@@ -23,6 +23,7 @@
 #include "hle/nvn/driver_cost.h"
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
+#include "hle/nvn/gpu_speed.h"
 #include "hle/nvn/depth_pass.h"
 #include "platform/android/pause_state.h"
 #include "hle/nvn/state.h"
@@ -1946,6 +1947,27 @@ static void TestDriverCost() {
     CHECK(c.entries[int(DriverCall::Barrier)].long_calls == 0 && c.buffers == 0);
 }
 
+// Times from a #173 log (13:40, Turnip): full speed, held down, full speed again.
+static void TestGpuSpeed() {
+    using namespace dsr::hle::nvn;
+    using C = GpuSpeed::Change;
+    GpuSpeed g;
+    const std::string p = "no targets 242x136";
+    CHECK(g.Sample(p, 0.61, 28.8, 16.7, 0) == C::None && g.speed == 0);  // nothing to compare with yet
+    g = {};
+    CHECK(g.Sample(p, 0.24, 12.8, 16.7, 0) == C::None);
+    CHECK(g.Sample(p, 0.23, 13.0, 16.7, 10) == C::None);
+    CHECK(g.Sample(p, 0.44, 12.0, 16.7, 20) == C::None && !g.suspect);  // slow with time to spare: a normal low clock
+    CHECK(g.Sample(p, 0.61, 28.8, 16.7, 30) == C::None && g.suspect);
+    CHECK(g.Sample(p, 0.23, 12.0, 16.7, 40) == C::None && !g.suspect);  // a single dip
+    CHECK(g.Sample(p, 0.61, 28.8, 16.7, 50) == C::None);
+    CHECK(g.Sample(p, 0.61, 28.8, 16.7, 60) == C::Started && g.limited && g.LimitedSeconds(60) == 10);
+    CHECK(g.Sample(p, 0.60, 10.0, 16.7, 70) == C::None && g.limited);   // a light scene: still held down
+    CHECK(g.Sample("no targets 160x90", 0.10, 9, 16.7, 75) == C::None && g.limited);  // another render scale
+    CHECK(g.Sample(p, 0.22, 11.7, 16.7, 80) == C::Ended && g.LimitedSeconds(200) == 30 && g.episodes == 1);
+    CHECK(g.Sample(p, 0, 11.7, 16.7, 90) == C::None);
+}
+
 static void TestDrawBindings() {
     dsr::hle::nvn::DrawBindings<uint32_t, uint64_t, int> state;
     struct Binding { uint32_t binding, buf; uint64_t off; };
@@ -2023,6 +2045,7 @@ int main() {
         {"draw_bindings", TestDrawBindings},
         {"set_bindings", TestSetBindings},
         {"driver_cost", TestDriverCost},
+        {"gpu_speed", TestGpuSpeed},
         {"lz4", TestLz4},
         {"shader_disk_cache", TestShaderDiskCache},
         {"sha256", TestSha256},
