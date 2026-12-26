@@ -206,14 +206,22 @@ extern std::atomic<uint64_t> g_pool_ranges_version;
 // registers ~6,000 separate pools, many smaller than 64 KB: with 64 KB keys, pools sharing a block kept
 // replacing each other's entry (~1.1 million misses per 10 s, nearly all of them replacements). Each entry holds
 // its whole pool and the pool-list version it was found under (a destroyed pool invalidates every entry at once
-// without clearing the table). Allocated on a thread's first check (320 KB).
+// without clearing the table). Allocated on a thread's first check (332 KiB).
 struct GuestRangeCache {
     static constexpr int kEntries = 16384;
     static constexpr unsigned kShift = 12;
     static unsigned Slot(uintptr_t a) { return unsigned((a >> kShift) ^ (a >> (kShift + 14))) & (kEntries - 1); }
     uintptr_t lo[kEntries] = {}, hi[kEntries] = {};
     uint32_t version[kEntries] = {};
+    // A second chance for pools alternating in the same slot. Only touched on primary misses.
+    struct Victim {
+        uintptr_t lo, hi;
+        uint64_t version;
+    };
+    static constexpr unsigned kVictims = 512;
+    Victim victims[kVictims] = {};
 };
+uint64_t TakeGuestRangeVictimHits();
 bool GuestRangeValidSlow(uint64_t addr, size_t size, GuestRangeCache* cache);
 // Diagnostics since the last call: slow-path lookups, how many were outside every pool, pools registered,
 // pools created / destroyed, cache entries replaced by another pool's.

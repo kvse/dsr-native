@@ -85,6 +85,12 @@ public:
                 }
         }
         if ((size() + 1) * 2 > cur_.cap) {
+            // A replacement needs no growth. Moving cur_ to old_ first would leave the
+            // stale value there, able to overwrite this update when its slot migrates.
+            if (Slot* s = FindSlot(cur_, key)) {
+                s->val = v;
+                return s->val;
+            }
             if (old_.slots) MoveSome(old_.cap);  // still moving from the last grow: finish it first
             old_ = cur_;
             old_.scan = 0;
@@ -104,6 +110,49 @@ public:
         }
     }
     size_t size() const { return cur_.count + old_.count; }
+    // Incremental in-place filtering for caches that validate every hit. Keeps allocated capacity.
+    // Insert/Find may run between calls. A value inserted behind the cursor is checked next sweep.
+    // Like Insert, this invalidates Find pointers. Finish a probe-chain repair even if over budget.
+    struct Sweep {
+        size_t next = 0, capacity = 0;
+    };
+    template <typename F>
+    bool RetainSome(Sweep& sweep, size_t budget, F keep) {
+        static_assert(kPlain, "in-place filtering requires plain cache entries");
+        if (old_.slots) {
+            // Growth changes slot indices. Finish migrating in bounded steps before filtering.
+            sweep = {};
+            MoveSome(budget);
+            return false;
+        }
+        if (sweep.capacity != cur_.cap) sweep = {0, cur_.cap};
+        Table& t = cur_;
+        size_t work = 0;
+        while (sweep.next < t.cap && work < budget) {
+            size_t hole = sweep.next;
+            Slot& s = t.slots[hole];
+            ++work;
+            if (s.gen != t.gen || keep(s.val)) {
+                ++sweep.next;
+                continue;
+            }
+            // Close the hole only with keys whose probe path crosses it, including wraparound.
+            // Recheck this slot on the next iteration in case another stale key moved here.
+            for (size_t i = (hole + 1) & t.mask; t.slots[i].gen == t.gen; i = (i + 1) & t.mask) {
+                ++work;
+                const size_t home = Index(t, t.slots[i].key);
+                if (((hole - home) & t.mask) < ((i - home) & t.mask)) {
+                    t.slots[hole] = t.slots[i];
+                    hole = i;
+                }
+            }
+            t.slots[hole].gen = 0;
+            --t.count;
+        }
+        if (sweep.next < t.cap) return false;
+        sweep = {};
+        return true;
+    }
     // Keeps the entries `keep(value)` accepts (a rebuild: pointers from Find are invalid after it).
     template <typename F>
     void Retain(F keep) {

@@ -780,11 +780,14 @@ void TakeGuestRangeKeepStats(uint64_t* kept, uint64_t* dropped) {
     *kept = g_range_kept.exchange(0, std::memory_order_relaxed);
     *dropped = g_range_dropped.exchange(0, std::memory_order_relaxed);
 }
-// One per thread that checks game memory, kept for the thread's life (a few threads: 320 KB each).
+static std::atomic<uint64_t> g_range_victim_hits{0};
+uint64_t TakeGuestRangeVictimHits() {
+    return g_range_victim_hits.exchange(0, std::memory_order_relaxed);
+}
+// One per thread that checks game memory, kept for the thread's life (a few threads: 332 KiB each).
 GuestRangeCache* NewGuestRangeCache() { return new GuestRangeCache(); }
 
 bool GuestRangeValidSlow(uint64_t addr, size_t size, GuestRangeCache* cache) {
-    g_range_slow.fetch_add(1, std::memory_order_relaxed);
     // Called many times per draw (~5% of the render thread with a 4-entry cache and a lock on misses): each
     // thread keeps a copy of the sorted pool list, refreshed only when pools change, and searches it lock-free.
     // The inline fast path (backend.h) answers repeats inside the pool found last without a call; this fills it.
@@ -804,6 +807,23 @@ bool GuestRangeValidSlow(uint64_t addr, size_t size, GuestRangeCache* cache) {
     thread_local std::vector<Range> pending;
     if (addr + size < addr) return false;
     const uintptr_t lo = uintptr_t(addr), hi = uintptr_t(addr + size);
+    const unsigned slot = GuestRangeCache::Slot(lo);
+    auto& victim = cache->victims[slot % GuestRangeCache::kVictims];
+    const uint64_t version = g_pool_ranges_version.load(std::memory_order_acquire);
+    // Never carry a victim across a removal. Only the primary has removal-history checks below.
+    if (victim.hi && victim.version == version && lo >= victim.lo && hi <= victim.hi) {
+        const auto hit = victim;
+        if (cache->version[slot] == uint32_t(version))
+            victim = {cache->lo[slot], cache->hi[slot], version};
+        else
+            victim = {};
+        cache->lo[slot] = hit.lo;
+        cache->hi[slot] = hit.hi;
+        cache->version[slot] = uint32_t(version);
+        g_range_victim_hits.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    g_range_slow.fetch_add(1, std::memory_order_relaxed);
     auto rebuild = [&] {  // g_pool_range_mutex held
         cached_added = g_pool_ranges_added.load(std::memory_order_relaxed);
         ranges.clear();
@@ -819,7 +839,6 @@ bool GuestRangeValidSlow(uint64_t addr, size_t size, GuestRangeCache* cache) {
         g_range_merged.store(ranges.size(), std::memory_order_relaxed);
         rebuilt_version = g_pool_ranges_version.load(std::memory_order_relaxed);
     };
-    const uint64_t version = g_pool_ranges_version.load(std::memory_order_acquire);
     const uint64_t added = g_pool_ranges_added.load(std::memory_order_acquire);
     if (version != cached_version || added != cached_added) {
         std::lock_guard<std::mutex> lk(g_pool_range_mutex);
@@ -836,7 +855,6 @@ bool GuestRangeValidSlow(uint64_t addr, size_t size, GuestRangeCache* cache) {
     }
     // A cached entry found under an older version, covering the question: still valid if none of the memory
     // removed since then overlaps it.
-    const unsigned slot = GuestRangeCache::Slot(lo);
     if (cache->hi[slot] && lo >= cache->lo[slot] && hi <= cache->hi[slot] &&
         int32_t(cache->version[slot] - uint32_t(rebuilt_version)) >= 0) {
         const uint32_t found = cache->version[slot];
@@ -888,8 +906,10 @@ bool GuestRangeValidSlow(uint64_t addr, size_t size, GuestRangeCache* cache) {
             }
             return false;
         }
-        if (cache->hi[slot] && cache->version[slot] == uint32_t(cached_version))
+        if (cache->hi[slot] && cache->version[slot] == uint32_t(cached_version)) {
+            victim = {cache->lo[slot], cache->hi[slot], cached_version};
             g_range_evicted.fetch_add(1, std::memory_order_relaxed);
+        }
         cache->lo[slot] = p.lo;
         cache->hi[slot] = p.hi;
         cache->version[slot] = uint32_t(cached_version);

@@ -42,6 +42,28 @@ import java.util.Locale;
  * mode: a swipe from the screen edge shows them for a moment), and the game may draw under a display cutout.
  */
 public class GameActivity extends NativeActivity {
+    // Device interactivity, not the optional companion display's power state.
+    private boolean watchingScreen;
+    private final android.content.BroadcastReceiver screenReceiver = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(android.content.Context context, Intent intent) {
+            if (watchingScreen) syncScreenState();
+        }
+    };
+
+    void watchScreen() {
+        if (watchingScreen || isDestroyed() || isFinishing()) return;
+        android.content.IntentFilter filter = new android.content.IntentFilter(Intent.ACTION_SCREEN_OFF);
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        registerReceiver(screenReceiver, filter);
+        watchingScreen = true;
+        syncScreenState();
+    }
+
+    private void syncScreenState() {
+        android.os.PowerManager power = getSystemService(android.os.PowerManager.class);
+        if (power != null) SettingsMenu.nativeScreenOff(!power.isInteractive());
+    }
+
     // Access to Download/DSRNative (game files, saves, settings): 0 = waiting for the player's answer,
     // 1 = granted, 2 = refused (the game then falls back to the app's private folder). Read by native code.
     private static volatile int sStorage = 0;
@@ -694,6 +716,10 @@ public class GameActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        if (watchingScreen) {
+            watchingScreen = false;
+            unregisterReceiver(screenReceiver);
+        }
         KeepAliveService.apply(this, false);  // the notification goes with the game
         // Android can destroy this activity and create a new one while the game keeps running (time on the home
         // screen): overlays and the menu go with this one, the new one gets its own (android_main re-attaches them).
@@ -706,6 +732,7 @@ public class GameActivity extends NativeActivity {
 
     @Override
     protected void onResume() {
+        if (watchingScreen) syncScreenState();
         super.onResume();
         // Back from the "All files access" settings screen: on, the game starts; still off, asked again.
         if (mAsked && mPausedSinceAsk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

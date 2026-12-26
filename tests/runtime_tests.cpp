@@ -19,6 +19,11 @@
 #include "hle/nvn/async_draw_guard.h"
 #include "hle/nvn.h"
 #include "hle/nvn/backend.h"
+#include "hle/nvn/draw_bindings.h"
+#include "hle/nvn/mailbox_feedback.h"
+#include "hle/nvn/geometry_spill.h"
+#include "hle/nvn/depth_pass.h"
+#include "platform/android/pause_state.h"
 #include "hle/nvn/state.h"
 #include "hle/nvn/layout.h"
 #include "hle/nvn/shader/translator.h"
@@ -39,6 +44,7 @@ static int g_failures = 0;
 #include "hle/nvn/bc_decode.h"
 #include "hle/nvn/tex_disk_cache.h"
 #include "runtime/cheat_vm.h"
+#include "runtime/hud_markers.h"
 
 #define CHECK(cond)                                                              \
     do {                                                                         \
@@ -1000,8 +1006,232 @@ struct BitWriter {
     }
 };
 static int Interp(int a, int c, int w) { return (a * (64 - w) + c * w + 32) >> 6; }
-// The row-copy BcDecode against the earlier texel-by-texel one: random blocks of every kind, sizes with and without
-// edge blocks.
+static void TestFlatMapSweep() {
+    using Map = dsr::hle::nvn::FlatMap<uint64_t>;
+    // At the growth threshold key 1 would migrate after the first 32 slots, undoing its update.
+    Map full(128);
+    for (uint64_t k = 0; k < 64; ++k) full.Insert(k, k);
+    full.Insert(1, 99);
+    for (uint64_t k = 64; k < 72; ++k) full.Insert(k, k);
+    CHECK(full.size() == 72 && full.Find(1) && *full.Find(1) == 99);
+    Map::Sweep sweep;
+    const auto live = [](uint64_t v) { return v % 3 != 0; };
+    // Put half a table on one chain crossing slot zero. Check every live key after each deletion.
+    Map chain(32);
+    uint64_t keys[16];
+    int n = 0;
+    for (uint64_t k = 1; n < 16; ++k) {
+        if ((k * 0x9E3779B97F4A7C15ull >> 59) != 29) continue;
+        keys[n] = k;
+        chain.Insert(k, uint64_t(n++));
+    }
+    bool done = false;
+    for (int step = 0; step < 100 && !done; ++step) {
+        done = chain.RetainSome(sweep, 1, live);
+        for (int i = 0; i < n; ++i) {
+            auto* v = chain.Find(keys[i]);
+            CHECK(v ? *v == uint64_t(i) : !live(i));
+        }
+    }
+    CHECK(done && chain.size() == 10);
+    // Start during a grow, force further growth between slices and replace stale keys with live values.
+    Map m(1024);
+    for (uint64_t k = 0; k <= 512; ++k) m.Insert(k, k);
+    CHECK(!m.RetainSome(sweep, 4, live));
+    for (uint64_t k = 513; k < 8192; ++k) {
+        m.Insert(k, k);
+        if (k % 37 == 0) m.RetainSome(sweep, 64, live);
+        if (k % 3 == 0) m.Insert(k - 513, k + 1);
+    }
+    // A fresh pass also covers entries inserted behind the first pass.
+    sweep = {};
+    done = false;
+    for (int step = 0; step < 10000 && !done; ++step) done = m.RetainSome(sweep, 31, live);
+    CHECK(done);
+    size_t count = 0;
+    for (uint64_t k = 0; k < 8192; ++k) {
+        const uint64_t expected = !live(k) && k + 513 < 8192 ? k + 514 : k;
+        const auto* v = m.Find(k);
+        if (live(expected)) ++count;
+        CHECK(v ? *v == expected && live(expected) : !live(expected));
+    }
+    CHECK(m.size() == count);
+    CHECK(!m.RetainSome(sweep, 1, live));
+    m.Clear();
+    m.Insert(1, 10);
+    sweep = {};
+    CHECK(m.RetainSome(sweep, 65536, live));
+    CHECK(m.size() == 1 && m.Find(1) && *m.Find(1) == 10);
+}
+
+static void TestHudMarkers() {
+    CHECK(dsr::HudSiteBuilds().size() == 3);
+    for (const auto& build : dsr::HudSiteBuilds())
+        for (const auto& s : build.sites)
+            for (int width : {512, 960, 1280, 1600, 1680, 1920}) {
+                uint32_t to[3];
+                s.Patched(width, to);
+                const uint32_t r = s.from[0] & 31;
+                // The sites load one register, used by all three instructions, in order.
+                CHECK((s.from[1] & 31) == r && (s.from[1] >> 5 & 31) == r && (s.from[2] >> 5 & 31) == r);
+                CHECK(s.at[0] < s.at[1] && s.at[1] < s.at[2]);
+                CHECK((to[0] & 0xFFE0001F) == (0x52A00000 | r) && (to[1] & 0xFFE0001F) == (0x72800000 | r));
+                const uint32_t bits = (to[0] >> 5 & 0xFFFF) << 16 | (to[1] >> 5 & 0xFFFF);
+                float value;
+                memcpy(&value, &bits, 4);
+                CHECK(value == (s.kind == dsr::HudSite::LimitX ? 1280.0f
+                                : s.kind == dsr::HudSite::LimitY ? 720.0f : width * 0.5625f));
+                CHECK((to[2] & 0x3FF) == (r << 5 | (s.from[2] & 31)));
+                CHECK((to[2] >> 10) == ((s.from[2] >> 24) == 0x0D ? 0x4E0C1C00u >> 10 : 0x1E270000u >> 10));
+            }
+}
+
+static void TestDepthPass() {
+    using dsr::hle::nvn::DepthPass;
+    DepthPass images[5];
+    // Reference the former per-frame serial tables even across splits and skipped frames.
+    for (uint64_t frame = 0; frame < 40; ++frame) {
+        uint32_t count[5] = {}, seg[5] = {};
+        for (int i = 0; i < 1600; ++i) {
+            const unsigned j = (i * 7 + frame) % (1 + frame % 5);
+            const bool resumed = i < 400 || i % 13 == 0;
+            CHECK(images[j].Count(frame) == count[j]);
+            if (resumed && count[j]) seg[j] = std::min<uint32_t>(seg[j] + 1, 255);
+            else {
+                ++count[j];
+                seg[j] = 0;
+            }
+            const uint64_t serial = 100 + j;
+            const uint64_t ordinal = std::min<uint32_t>(count[j] - 1, 255);
+            const uint64_t key = ((serial << 16) | (ordinal << 8) | seg[j]) + 1;
+            CHECK(images[j].Begin(serial, frame, resumed) == key);
+            CHECK(images[j].Count(frame) == count[j]);
+        }
+    }
+    auto parked = images[0];
+    CHECK(parked.Count(39) == images[0].Count(39));
+    CHECK(!parked.Count(40));
+    CHECK(parked.Begin(100, 42, true) == (100ull << 16) + 1);
+}
+
+static void TestGeometrySpill() {
+    using dsr::hle::nvn::GeometrySpill;
+    GeometrySpill spill;
+    constexpr uint64_t room = GeometrySpill::kReserve + 64 + 15;
+    CHECK(!spill.Try(64, room - 1));
+    CHECK(!spill.Try(UINT64_MAX, room));
+    CHECK(!spill.bytes);
+    CHECK(spill.Try(64, room));
+    CHECK(spill.Try(GeometrySpill::kLimit - 64, 48ull << 20));
+    CHECK(!spill.Try(64, 48ull << 20));
+    CHECK(spill.bytes == GeometrySpill::kLimit);
+    spill = {};
+    CHECK(spill.Try(GeometrySpill::kLimit, 48ull << 20));
+}
+
+static void TestAndroidPauseReasons() {
+    using State = dsr::android::PauseState;
+    using R = State::Reason;
+    State state;
+    CHECK(state.Set(R::Menu, false));
+    CHECK(!state.Set(R::Background, false));
+    CHECK(state.Set(R::Menu, true));
+    CHECK(state.Set(R::Background, true));  // PAUSE
+    CHECK(state.Set(R::Background, true));  // STOP
+    CHECK(state.Set(R::Menu, false));       // delayed settings dismissal
+    CHECK(state.Set(R::ScreenOff, true));
+    CHECK(state.Set(R::Background, false));
+    CHECK(!state.Set(R::ScreenOff, false));
+    CHECK(state.Set(R::ScreenOff, true));   // sleep without activity pause
+    CHECK(state.Set(R::Menu, true));
+    CHECK(state.Set(R::ScreenOff, false));
+    CHECK(state.Set(R::Background, true));
+    CHECK(state.Set(R::Background, false));
+    CHECK(!state.Set(R::Menu, false));
+}
+
+static void TestMailboxPredictive() {
+    using dsr::hle::nvn::MailboxFeedback;
+    MailboxFeedback f;
+    // Two ordinary reports, both heavier than typical and finishing closer to the compositor.
+    auto report = [&](uint32_t id, double gpu, double margin, int64_t start, int64_t now) {
+        return f.Predict(16.7, 9, margin, false, id, gpu, 11, start, now);
+    };
+    CHECK(!report(1, 14, 6, 10, 50).correction_ms);
+    auto s = report(2, 14, 5, 20, 60);
+    CHECK(s.predicted && s.correction_ms == -1.25 && !s.error_ms);
+    // Already queued reports cannot stack corrections, even once the old cooldown expires.
+    for (int i = 3; i <= 6; ++i) {
+        s = report(i, 14, 1, i * 10, 70);
+        CHECK(s.in_flight && !s.correction_ms && !s.error_ms);
+    }
+    s = report(7, 14, 1, 80, 120);
+    CHECK(!s.in_flight && !s.predicted && s.correction_ms == -3);
+    // A sustained shift can act on the first fresh report even within three reports.
+    CHECK(report(8, 14, 6, 130, 160).predicted);
+    f = {};
+    CHECK(!report(1, 8, 12, 10, 50).predicted);
+    CHECK(!report(3, 8, 12, 30, 70).predicted);  // skipped ID breaks the trend
+    CHECK(!report(4, -1, 12, 40, 80).predicted);
+    CHECK(!report(5, 8, 12, 50, 90).predicted);
+    s = report(6, 8, 12, 60, 100);
+    CHECK(s.predicted && s.correction_ms > 0 && s.correction_ms <= 1.25);
+    f = {};
+    CHECK(!report(1, 14, 12, 10, 50).predicted);  // GPU and margin disagree
+    CHECK(!report(2, 14, 6, 20, 60).predicted);
+    CHECK(!report(3, 14, 6, 0, 70).predicted);
+    CHECK(!report(4, 14, 6, 90, 80).predicted);
+    CHECK(!report(5, 14, 6, 1, 400000000).predicted);
+    CHECK(!f.Predict(16.7, 9, 6, true, 6, 14, 11, 400000010, 400000050).predicted);
+}
+
+static void TestMailboxFeedback() {
+    dsr::hle::nvn::MailboxFeedback f;
+    auto s = f.Update(16.7, 9, 10, false);
+    CHECK(s.error_ms == 1 && s.correction_ms == 0 && !s.suppressed);
+    s = f.Update(16.7, 9, 1, true);
+    CHECK(s.correction_ms == -3 && s.error_ms == 0);
+    // A batch of delayed reports must not undo or stack the first correction.
+    CHECK(f.Update(16.7, 9, 1, true).suppressed);
+    CHECK(f.Update(16.7, 9, 16, false).suppressed);
+    CHECK(f.Update(16.7, 9, 10, false).error_ms == 0);
+    CHECK(f.Update(16.7, 9, 16, false).correction_ms == 3);
+    f = {};
+    CHECK(f.Update(16.7, 9, 8, true).correction_ms == -1);
+    f = {};
+    CHECK(f.Update(16.7, 9, 2, false).correction_ms == -3);
+    f = {};
+    s = f.Update(8.33, 4.2, 0, true);
+    CHECK(s.correction_ms < 0 && s.correction_ms >= -1.5);
+}
+
+static void TestGuestRangeCollisions() {
+    using namespace dsr::hle::nvn;
+    // Two disjoint pools on the same page always share a primary cache slot.
+    alignas(4096) static uint8_t storage[4096];
+    static uint8_t builders[2][64], pools[2][256];
+    for (int i = 0; i < 2; ++i) {
+        Nvn<void (*)(void*)>("nvnMemoryPoolBuilderSetDefaults")(builders[i]);
+        Nvn<void (*)(void*, void*, size_t)>("nvnMemoryPoolBuilderSetStorage")(builders[i], storage + i * 2048, 1024);
+        CHECK(Nvn<bool (*)(void*, const void*)>("nvnMemoryPoolInitialize")(pools[i], builders[i]));
+    }
+    const uint64_t a = uintptr_t(storage), b = a + 2048;
+    CHECK(GuestRangeValid(a, 64));
+    CHECK(GuestRangeValid(b, 64));
+    TakeGuestRangeVictimHits();
+    for (int i = 0; i < 1000; ++i) CHECK(GuestRangeValid((i & 1) ? b : a, 1024));
+    CHECK(TakeGuestRangeVictimHits() == 1000);
+    CHECK(!GuestRangeValid(a + 1023, 2));
+    CHECK(!GuestRangeValid(a + 1500, 1));
+    CHECK(!GuestRangeValid(a, SIZE_MAX));
+    auto finalize = Nvn<void (*)(void*)>("nvnMemoryPoolFinalize");
+    finalize(pools[0]);  // a is the victim
+    CHECK(!GuestRangeValid(a, 64));
+    CHECK(GuestRangeValid(b, 64));
+    finalize(pools[1]);
+    CHECK(!GuestRangeValid(b, 64));
+}
+
 // Game memory checks after pools are destroyed: only the destroyed memory stops being valid, whether the thread's
 // cache entries are carried over or the pool list is rebuilt (more removals than are kept pending).
 static void TestGuestRangeAfterDestroy() {
@@ -1041,6 +1271,8 @@ static void TestGuestRangeAfterDestroy() {
     CHECK(!GuestRangeValid(at(0, 16), 64));
 }
 
+// The row-copy BcDecode against the earlier texel-by-texel one: random blocks of every kind, sizes with and without
+// edge blocks.
 static void TestBcDecodeRows() {
     using dsr::hle::nvn::BcKind;
     uint32_t seed = 12345;
@@ -1641,11 +1873,81 @@ static void TestAsyncDrawGuard() {
     CHECK(b.exhausted == 2 && b.peak == Us{4100} && b.spent == Us{7600});
 }
 
+static void TestDrawBindings() {
+    dsr::hle::nvn::DrawBindings<uint32_t, uint64_t, int> state;
+    struct Binding { uint32_t binding, buf; uint64_t off; };
+    // Compare the result of the new range binds with individual slot updates.
+    uint32_t buffers[16]{}, expected[16]{};
+    uint64_t offsets[16]{}, expected_offsets[16]{};
+    auto draw = [&](const Binding* inputs, uint32_t n) {
+        uint32_t changes = 0, calls = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            auto [slot, buf, off] = inputs[i];
+            if (expected[slot] != buf || expected_offsets[slot] != off) ++changes;
+            expected[slot] = buf;
+            expected_offsets[slot] = off;
+        }
+        auto saved = state.Vertices(inputs, n, [&](uint32_t first, uint32_t count, const auto* b, const auto* o) {
+            ++calls;
+            CHECK(count && first + count <= 16);
+            for (uint32_t i = 0; i < count; ++i) {
+                CHECK(buffers[first + i] != b[i] || offsets[first + i] != o[i]);
+                buffers[first + i] = b[i];
+                offsets[first + i] = o[i];
+            }
+        });
+        CHECK(calls + saved == changes);
+        CHECK(!memcmp(buffers, expected, sizeof buffers));
+        CHECK(!memcmp(offsets, expected_offsets, sizeof offsets));
+        return calls;
+    };
+    Binding vb[16] = {{0, 1, 0}, {1, 2, 64}, {2, 1, 128}, {15, 3, 0}};
+    CHECK(draw(vb, 4) == 2);
+    CHECK(draw(vb, 4) == 0);
+    vb[0].off = vb[2].off = 256;
+    CHECK(draw(vb, 4) == 2);  // unchanged middle slot
+    std::mt19937 rng(173);
+    for (int i = 0; i < 4096; ++i) {
+        uint32_t n = 0;
+        for (uint32_t slot = 0; slot < 16; ++slot)
+            if (rng() & 1) vb[n++] = {slot, uint32_t(1 + rng() % 3), (rng() % 4) * 16};
+        draw(vb, n);
+    }
+
+    uint32_t bound = 0, calls = 0;
+    int format = 0;
+    uint64_t base = 0;
+    auto indexed = [&](uint32_t buf, uint64_t off, int type, uint32_t stride) {
+        bool saved = state.Indices(buf, off, type, stride, 12, [&](auto b, auto o, auto t) {
+            ++calls;
+            bound = b;
+            base = o;
+            format = t;
+        });
+        CHECK(bound == buf && format == type);
+        CHECK(base + uint64_t(state.first) * stride == off);
+        return saved;
+    };
+    CHECK(!indexed(1, 128, 1, 2) && calls == 1);
+    CHECK(indexed(1, 0, 1, 2) && calls == 1);
+    CHECK(!indexed(1, 0, 1, 2) && calls == 1);
+    CHECK(!indexed(1, 128, 2, 4) && calls == 2);
+    CHECK(indexed(1, 512, 2, 4) && calls == 2);
+    CHECK(!indexed(2, 512, 2, 4) && calls == 3);
+    CHECK(!indexed(2, uint64_t(UINT32_MAX - 1) * 4, 2, 4) && state.first == 0);
+    CHECK(!indexed(2, 7, 2, 4) && state.first == 0);
+    CHECK(!indexed(2, 32, 3, 0) && state.first == 0);
+    state = {};  // a new command buffer must rebind everything
+    CHECK(!indexed(2, 32, 3, 0) && calls == 7);
+    CHECK(state.buffers[15] == 0);
+}
+
 int main() {
     struct T { const char* name; void (*fn)(); } tests[] = {
         {"area_background", TestAreaBackground},
         {"movie_source", TestMovieSource},
         {"async_draw_guard", TestAsyncDrawGuard},
+        {"draw_bindings", TestDrawBindings},
         {"lz4", TestLz4},
         {"shader_disk_cache", TestShaderDiskCache},
         {"sha256", TestSha256},
@@ -1660,9 +1962,17 @@ int main() {
         {"bc1_to_astc", TestBc1ToAstc},
         {"bc3_to_astc", TestBc3ToAstc},
         {"flat_map", TestFlatMap},
+        {"flat_map_sweep", TestFlatMapSweep},
         {"astc_block_sizes", TestAstcBlockSizes},
         {"bc7_bc6h", TestBc7Bc6h},
         {"guest_range_after_destroy", TestGuestRangeAfterDestroy},
+        {"guest_range_collisions", TestGuestRangeCollisions},
+        {"mailbox_feedback", TestMailboxFeedback},
+        {"mailbox_predictive", TestMailboxPredictive},
+        {"android_pause_reasons", TestAndroidPauseReasons},
+        {"geometry_spill", TestGeometrySpill},
+        {"depth_pass", TestDepthPass},
+        {"hud_markers", TestHudMarkers},
         {"bc_decode_rows", TestBcDecodeRows},
         {"tex_disk_cache", TestTexDiskCache},
         {"cheats", TestCheats},

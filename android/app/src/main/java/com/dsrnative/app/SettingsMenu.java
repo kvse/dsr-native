@@ -67,6 +67,7 @@ public final class SettingsMenu {
     static native boolean nativeApply(String key, String value);
     /** The menu opened (true) or closed: the game is held while it shows. */
     static native void nativeMenuOpen(boolean open);
+    static native void nativeScreenOff(boolean off);
     /** Frames shown on screen so far (the FPS counter). */
     static native long nativeFrames();
     static native int nativeFrameGraph(int series, float[] out);  // 0: game frames, 1: on screen (ms, oldest first)
@@ -126,6 +127,8 @@ public final class SettingsMenu {
     /** Called by native code at game start. */
     public static void configure(Activity activity, String settingsPath, String driversDir, String runningDriver,
             String gameDir, String defaultGameDir) {
+        // Native callbacks have been registered at this point, including after activity recreation.
+        if (activity instanceof GameActivity) activity.runOnUiThread(((GameActivity) activity)::watchScreen);
         sSettingsPath = settingsPath;
         sDriversDir = driversDir;
         sRunningDriver = runningDriver == null || runningDriver.isEmpty() ? "system" : runningDriver;

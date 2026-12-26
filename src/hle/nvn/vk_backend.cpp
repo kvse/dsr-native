@@ -19,12 +19,14 @@
 #include <android/choreographer.h>
 #include <android/looper.h>
 #include <pthread.h>
+#include <time.h>
 #include <vulkan/vulkan.h>
 #include <adrenotools/bcenabler.h>
 #include <adrenotools/driver.h>
 #include <sys/system_properties.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cctype>
@@ -53,6 +55,10 @@
 #include "common/platform.h"
 #include "hle/nvn/backend.h"
 #include "hle/nvn/async_draw_guard.h"
+#include "hle/nvn/draw_bindings.h"
+#include "hle/nvn/mailbox_feedback.h"
+#include "hle/nvn/geometry_spill.h"
+#include "hle/nvn/depth_pass.h"
 #include "hle/nvn/bc_decode.h"
 #include "hle/nvn/astc_encode.h"
 #include "hle/nvn/postfx_spv.h"
@@ -559,7 +565,11 @@ struct Key64 {
 };
 struct VecHash {
     size_t operator()(const std::vector<uint32_t>& v) const { return size_t(Fnv(v.data(), v.size() * 4)); }
+    template <size_t N>
+    size_t operator()(const std::array<uint32_t, N>& v) const { return size_t(Fnv(v.data(), N * 4)); }
 };
+using SetLayoutKey = std::array<uint32_t, 5>;
+using PipelineLayoutKey = std::array<uint32_t, 4>;
 
 // ---- objects ------------------------------------------------------------------------------------------------
 struct Image {
@@ -608,6 +618,7 @@ struct Image {
     // depth_discard: the depth this image's last pass left, until its next use shows whether it was needed (0 = none
     // pending); store_dropped: that pass did not store it (predicted unneeded).
     uint64_t store_key = 0;
+    DepthPass depth_pass;
     bool store_dropped = false;
     // Ever had depth written by a fragment shader (gl_FragDepth): depth tests against it are done in the shader.
     bool fragdepth_written = false;
@@ -724,6 +735,8 @@ public:
     // Work timed as it happens, for the slow-list breakdown (never reset: a slow list takes differences). The draw
     // phases time one draw in 8, which misses or multiplies a single expensive one (an area's textures).
     struct ListWork {
+        double geometry_wait_ms = 0;
+        uint64_t geometry_waits = 0;
         double upload_ms = 0, convert_ms = 0, check_ms = 0, create_ms = 0, hash_ms = 0, copy_ms = 0;
         uint64_t convert_levels = 0, checks = 0, creates = 0, hash_bytes = 0, copy_bytes = 0;
     };
@@ -779,7 +792,9 @@ public:
                 case CmdType::SetRenderTargets:
                     if (capture_active_) CaptureEndOfPass();
                     st_.num_rt = c.num_rt;
-                    st_.rts = c.rts ? *c.rts : std::vector<TexRef>{};
+                    // Reuse the previous target list's storage across pass changes.
+                    if (c.rts) st_.rts.assign(c.rts->begin(), c.rts->end());
+                    else st_.rts.clear();
                     for (size_t i = 0; i < st_.rts.size(); i++)
                         if (st_.rts[i].valid && IsWatchedTexture(st_.rts[i].addr) && watch_logs_++ < 40)
                             LOGI(kTag, "face texture diagnostics: @%llx set as render target %zu (list %llu)",
@@ -1020,15 +1035,36 @@ public:
     }
     int slow_lists_logged_ = 0;
     std::chrono::steady_clock::time_point slow_window_;
-    void CheckSlowList(const ListMarks& a) {
+    struct ListTrace {
+        using Clock = std::chrono::steady_clock;
+        static int64_t ThreadNs() {
+            timespec t{};
+            if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0) return -1;
+            return int64_t(t.tv_sec) * 1'000'000'000 + t.tv_nsec;
+        }
+        int64_t cpu_start = ThreadNs();
+        Clock::time_point setup, checks, prep, commands, writeback, submit;
+    };
+    void CheckSlowList(const ListMarks& a, const ListTrace& trace) {
         const ListMarks b = Marks();
         const double ms = std::chrono::duration<double, std::milli>(b.t - a.t).count();
-        if (ms < 25) return;
+        if (ms < (sc_mailbox_ ? 16.67 : 25.0)) return;
+        const int64_t cpu_end = ListTrace::ThreadNs();
         if (b.t - slow_window_ > std::chrono::seconds(10)) {
             slow_window_ = b.t;
             slow_lists_logged_ = 0;
         }
         if (slow_lists_logged_++ >= 8) return;
+        const double cpu = trace.cpu_start >= 0 && cpu_end >= trace.cpu_start ?
+                           (cpu_end - trace.cpu_start) / 1e6 : -1.0;
+        auto elapsed = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
+        // Inclusive wall times. Off-CPU includes blocking waits as well as descheduling.
+        LOGI(kTag, "slow list stages (ms): list %llu, CPU %.2f off-CPU %.2f | setup %.2f checks/readbacks %.2f "
+             "geometry prep %.2f commands %.2f writeback %.2f end/submit %.2f finish %.2f",
+             (unsigned long long)list_counter_, cpu, cpu < 0 ? -1.0 : std::max(0.0, ms - cpu),
+             elapsed(a.t, trace.setup), elapsed(trace.setup, trace.checks), elapsed(trace.checks, trace.prep),
+             elapsed(trace.prep, trace.commands), elapsed(trace.commands, trace.writeback),
+             elapsed(trace.writeback, trace.submit), elapsed(trace.submit, b.t));
         LOGI(kTag, "slow list: %.1f ms, %llu draws, %llu passes, %llu barriers | waited %.1f ms for the recorder, %.1f ms "
              "for the GPU | %llu pipelines new (%.1f ms compiling, %llu draws waited) | %llu texture uploads (%llu "
              "re-uploads), %.2f MB geometry copied, %.2f MB streamed, %llu flushes",
@@ -1078,6 +1114,8 @@ public:
         if (Lost()) return;  // RecoveringBackend restarts the renderer before the next list
         MsTimer timer(exec_ms_);
         const ListMarks marks = Marks();
+        geo_spill_ = {};
+        ListTrace trace;
         if (!EnsureDevice()) return;
         StartRecorder();
         ResetTransient();
@@ -1086,12 +1124,14 @@ public:
         // command buffer had bound): sampler ids then resolve as before pools were tracked. Lists it calls
         // inherit its pool.
         st_.sampler_pool = 0;
+        trace.setup = ListTrace::Clock::now();
         ApplyBgConversions();
         MaybeArmCapture();
         ApplyDirtyMarks();
         CheckWatchedTextures();
         if (!watched_copies_.empty()) CheckWatchedCopies();
         PollReadbacks();
+        trace.checks = ListTrace::Clock::now();
         geo_token_list_ = ++geo_token_;
         geo_lo_ = UINTPTR_MAX;
         geo_hi_ = 0;
@@ -1101,9 +1141,12 @@ public:
         splits_in_list_ = 0;
         ProfListStart();
         prof_frame_start_ = false;
+        trace.prep = ListTrace::Clock::now();
         ExecuteCommands(cmds, 0);
+        trace.commands = ListTrace::Clock::now();
         if (capture_active_) CaptureEndOfPass();
         if (recording_) WriteBackSmallTargets();
+        trace.writeback = ListTrace::Clock::now();
         if (recording_) {
             EndRendering();
             FlushLateDepth();
@@ -1113,6 +1156,7 @@ public:
             SubmitAndWait(VK_NULL_HANDLE, VK_NULL_HANDLE);
             recording_ = false;
         }
+        trace.submit = ListTrace::Clock::now();
         if (persist_full_) {  // the recorder found the kept descriptor sets full: empty them (GPU idle)
             WaitGpuIdle();
             ResetPersistentSets();
@@ -1120,7 +1164,13 @@ public:
         }
         FinishCopies();  // the game may reuse the memory once the list is done
         if (capture_active_) FinishCapture();
-        CheckSlowList(marks);
+        if (geo_cleanup_.active) CleanGeometry(true);
+        CheckSlowList(marks, trace);
+        if (geo_spill_.bytes || lw_.geometry_waits != marks.work.geometry_waits)
+            LOGI(kTag, "geometry pressure: list %llu, %.2f MiB requested from stream, %llu full waits (%.2f ms)",
+                 (unsigned long long)list_counter_, geo_spill_.bytes / 1048576.0,
+                 (unsigned long long)(lw_.geometry_waits - marks.work.geometry_waits),
+                 lw_.geometry_wait_ms - marks.work.geometry_wait_ms);
         last_list_draws_ = drawn_ - list_start_draws_;
         list_start_draws_ = drawn_;
     }
@@ -1727,8 +1777,6 @@ public:
         if (Lost() || !EnsureDevice()) return;
         hud_menu_seen_ = false;
         marker_follow_ = 99;
-        depth_pass_ord_.clear();
-        depth_pass_seg_.clear();
         present_count_++;
         frame_world_draws_ = 0;
         hud_prev_group_ = -1;
@@ -2129,6 +2177,8 @@ private:
         compiling_ = {};
         post_pipes_ = {};
         pipeline_layouts_ = {};
+        last_pl_ = VK_NULL_HANDLE;
+        last_pl_vs_ = last_pl_fs_ = VK_NULL_HANDLE;
         set_layouts_ = {};
         set_layouts_fast_ = {};
         shaders_ = {};
@@ -2574,6 +2624,15 @@ private:
             if (last_fed_id_ && past_[k].presentID > last_fed_id_ + 1)
                 shown_missing_ += past_[k].presentID - last_fed_id_ - 1;
             if (past_[k].presentID > last_fed_id_) {
+                // Proxy for presentation latency, not an input timestamp. Skip stale records and pauses.
+                const auto& rec = frame_recs_[past_[k].presentID % kFrameRecs];
+                if (rec.id == past_[k].presentID && rec.frame_start > 0 && t > uint64_t(rec.frame_start)) {
+                    const uint64_t age = t - uint64_t(rec.frame_start);
+                    if (age < 500'000'000) {
+                        age_us_ += age / 1000;
+                        age_n_++;
+                    }
+                }
                 const uint32_t prev = last_fed_id_;
                 const int slot = SlotShift(past_[k], prev, last_fed_ns_, vp);
                 // Early only if the frame shown before it was on its own refresh: after one shown a refresh late,
@@ -2584,7 +2643,7 @@ private:
                 last_fed_id_ = past_[k].presentID;
                 last_fed_ns_ = t;
                 PinLearn(past_[k]);
-                FeedDisplayMargin(past_[k], vp, early);
+                FeedDisplayMargin(past_[k], vp, early, prev);
                 ExplainFrame(past_[k], prev, vp, early);
             }
             if (last_shown_ns_ && t > last_shown_ns_) {
@@ -2631,7 +2690,7 @@ private:
         return int(std::llround(slots) - int64_t(p.presentID - prev_id));
     }  // steady ns of the last fed margin (MailboxHold stands down while it is fresh)
     std::atomic<uint64_t> margin_n_{0}, margin_sum_us_{0}, margin_edge_{0}, shown_missing_{0};
-    void FeedDisplayMargin(const VkPastPresentationTimingGOOGLE& p, int64_t vp, bool early) {
+    void FeedDisplayMargin(const VkPastPresentationTimingGOOGLE& p, int64_t vp, bool early, uint32_t prev) {
         if (!mailbox_ || vp <= 0 || !p.earliestPresentTime) return;  // no compositor timestamps for it
         const double rd = vp / 1e6;
         const bool pinned = PinnedSlot(p.presentID);
@@ -2666,8 +2725,10 @@ private:
         // (SlotShift); at half a refresh plus a tenth it takes 7.
 
         double parts[5];
+        double gpu = -1;
         if (FrameParts(p.presentID, parts, 0) && parts[4] > 0 && parts[4] < 4.0 * rd) {
             const double g = parts[4];
+            gpu = g;
             gpu_typ_ = gpu_typ_ > 0 ? gpu_typ_ + 0.05 * (g - gpu_typ_) : g;
             const double up = std::max(0.0, g - gpu_typ_);  // heavier than typical
             // Rises quickly (a heavier stretch), falls back over a few seconds.
@@ -2692,6 +2753,43 @@ private:
         }
         // Slack as the limiter takes it (positive: earlier than its aim; it settles at kPacingSlackMs = 1.5, which
         // this cancels): margin over the aim = early, start later; under = late, start earlier.
+        // Only change one-frame-per-refresh Mailbox. Leave divided rates and FIFO holds alone.
+        const bool one_to_one = !fifo_hold_ && std::abs(rd * dsr::FrameRateNow() - 1000.0) <= 30.0;
+        if (one_to_one && dsr::GetRuntime().config.mailbox_smoothing) {
+            const auto now = SteadyNs();
+            if (now - display_fed_at_ > 300'000'000) {
+                feedback_ = {};
+                prev = 0;
+            }
+            display_fed_at_ = now;
+            const bool predictive = dsr::GetRuntime().config.mailbox_predictive;
+            FrameRec& rec = frame_recs_[p.presentID % kFrameRecs];
+            const int64_t start = rec.id == p.presentID ? rec.frame_start : 0;
+            const auto step = predictive ?
+                feedback_.Predict(rd, aim, margin, early, p.presentID, gpu, gpu_typ_, start, now) :
+                feedback_.Update(rd, aim, margin, early);
+            if (predictive) predictive_samples_++;
+            if (step.predicted) predicted_n_++;
+            if (step.in_flight) pending_n_++;
+            dsr::ReportPresentSlack(1.5 + step.error_ms);
+            if (early) early_n_++;
+            if (step.suppressed) suppressed_n_++;
+            if (step.correction_ms != 0) {
+                dsr::NudgePacingPhase(step.correction_ms, true);
+                margin_nudges_++;
+                if (step.correction_ms < 0) advance_n_++;
+                else delay_n_++;
+            }
+            if (rec.id == p.presentID) {
+                rec.margin = float(margin);
+                rec.aim = float(aim);
+                rec.move = float(step.correction_ms);
+                rec.reason = step.in_flight ? 'I' : step.predicted ? 'P' : early ? 'E' : step.suppressed ? 'C' : 'R';
+            }
+            if (prev && p.presentID > prev + 1) TraceReplacement(prev, p.presentID, now);
+            return;
+        }
+        feedback_ = {};
         dsr::ReportPresentSlack(1.5 + (margin - aim));
         display_fed_at_ = SteadyNs();
         // Within a fifth of a refresh of either edge: the phase moves 3 ms at once instead of easing over a dozen
@@ -2905,6 +3003,10 @@ private:
         return uint64_t(std::max<int64_t>(1, meant - pin_bias_));
     }
     int margin_cooldown_ = 0;
+    MailboxFeedback feedback_;
+    std::atomic<uint64_t> predictive_samples_{0}, predicted_n_{0}, pending_n_{0};
+    std::atomic<uint64_t> age_n_{0}, age_us_{0};
+    std::atomic<uint64_t> advance_n_{0}, delay_n_{0}, suppressed_n_{0};
     double gpu_typ_ = 0, gpu_swing_ = 0;  // typical GPU time of a frame, and how far above it frames go (ms)
     std::atomic<uint64_t> margin_nudges_{0}, aim_sum_us_{0}, early_n_{0};
     // ---- late-frame diagnostics: where the time went for frames that nearly missed the compositor or were never
@@ -2916,6 +3018,8 @@ private:
         uint32_t id = 0;
         uint64_t seq = 0;
         int64_t frame_start = 0, game_present = 0, render_present = 0, submit = 0;
+        float margin = -1, aim = -1, move = 0;
+        char reason = '-';
     };
     static constexpr int kFrameRecs = 128;
     FrameRec frame_recs_[kFrameRecs];
@@ -2950,6 +3054,32 @@ private:
             if (all) parts[4] = sum;
         }
         return true;
+    }
+    int64_t trace_window_ns_ = 0;
+    unsigned traces_ = 0;
+    void TraceReplacement(uint32_t prev, uint32_t id, int64_t now) {
+        if (now - trace_window_ns_ >= 10'000'000'000) {
+            trace_window_ns_ = now;
+            traces_ = 0;
+        }
+        if (traces_++ >= 8) return;
+        // The last six presents, including skipped IDs. Use the existing ring, no per-frame allocation.
+        char history[768] = {};
+        size_t used = 0;
+        for (int back = 5; back >= 0; --back) {
+            if (id <= uint32_t(back)) continue;
+            const uint32_t k = id - back;
+            const FrameRec& rec = frame_recs_[k % kFrameRecs];
+            double parts[5];
+            if (!FrameParts(k, parts, 0)) continue;
+            const int n = snprintf(history + used, sizeof(history) - used,
+                                   " %u%c:%.1f/%.1f/%.1f/%.1f/%.1f/%+.2f", k, rec.reason,
+                                   parts[0], parts[1], parts[4], rec.margin, rec.aim, rec.move);
+            if (n < 0 || size_t(n) >= sizeof(history) - used) break;
+            used += size_t(n);
+        }
+        LOGI(kTag, "mailbox gap %u..%u (ms game/render/GPU/margin/aim/nudge; P predicted, I in-flight, "
+             "E early, C cooldown, R regular, - no report):%s", prev, id, history);
     }
     void ExplainFrame(const VkPastPresentationTimingGOOGLE& p, uint32_t prev_id, int64_t vp, bool early) {
         if (!mailbox_ || vp <= 0 || !p.earliestPresentTime) return;
@@ -3077,6 +3207,7 @@ private:
         SubmitSlot(i, acquire_sem_, render_sem_);
         {
             FrameRec& fr = frame_recs_[(present_id_ + 1) % kFrameRecs];  // the ID this present gets below
+            fr = {};
             fr.id = present_id_ + 1;
             fr.seq = pj.seq;
             fr.frame_start = pj.frame_start;
@@ -3722,6 +3853,8 @@ private:
         if (device_) vkDeviceWaitIdle(device_);
         last_shown_ns_ = 0;
         last_fed_id_ = 0;
+        last_fed_late_ = false;
+        feedback_ = {};
         TouchReleaseSwapchain();
         if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
         swapchain_ = VK_NULL_HANDLE;
@@ -5599,9 +5732,7 @@ private:
         bound_layout_ = VK_NULL_HANDLE;
         bound_sets_[0] = bound_sets_[1] = VK_NULL_HANDLE;
         dyn_valid_ = false;
-        for (auto& b : bound_vb_) b = {VK_NULL_HANDLE, 0};
-        bound_ib_ = {VK_NULL_HANDLE, 0};
-        bound_ib_type_ = VK_INDEX_TYPE_MAX_ENUM;
+        bindings_ = {};
         push_valid_ = false;
     }
     // Starts the current slot's command buffer (on the recorder: cmd_ is the recorder's).
@@ -6190,12 +6321,8 @@ private:
         // early clear was never a pass load again, even when it could have been.
         if (why == 0) img.clear_early = rendering_;
         if (rendering_) clears_breaking_++;
-        {
-            char k[48];
-            snprintf(k, sizeof(k), "%ux%u fmt %d %s", img.width, img.height, img.nvn_format,
-                     why ? "early" : rendering_ ? "ended a pass" : "no pass open");
-            separate_clears_[k]++;
-        }
+        const auto reason = why ? ClearReason::Early : rendering_ ? ClearReason::EndedPass : ClearReason::NoPass;
+        ++separate_clears_[{uint32_t(img.width), uint32_t(img.height), img.nvn_format, reason}];
         EndRendering();
         const VkImageLayout dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         if (img.layout != dst) {
@@ -6239,7 +6366,9 @@ private:
         }
         early_clears_.clear();
     }
-    std::map<std::string, uint64_t> separate_clears_;  // clears not done as a pass load, by image and why (log)
+    // Count numeric keys per event. Format each distinct label only when reporting.
+    enum class ClearReason { Early, EndedPass, NoPass };
+    std::map<std::tuple<uint32_t, uint32_t, int, ClearReason>, uint64_t> separate_clears_;
     uint64_t clears_deferred_ = 0, clears_flushed_ = 0, clears_in_pass_ = 0, pass_barriers_ = 0, lrz_touches_ = 0,
              shader_depth_draws_ = 0;
     // The render pass currently open: its colour images (and subresources) and depth image.
@@ -6805,8 +6934,6 @@ private:
         bool never = false;   // after 4 of them
     };
     std::unordered_map<uint64_t, DepthSlot> depth_slots_;
-    std::unordered_map<uint64_t, uint32_t> depth_pass_ord_;  // image serial -> its passes this frame (not resumed ones)
-    std::unordered_map<uint64_t, uint32_t> depth_pass_seg_;  // image serial -> part of its current pass (splits)
     bool begin_resumed_ = false;  // the pass being started continues the one just split
     uint64_t depth_stores_ = 0, depth_unneeded_ = 0, depth_dropped_ = 0, depth_mispredicted_ = 0;
     double depth_dropped_mb_ = 0, depth_unneeded_mb_ = 0;
@@ -6836,16 +6963,7 @@ private:
         // The pass's identity: which of this image's passes this frame (passes resumed after a split not counted,
         // so a split elsewhere does not renumber the rest), and which part of it (0, or the part after the n-th
         // split: only the last part's depth can go unread).
-        uint32_t& n = depth_pass_ord_[depth.serial];
-        uint32_t& seg = depth_pass_seg_[depth.serial];
-        if (begin_resumed_ && n) {
-            seg = std::min<uint32_t>(seg + 1, 255);
-        } else {
-            n++;
-            seg = 0;
-        }
-        const uint32_t ord = std::min<uint32_t>(n - 1, 255);
-        const uint64_t key = ((depth.serial << 16) | (uint64_t(ord) << 8) | seg) + 1;
+        const uint64_t key = depth.depth_pass.Begin(depth.serial, present_count_, begin_resumed_);
         depth.store_key = key;
         depth.store_dropped = false;
         depth_stores_++;
@@ -7199,15 +7317,14 @@ private:
         const uint64_t fast_key = (uint64_t(info.cbuf_mask) << 40) ^ (uint64_t(info.texture_mask) << 20) ^
                                   (uint64_t(info.shadow_mask) * 0x9E3779B97F4A7C15ull) ^ (uint64_t(info.image_mask) << 58) ^
                                   uint64_t(stage_key);
+        const SetLayoutKey key = {stage_key, info.cbuf_mask, info.texture_mask, info.shadow_mask, info.image_mask};
         auto fast = set_layouts_fast_.find(fast_key);
-        if (fast != set_layouts_fast_.end() && fast->second.first.size() == 5 && fast->second.first[0] == stage_key &&
-            fast->second.first[1] == info.cbuf_mask && fast->second.first[2] == info.texture_mask &&
-            fast->second.first[3] == info.shadow_mask && fast->second.first[4] == info.image_mask)
-            return fast->second.second;
-        std::vector<uint32_t> key = {stage_key, info.cbuf_mask, info.texture_mask, info.shadow_mask, info.image_mask};
+        if (fast != set_layouts_fast_.end() && fast->second.first == key) return fast->second.second;
         auto it = set_layouts_.find(key);
-        if (it != set_layouts_.end()) set_layouts_fast_[fast_key] = {key, it->second};
-        if (it != set_layouts_.end()) return it->second;
+        if (it != set_layouts_.end()) {
+            set_layouts_fast_[fast_key] = {key, it->second};
+            return it->second;
+        }
         std::vector<VkDescriptorSetLayoutBinding> b;
         for (uint32_t i = 0; i < 18; i++)
             if (info.cbuf_mask >> i & 1)
@@ -7225,6 +7342,7 @@ private:
         VkDescriptorSetLayout l = VK_NULL_HANDLE;
         vkCreateDescriptorSetLayout(device_, &ci, nullptr, &l);
         set_layouts_[key] = l;
+        set_layouts_fast_[fast_key] = {key, l};
         return l;
     }
 
@@ -7236,8 +7354,8 @@ private:
         return last_pl_;
     }
     VkPipelineLayout PipelineLayoutLookup(VkDescriptorSetLayout vs, VkDescriptorSetLayout fs) {
-        std::vector<uint32_t> key = {uint32_t(reinterpret_cast<uintptr_t>(vs)), uint32_t(uint64_t(reinterpret_cast<uintptr_t>(vs)) >> 32),
-                                     uint32_t(reinterpret_cast<uintptr_t>(fs)), uint32_t(uint64_t(reinterpret_cast<uintptr_t>(fs)) >> 32)};
+        const uint64_t a = reinterpret_cast<uintptr_t>(vs), b = reinterpret_cast<uintptr_t>(fs);
+        const PipelineLayoutKey key = {uint32_t(a), uint32_t(a >> 32), uint32_t(b), uint32_t(b >> 32)};
         auto it = pipeline_layouts_.find(key);
         if (it != pipeline_layouts_.end()) return it->second;
         VkDescriptorSetLayout sets[2] = {vs, fs};
@@ -7346,7 +7464,7 @@ private:
         if (gen != depth_gen_ + 1 && rendering_ && InOpenPass(&depth) && !capture_active_) {
             // About to split the open pass for a copy: copy at the start of this pass next frame instead (exact
             // when nothing writes depth before this point; checked by depth_gen_ above).
-            const uint32_t ord = depth_pass_ord_[depth.serial];
+            const uint32_t ord = depth.depth_pass.Count(present_count_);
             EarlyDepth& e = early_depth_[depth.serial];
             e.ord = ord ? ord - 1 : 0;
             e.snap = snap_ref.addr;
@@ -7434,8 +7552,7 @@ private:
         if (it == early_depth_.end()) return;
         EarlyDepth& e = it->second;
         if (present_count_ < e.off_until || present_count_ > e.frame + 120) return;  // resting, or not needed lately
-        auto ord = depth_pass_ord_.find(depth->serial);
-        if ((ord == depth_pass_ord_.end() ? 0u : ord->second) != e.ord) return;  // not the pass that needs it
+        if (depth->depth_pass.Count(present_count_) != e.ord) return;  // not the pass that needs it
         if (depth->clear_pending || !depth->written) return;  // the pass starts from a clear: not this depth
         auto sn = images_.find(e.snap);
         if (sn == images_.end() || sn->second.serial != e.snap_serial || sn->second.width != depth->width ||
@@ -7994,10 +8111,8 @@ private:
                 }
                 if (img->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || img->clear_pending) {
                     if (rendering_) {
-                        char k[96];
-                        snprintf(k, sizeof(k), "fmt %d %dx%d from layout %d%s", img->nvn_format, img->width,
-                                 img->height, int(img->layout), img == depth ? " (depth target)" : "");
-                        sampled_breaks_[k]++;
+                        ++sampled_breaks_[{img->nvn_format, int(img->width), int(img->height),
+                                           int(img->layout), img == depth}];
                     }
                     EndRendering();
                     Transition(*img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -8941,12 +9056,10 @@ private:
             bound_dyn_count_ = dyn_count;
             memcpy(bound_dyn_, dyn_offsets, dyn_count * 4);
         }
-        for (uint32_t i = 0; i < d.n_vb; i++) {
-            auto& bound = bound_vb_[vb[i].binding];
-            if (bound.first == vb[i].buf && bound.second == vb[i].off) continue;
-            vkCmdBindVertexBuffers(cb, vb[i].binding, 1, &vb[i].buf, &vb[i].off);
-            bound = {vb[i].buf, vb[i].off};
-        }
+        saved_vertex_binds_ += bindings_.Vertices(vb, d.n_vb,
+            [cb](uint32_t first, uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets) {
+                vkCmdBindVertexBuffers(cb, first, count, buffers, offsets);
+            });
         if (!push_valid_ || memcmp(d.push, bound_push_, sizeof(d.push)) != 0) {
             vkCmdPushConstants(cb, d.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(d.push), d.push);
             memcpy(bound_push_, d.push, sizeof(d.push));
@@ -8956,12 +9069,10 @@ private:
         if (d.query != UINT32_MAX) vkCmdBeginQuery(cb, query_pool_, d.query, 0);
         if (d.occ_pool) vkCmdBeginQuery(cb, d.occ_pool, d.occ_q, 0);
         if (d.indexed) {
-            if (bound_ib_.first != d.index_buf || bound_ib_.second != d.index_off || bound_ib_type_ != d.index_type) {
-                vkCmdBindIndexBuffer(cb, d.index_buf, d.index_off, d.index_type);
-                bound_ib_ = {d.index_buf, d.index_off};
-                bound_ib_type_ = d.index_type;
-            }
-            vkCmdDrawIndexed(cb, d.count, d.instances, 0, d.vertex_offset, d.base_instance);
+            const uint32_t stride = d.index_type == VK_INDEX_TYPE_UINT16 ? 2 : d.index_type == VK_INDEX_TYPE_UINT32 ? 4 : 0;
+            saved_index_binds_ += bindings_.Indices(d.index_buf, d.index_off, d.index_type, stride, d.count,
+                [cb](VkBuffer buf, VkDeviceSize off, VkIndexType type) { vkCmdBindIndexBuffer(cb, buf, off, type); });
+            vkCmdDrawIndexed(cb, d.count, d.instances, bindings_.first, d.vertex_offset, d.base_instance);
         } else {
             vkCmdDraw(cb, d.count, d.instances, d.first_vertex, d.base_instance);
         }
@@ -9787,9 +9898,53 @@ private:
     uint32_t geo_seg_gen_[kGeoMaxSegs] = {};
     uint64_t geo_seg_free_after_[kGeoMaxSegs] = {};  // submission after whose completion the segment may be rewritten
     uint64_t geo_drains_ = 0, geo_drain_waits_ = 0, geo_compactions_ = 0;
+    GeometrySpill geo_spill_;
     size_t geo_live_after_thin_ = 0;
+    struct GeoCleanup {
+        FlatMap<GeoEntry>::Sweep sweep;
+        bool active = false;
+        size_t removed = 0, initial = 0;
+        uint64_t first = 0, peak_list = 0, steps = 0;
+        double total_ms = 0, peak_ms = 0;
+    } geo_cleanup_;
     bool GeoLive(const GeoEntry& e) const {
         return e.changes >= 2 || e.seg_gen == geo_seg_gen_[std::min<int>(int(e.off / geo_seg_size_), geo_segs_ - 1)];
+    }
+    // Only the render thread accesses the map. Helpers get copies of keys and ranges.
+    // GeoCached still checks the segment generation until the sweep reaches an expired entry.
+    void CleanGeometry(bool incremental) {
+        auto& c = geo_cleanup_;
+        const size_t before = geo_.size();
+        const auto live = [this](const GeoEntry& e) { return GeoLive(e); };
+        const int64_t start = SteadyNs();
+        bool done = false;
+        if (incremental) {
+            // At most 2048 probes per list plus the final chain repair. Check the soft
+            // 200 us budget between chunks, never in Find or inside a draw.
+            for (int i = 0; i < 8; ++i) {
+                done = geo_.RetainSome(c.sweep, 256, live);
+                if (done || SteadyNs() - start >= 200'000) break;
+            }
+        } else {
+            geo_.Retain(live);
+            done = true;
+        }
+        const double ms = (SteadyNs() - start) / 1e6;
+        c.removed += before - geo_.size();
+        c.total_ms += ms;
+        if (++c.steps == 1 || ms > c.peak_ms) {
+            c.peak_ms = ms;
+            c.peak_list = list_counter_;
+        }
+        if (!done) return;
+        c.active = false;
+        geo_live_after_thin_ = geo_.size();
+        geo_compactions_++;
+        LOGI(kTag, "geometry cleanup %s: lists %llu..%llu, %llu steps, %zu initial, %zu removed, %zu now, "
+             "%.3f ms total, %.3f ms peak on list %llu",
+             incremental ? "incremental" : "full", (unsigned long long)c.first,
+             (unsigned long long)list_counter_, (unsigned long long)c.steps, c.initial, c.removed,
+             geo_.size(), c.total_ms, c.peak_ms, (unsigned long long)c.peak_list);
     }
     // Space for `need` bytes (a multiple of 64), or VK_WHOLE_SIZE (larger than a segment: streamed). Sets *stalled
     // when it had to submit and wait for the GPU (the draw is then redone: see Draw).
@@ -9798,6 +9953,12 @@ private:
         if (geo_seg_off_ + need > geo_seg_size_) {
             const int next = (geo_cur_seg_ + 1) % geo_segs_;
             if (geo_seg_free_after_[next] > completed_seq_) {
+                // Both vertex and index callers already stream VK_WHOLE_SIZE results.
+                // Leave the ring, its generations and GPU ownership untouched on this path.
+                if (dsr::GetRuntime().config.geo_spill && geo_spill_.Try(need, StreamRemaining()))
+                    return VK_WHOLE_SIZE;
+                MsTimer timer(lw_.geometry_wait_ms);
+                lw_.geometry_waits++;
                 // Rare (copies filling a segment and a half within one list): the GPU must be done with it first.
                 if (geo_seg_free_after_[next] > submit_seq_) Flush();
                 WaitGpuIdle();
@@ -9815,10 +9976,12 @@ private:
             // Forgotten copies stay in the table until they are looked up again: thinned out now and then.
             // Only once it has grown well past what was live last time: a rebuild of a big table costs the render
             // thread several ms (done at every segment switch, it made the frames uneven).
-            if (geo_.size() > std::max<size_t>(65536, geo_live_after_thin_ * 3)) {
-                geo_.Retain([this](const GeoEntry& e) { return GeoLive(e); });
-                geo_live_after_thin_ = geo_.size();
-                geo_compactions_++;
+            if (!geo_cleanup_.active && geo_.size() > std::max<size_t>(65536, geo_live_after_thin_ * 3)) {
+                geo_cleanup_ = {};
+                geo_cleanup_.active = true;
+                geo_cleanup_.first = list_counter_;
+                geo_cleanup_.initial = geo_.size();
+                if (!dsr::GetRuntime().config.geo_incremental) CleanGeometry(false);
             }
         }
         const VkDeviceSize off = VkDeviceSize(geo_cur_seg_) * geo_seg_size_ + geo_seg_off_;
@@ -9911,7 +10074,7 @@ private:
         size_t count = 0;
         for (uint64_t key : geo_used_prev_) {
             const GeoEntry* e = geo_.Find(key);
-            if (!e || e->changes >= 2 || !e->src) continue;
+            if (!e || e->changes >= 2 || !e->src || !GeoLive(*e)) continue;
             PrehashJob& j = prehash_jobs_[count];
             j.key = key;
             j.src = e->src;
@@ -10399,6 +10562,9 @@ private:
         if (now - last_report_ < std::chrono::seconds(10)) return;
         last_report_ = now;
         Drain();  // the recorder's counters below
+        LOGI(kTag, "buffer binds saved (last 10 s): %llu vertex, %llu index",
+             (unsigned long long)saved_vertex_binds_, (unsigned long long)saved_index_binds_);
+        saved_vertex_binds_ = saved_index_binds_ = 0;
         if (rec_started_) {
             LOGI(kTag, "recorder thread: busy %.0f ms in the last 10 s; render thread waited %.0f ms for it; %llu batches "
                  "(%llu woke it); %llu extra descriptor pools; %llu draws without descriptor sets",
@@ -10443,6 +10609,21 @@ private:
                      (unsigned long long)pin_moves_later_.exchange(0), (unsigned long long)pin_moves_earlier_.exchange(0),
                      dsr::GetRuntime().config.mailbox_pacing ? "synced" : "classic",
                      DisplayFed() ? " (steered by display timing)" : "");
+                const auto samples = age_n_.exchange(0), age_us = age_us_.exchange(0);
+                if (samples)
+                    LOGI(kTag, "game frame start to display: %.2f ms average (%llu frames)",
+                         age_us / (1000.0 * samples), (unsigned long long)samples);
+                const auto advances = advance_n_.exchange(0), delays = delay_n_.exchange(0),
+                           suppressed = suppressed_n_.exchange(0);
+                if (advances || delays || suppressed)
+                    LOGI(kTag, "mailbox corrections: %llu earlier, %llu later, %llu suppressed during cooldown",
+                         (unsigned long long)advances, (unsigned long long)delays, (unsigned long long)suppressed);
+                const auto predictions = predicted_n_.exchange(0), in_flight = pending_n_.exchange(0),
+                           prediction_samples = predictive_samples_.exchange(0);
+                if (prediction_samples)
+                    LOGI(kTag, "mailbox predictive: %llu reports, %llu predictive nudges, %llu in-flight reports ignored",
+                         (unsigned long long)prediction_samples, (unsigned long long)predictions,
+                         (unsigned long long)in_flight);
                 std::string causes;
                 for (int c = 0; c < 5; c++)
                     if (const uint64_t v = cause_n_[c].exchange(0)) causes += (causes.empty() ? "" : ", ") + std::to_string(v) + " " + kPartNames[c];
@@ -10467,9 +10648,10 @@ private:
             uint64_t added = 0, removed = 0, evicted = 0;
             TakeGuestRangeStats(&slow, &outside, &pools, &blocks, &added, &removed, &evicted);
             LOGI(kTag, "game memory checks (last 10 s): %llu not answered by the per-thread cache, %llu of them outside "
-                 "every memory pool, %llu replaced another pool's entry (%zu pools: %llu created, %llu destroyed)",
+                 "every memory pool, %llu replaced another pool's entry (%zu pools: %llu created, %llu destroyed), "
+                 "%llu victim cache hits",
                  (unsigned long long)slow, (unsigned long long)outside, (unsigned long long)evicted, pools,
-                 (unsigned long long)added, (unsigned long long)removed);
+                 (unsigned long long)added, (unsigned long long)removed, (unsigned long long)TakeGuestRangeVictimHits());
             uint64_t kept = 0, dropped = 0;
             TakeGuestRangeKeepStats(&kept, &dropped);
             if (kept || dropped)
@@ -10551,7 +10733,13 @@ private:
         }
         if (!sampled_breaks_.empty()) {
             std::vector<std::pair<uint64_t, std::string>> v;
-            for (auto& [k, n] : sampled_breaks_) v.push_back({n, k});
+            for (const auto& [key, n] : sampled_breaks_) {
+                const auto& [fmt, w, h, layout, depth] = key;
+                char k[96];
+                snprintf(k, sizeof(k), "fmt %d %dx%d from layout %d%s", fmt, w, h, layout,
+                         depth ? " (depth target)" : "");
+                v.push_back({n, k});
+            }
             std::sort(v.rbegin(), v.rend());
             std::string top;
             for (size_t i = 0; i < v.size() && i < 8; i++) top += " [" + v[i].second + "]: " + std::to_string(v[i].first) + ";";
@@ -10692,7 +10880,13 @@ private:
         clears_early_ = clears_breaking_ = 0;
         if (!separate_clears_.empty()) {
             std::vector<std::pair<uint64_t, std::string>> v;
-            for (auto& [k, n] : separate_clears_) v.push_back({n, k});
+            for (const auto& [key, n] : separate_clears_) {
+                const auto& [w, h, fmt, reason] = key;
+                char k[48];
+                snprintf(k, sizeof(k), "%ux%u fmt %d %s", w, h, fmt, reason == ClearReason::Early ? "early" :
+                         reason == ClearReason::EndedPass ? "ended a pass" : "no pass open");
+                v.push_back({n, k});
+            }
             std::sort(v.rbegin(), v.rend());
             std::string top;
             for (size_t i = 0; i < v.size() && i < 8; i++) top += " " + v[i].second + ": " + std::to_string(v[i].first) + ";";
@@ -12803,7 +12997,7 @@ private:
     uint32_t ts_count_ = 0, ts_pass_[kMaxTimestamps] = {};
     uint64_t render_passes_ = 0, barriers_ = 0;
     std::map<int, uint64_t> pass_breaks_;
-    std::map<std::string, uint64_t> sampled_breaks_;
+    std::map<std::tuple<int, int, int, int, bool>, uint64_t> sampled_breaks_;
     std::vector<uint32_t> query_pass_;
     uint64_t ubo_desc_draw_ = ~0ull;
     int world_draws_logged_ = 0;
@@ -12956,8 +13150,8 @@ private:
     std::unordered_map<int, std::pair<VkFormat, VkFormatFeatureFlags>> format_cache_;
     std::unordered_map<VkFormat, bool> vertex_format_ok_;
     std::unordered_map<std::vector<uint32_t>, Shader, VecHash> shaders_;
-    std::unordered_map<std::vector<uint32_t>, VkDescriptorSetLayout, VecHash> set_layouts_;
-    std::unordered_map<std::vector<uint32_t>, VkPipelineLayout, VecHash> pipeline_layouts_;
+    std::unordered_map<SetLayoutKey, VkDescriptorSetLayout, VecHash> set_layouts_;
+    std::unordered_map<PipelineLayoutKey, VkPipelineLayout, VecHash> pipeline_layouts_;
     std::unordered_map<std::vector<uint32_t>, VkPipeline, VecHash> pipelines_;
     std::map<std::vector<uint32_t>, VkSampler> samplers_;
     // A texture -> buffer copy: the GPU copies into the slot's stream; once the slot's work has finished the
@@ -13008,7 +13202,7 @@ private:
     FlatMap<VkSampler> samplers_fast_;
     FlatMap<Shader*> shaders_fast_;
     FlatMap<VkPipeline> pipelines_fast_;
-    std::unordered_map<uint64_t, std::pair<std::vector<uint32_t>, VkDescriptorSetLayout>> set_layouts_fast_;
+    std::unordered_map<uint64_t, std::pair<SetLayoutKey, VkDescriptorSetLayout>> set_layouts_fast_;
     VkDescriptorSetLayout last_pl_vs_ = VK_NULL_HANDLE, last_pl_fs_ = VK_NULL_HANDLE;
     VkPipelineLayout last_pl_ = VK_NULL_HANDLE;
     FlatMap<std::pair<VkDescriptorSet, VkDescriptorSet>> desc_cache_;
@@ -13024,9 +13218,8 @@ private:
     bool dyn_valid_ = false;
     std::atomic<bool> persist_full_{false};  // set by the recorder; the render thread empties the pool
     uint64_t skipped_desc_ = 0, desc_pools_added_ = 0;
-    std::pair<VkBuffer, VkDeviceSize> bound_vb_[16] = {};
-    std::pair<VkBuffer, VkDeviceSize> bound_ib_ = {};
-    VkIndexType bound_ib_type_ = VK_INDEX_TYPE_MAX_ENUM;
+    DrawBindings<VkBuffer, VkDeviceSize, VkIndexType> bindings_;
+    uint64_t saved_vertex_binds_ = 0, saved_index_binds_ = 0;
     float bound_push_[4] = {};
     bool push_valid_ = false;
     VkPipelineLayout bound_layout_ = VK_NULL_HANDLE;

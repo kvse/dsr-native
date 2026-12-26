@@ -26,6 +26,7 @@
 #include "hle/os/os.h"
 #include <atomic>
 
+#include "runtime/hud_markers.h"
 #include "runtime/builtin_cheats.h"
 #include "runtime/hud_hide.h"
 #include "runtime/runtime.h"
@@ -639,6 +640,33 @@ void ApplyFxClusterFix(Runtime& rt) {
     LOGI("hooks", "effect cluster fix: effects with more than 384 pieces are drawn in part instead of overwriting memory");
 }
 
+// Lock-on cursor, enemy bars and damage numbers at the right height when the frame is not 1280x720: see hud_markers.h.
+void ApplyHudMarkerFix(Runtime& rt, int width) {
+    const HudSites* f = nullptr;
+    for (const HudSites& x : HudSiteBuilds())
+        if (rt.main_nso.build_id_hex.rfind(x.build_id, 0) == 0) f = &x;
+    if (!f) return;
+    for (const HudSite& s : f->sites)
+        for (int i = 0; i < 3; ++i) {
+            const uint32_t* at = reinterpret_cast<const uint32_t*>(rt.main.base() + s.at[i]);
+            if (!rt.main.Contains(reinterpret_cast<uintptr_t>(at)) || *at != s.from[i]) {
+                LOGW("hooks", "HUD marker fix not applied: main+0x%x is not as expected", s.at[i]);
+                return;
+            }
+        }
+    std::string err;
+    for (const HudSite& s : f->sites) {
+        uint32_t to[3];
+        s.Patched(width, to);
+        for (int i = 0; i < 3; ++i)
+            if (!rt.main.PatchInstruction(s.at[i], s.from[i], to[i], &err)) {
+                LOGW("hooks", "HUD marker fix: %s", err.c_str());
+                return;
+            }
+    }
+    LOGI("hooks", "HUD marker fix: lock-on, enemy bars and damage numbers placed for a %d wide frame", width);
+}
+
 // Achievements (logging for now). The Switch build keeps the PC version's trophy manager (FrpgTrophyMan_forWIN32,
 // 41 achievements, platform ids 1..41): the game's own code decides when one is earned and asks for it through
 // the manager interface's RequestUnlock(this, index 0..40) (1.0.0: main+0x6a7510: ldr x0, [x0, #8] / cbz / b to the
@@ -1176,8 +1204,10 @@ bool LimiterPacedRecently() {
     return std::chrono::steady_clock::now().time_since_epoch().count() - g_limiter_paced_at.load(std::memory_order_relaxed) <
            100'000'000;
 }
-void NudgePacingPhase(double ms) {
-    g_phase_nudge_us.fetch_add(int(ms * 1000.0), std::memory_order_relaxed);
+void NudgePacingPhase(double ms, bool replace_pending) {
+    // Several display reports can arrive before the next limiter tick.
+    if (replace_pending) g_phase_nudge_us.store(int(ms * 1000.0), std::memory_order_relaxed);
+    else g_phase_nudge_us.fetch_add(int(ms * 1000.0), std::memory_order_relaxed);
     g_present_slack_ms.store(float(kPacingSlackMs), std::memory_order_relaxed);
 }
 void SetThermalStatus(int status) {
@@ -1405,6 +1435,7 @@ void InstallGameHooks() {
                 rt.config.render_width = width;
                 rt.config.render_height = height;
                 ApplyScreenSizeDefaults(rt, b, width, height);
+                ApplyHudMarkerFix(rt, width);
                 if (std::fabs(g_aspect - 16.0f / 9.0f) > 0.01f) std::thread(CameraAspectThread).detach();
             } else {
                 LOGW("hooks", "resolution patch failed: %s", err.c_str());

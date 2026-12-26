@@ -54,6 +54,7 @@
 #include "hle/nvn/hud_layout.h"
 #include "hle/video.h"
 #include "runtime/area.h"
+#include "platform/android/pause_state.h"
 #include "runtime/builtin_cheats.h"
 #include "runtime/hud_hide.h"
 #include "runtime/runtime.h"
@@ -632,6 +633,20 @@ std::atomic<bool> g_touch_visible{false};  // the on-screen controls show (set b
 std::atomic<uint64_t> g_pad_buttons{0};    // the controller's buttons (copy of g_pad.buttons, for other threads)
 std::atomic<uint64_t> g_touch_buttons{0};  // the on-screen buttons
 std::atomic<bool> g_menu_open{false};
+using PauseReason = dsr::android::PauseState::Reason;
+std::mutex g_hold_mutex;
+dsr::android::PauseState g_holds;
+void UpdatePause(PauseReason reason, bool held) {
+    std::lock_guard<std::mutex> lk(g_hold_mutex);
+    const bool pause = g_holds.Set(reason, held);
+    if (reason == PauseReason::Menu) g_menu_open = held;
+    if (g_game_started) dsr::platform::SetPaused(pause);
+    LOGI(kTag, "pause state: background=%d menu=%d screen_off=%d held=%d",
+         g_holds.background, g_holds.menu, g_holds.screen_off, pause);
+}
+void JNICALL ScreenOff(JNIEnv*, jclass, jboolean off) {
+    UpdatePause(PauseReason::ScreenOff, off != JNI_FALSE);
+}
 // Set by a swipe in from the left edge (no touch controls) or the Back key: MenuWatcher opens the menu.
 std::atomic<bool> g_menu_request{false};
 std::string g_custom_game_dir;  // settings.txt `game_dir`: a game folder the player picked
@@ -812,6 +827,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "compositor_scaling")) cfg->compositor_scaling = v != 0;
             else if (!strcmp(key, "max_anisotropy")) cfg->max_anisotropy = v;
             else if (!strcmp(key, "geo_cache_mb")) cfg->geo_cache_mb = std::clamp(v, 32, 512);
+            else if (!strcmp(key, "geo_incremental")) cfg->geo_incremental = v != 0;
+            else if (!strcmp(key, "geo_spill")) cfg->geo_spill = v != 0;
             else if (!strcmp(key, "geo_watch")) cfg->geo_watch = v != 0;
             else if (!strcmp(key, "pipeline_preload")) cfg->pipeline_preload = v != 0;
             else if (!strcmp(key, "anisotropy")) cfg->anisotropy = v < 0 ? -1 : std::min(v, 16);
@@ -891,6 +908,10 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 g_button_icons = value;
             } else if (!strcmp(key, "mailbox_pacing")) {
                 cfg->mailbox_pacing = v != 0;
+            } else if (!strcmp(key, "mailbox_smoothing")) {
+                cfg->mailbox_smoothing = v != 0;
+            } else if (!strcmp(key, "mailbox_predictive")) {
+                cfg->mailbox_predictive = v != 0;
             } else if (!strcmp(key, "split_submit")) {
                 cfg->split_submit = std::clamp(v, 0, 2);
             } else if (!strcmp(key, "mailbox_margin")) {
@@ -1646,16 +1667,15 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
 // The menu opened or closed: the game is held while it shows, and buttons held when it opened are let go (their
 // releases go to the menu).
 void JNICALL MenuOpen(JNIEnv*, jclass, jboolean open) {
-    g_menu_open = open != JNI_FALSE;
-    if (g_menu_open) {
+    UpdatePause(PauseReason::Menu, open != JNI_FALSE);
+    if (open) {
         g_pad.buttons = 0;
         g_pad_buttons = 0;
         dsr::input::SetPad(g_pad);
         g_touch_buttons = 0;
         dsr::input::SetTouch(0, 0, 0, 0, 0);
     }
-    if (g_game_started) dsr::platform::SetPaused(g_menu_open);
-    LOGI(kTag, "settings menu %s", g_menu_open ? "opened (game held)" : "closed");
+    LOGI(kTag, "settings menu %s", open ? "opened (game held)" : "closed");
 }
 
 // Frames shown so far, for the FPS counter (SettingsMenu polls it twice a second).
@@ -1840,6 +1860,7 @@ void StartSettingsMenu(android_app* app, const std::string& base, const dsr::Run
         {const_cast<char*>("nativeApply"), const_cast<char*>("(Ljava/lang/String;Ljava/lang/String;)Z"),
          reinterpret_cast<void*>(&MenuApply)},
         {const_cast<char*>("nativeMenuOpen"), const_cast<char*>("(Z)V"), reinterpret_cast<void*>(&MenuOpen)},
+        {const_cast<char*>("nativeScreenOff"), const_cast<char*>("(Z)V"), reinterpret_cast<void*>(&ScreenOff)},
         {const_cast<char*>("nativeFrames"), const_cast<char*>("()J"), reinterpret_cast<void*>(&MenuFrames)},
         {const_cast<char*>("nativeFrameGraph"), const_cast<char*>("(I[F)I"), reinterpret_cast<void*>(&MenuFrameGraph)},
         {const_cast<char*>("nativeGpuHasBc"), const_cast<char*>("()I"), reinterpret_cast<void*>(&MenuGpuHasBc)},
@@ -2149,6 +2170,10 @@ void StartGame(android_app* app) {
         return;
     }
     if (g_game_started.exchange(true)) return;
+    {
+        std::lock_guard<std::mutex> lk(g_hold_mutex);
+        dsr::platform::SetPaused(g_holds.background || g_holds.menu || g_holds.screen_off);
+    }
     cfg.game_dir = game;
     LOGI(kTag, "game dir: %s", cfg.game_dir.c_str());
     StartTouchControls(app);
@@ -2560,15 +2585,19 @@ void OnCmd(android_app* app, int32_t cmd) {
             StartGame(app);
             break;
         case APP_CMD_RESUME:
-            dsr::platform::SetPaused(g_menu_open.load());  // still held while the settings menu shows
+            UpdatePause(PauseReason::Background, false);
             if (app->window) StartGame(app);  // back from the storage access screen
             break;
         case APP_CMD_GAINED_FOCUS:
             if (app->window) StartGame(app);  // back from the storage access screen
             break;
+        case APP_CMD_STOP:
+        case APP_CMD_DESTROY:
+            UpdatePause(PauseReason::Background, true);
+            break;
         case APP_CMD_PAUSE:
             // Home, app switcher, screen off: the game is held (no frames, sound or busy threads) until RESUME.
-            if (g_game_started) dsr::platform::SetPaused(true);
+            UpdatePause(PauseReason::Background, true);
             {
                 // Their releases go elsewhere: buttons and sticks held now are let go, not stuck after a wake.
                 std::lock_guard<std::mutex> lk(g_input_mutex);

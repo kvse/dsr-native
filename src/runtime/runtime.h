@@ -56,6 +56,8 @@ struct RuntimeConfig {
     // steps, and the present-side pace stands down. 0 = classic, as in v0.5.0: a plain 60 fps limiter and the
     // present-side pace, nothing tied to the screen's refreshes.
     bool mailbox_pacing = true;
+    bool mailbox_smoothing = true;  // Test branch: 0 restores Phase 2 corrections with the same timing logs.
+    bool mailbox_predictive = true;  // 0 restores 049c1ee pacing with the same replacement traces.
     // split_submit: a frame's command list goes to the GPU in up to three parts, at render pass ends, so the GPU starts
     // drawing while the rest is still being translated (vk_backend.cpp, MaybeSplitSubmit); 0 = one submission,
     // 1 = always, 2 = automatic (default): only while the GPU waits for the CPU and submissions are cheap.
@@ -199,6 +201,8 @@ struct RuntimeConfig {
     // data kept on the GPU across frames), 32-512 MB. Smaller uses less RAM but fills sooner (emptied and refilled: a
     // short stall). Performance mode sets 64.
     int geo_cache_mb = 192;
+    bool geo_spill = true;  // 0 waits for the next busy segment instead of using spare stream space.
+    bool geo_incremental = true;  // 0 times the original full geometry table rebuild for comparison.
     // geo_watch: geometry ranges that stayed the same are watched for writes (page protection, hle/os/write_watch.h)
     // instead of being hashed again every frame; 0 = hash them every frame as before.
     bool geo_watch = true;
@@ -265,7 +269,7 @@ float GpuFrameMs();  // smoothed GPU time of a frame in ms (0 = none measured ye
 void ReportPresentSlack(double ms);
 // Display-timed pacing: moves the limiter's phase by `ms` at once (negative: frames start earlier) and resets the
 // smoothed slack to its aim, for a frame that nearly missed (or came far too early for) the compositor.
-void NudgePacingPhase(double ms);
+void NudgePacingPhase(double ms, bool replace_pending = false);
 // fps = auto: Android's thermal status (0 none .. 6 shutdown; -1 unknown), polled by the platform layer. From
 // moderate (2) the automatic rate stays at 30 fps or lower, from critical (4) at 20, until it has been below
 // moderate for 30 s.
