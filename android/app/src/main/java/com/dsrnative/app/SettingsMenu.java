@@ -2300,7 +2300,8 @@ public final class SettingsMenu {
         choice("mailbox_pacing", Strings.t("pacing_t"), Strings.t("pacing_n") + " " + Strings.t("changes_next"),
                 new String[] {"1", "0"}, new String[] {Strings.t("pacing_synced"), Strings.t("pacing_classic")}, "1");
         choice("split_submit", Strings.t("split_t"), Strings.t("split_n") + " " + Strings.t("changes_next"),
-                new String[] {"2", "1", "0"}, new String[] {Strings.t("fps_auto"), Strings.t("on"), Strings.t("off")}, "2");
+                new String[] {"2", "3", "1", "0"},
+                new String[] {Strings.t("fps_auto"), Strings.t("split_adaptive"), Strings.t("on"), Strings.t("off")}, "2");
         choice("cpu_scaling", Strings.t("cpuscale_t"), Strings.t("cpuscale_n") + " " + Strings.t("changes_next"),
                 new String[] {"0", "1", "2"},
                 new String[] {Strings.t("fps_auto"), Strings.t("cpuscale_full"), Strings.t("cpuscale_light")}, "0");

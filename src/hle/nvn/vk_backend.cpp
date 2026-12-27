@@ -59,6 +59,7 @@
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
 #include "hle/nvn/gpu_speed.h"
+#include "hle/nvn/adaptive_submit.h"
 #include "hle/nvn/depth_pass.h"
 #include "hle/nvn/bc_decode.h"
 #include "hle/nvn/astc_encode.h"
@@ -1141,9 +1142,14 @@ public:
         split_from_draw_ = drawn_;
         splits_in_list_ = 0;
         ProfListStart();
+        if (dsr::GetRuntime().config.split_submit == 3) {
+            split_start_ns_ = SteadyNs();
+            adaptive_.first_batch = prof_frame_start_ && !capture_active_ && prof_state_ != kProfRecording;
+        }
         prof_frame_start_ = false;
         trace.prep = ListTrace::Clock::now();
         ExecuteCommands(cmds, 0);
+        adaptive_.first_batch = false;
         trace.commands = ListTrace::Clock::now();
         if (capture_active_) CaptureEndOfPass();
         if (recording_) WriteBackSmallTargets();
@@ -5679,7 +5685,14 @@ private:
     }
     // Publishes small batches so the recorder starts early (about 50 draws' worth).
     void MaybePublish() {
-        if (rec_batch_ && (rec_batch_->used >= (40u << 10) || rec_batch_->ops >= 160)) Publish(false);
+        if (rec_batch_ && (rec_batch_->used >= (40u << 10) || rec_batch_->ops >= 160)) {
+            // Use the normal sleep handshake. Only the first substantial batch of the
+            // frame can wake a sleeping recorder without waiting for a second batch.
+            const bool first = adaptive_.TakeWake();
+            const auto wakes = rec_wakes_;
+            Publish(first);
+            if (first && rec_wakes_ != wakes) ++adaptive_wakes_;
+        }
     }
     // Waits until everything queued is recorded (render thread).
     void Drain() {
@@ -5794,8 +5807,12 @@ private:
     // passes while the rest is still being translated (less latency, steadier finish times). Not when the next
     // slot's previous work has not finished (that wait would stall the render thread), not in profiled or captured
     // frames, at most kMaxSplits per list.
-    static constexpr uint64_t kSplitDraws = 300;
+    static constexpr uint64_t kSplitDraws = AdaptiveSubmit::normal_draws;
     static constexpr int kMaxSplits = 2;
+    AdaptiveSubmit adaptive_;
+    int64_t split_start_ns_ = 0;
+    unsigned adaptive_boundaries_ = 0, adaptive_gaps_ = 0;
+    unsigned adaptive_wakes_ = 0, adaptive_early_ = 0, adaptive_backlog_ = 0;
     uint64_t split_from_draw_ = 0;
     uint64_t last_rt_sig_ = 0;  // the previous draw's render targets (Draw)
     int splits_in_list_ = 0;
@@ -5804,11 +5821,24 @@ private:
     void MaybeSplitSubmit() {
         const int mode = dsr::GetRuntime().config.split_submit;
         if (!recording_ || mode == 0 || splits_in_list_ >= kMaxSplits ||
-            prof_state_ == kProfRecording || capture_active_ || drawn_ - split_from_draw_ < kSplitDraws)
-            return;
-        if (mode == 2 && !split_auto_on_) {
-            ++split_auto_off_;
-            return;
+            prof_state_ == kProfRecording || capture_active_) return;
+        const auto draws = drawn_ - split_from_draw_;
+        if (mode == 3) {
+            if (draws < AdaptiveSubmit::early_draws) return;
+            if (!adaptive_.enabled) {
+                ++split_auto_off_;
+                return;
+            }
+            const int queued = rec_queued_.load(std::memory_order_relaxed);
+            if (queued >= AdaptiveSubmit::backlog_limit) ++adaptive_backlog_;
+            const auto elapsed = draws < kSplitDraws && adaptive_.early ? SteadyNs() - split_start_ns_ : 0;
+            if (!adaptive_.CanSplit(draws, elapsed, queued, splits_in_list_ == 0)) return;
+        } else {
+            if (draws < kSplitDraws) return;
+            if (mode == 2 && !split_auto_on_) {
+                ++split_auto_off_;
+                return;
+            }
         }
         Slot& next = slots_[(slot_ + 1) % kSlots];
         if (next.pending) {
@@ -5821,6 +5851,7 @@ private:
                 return;
             }
         }
+        if (draws < kSplitDraws) ++adaptive_early_;
         split_from_draw_ = drawn_;
         splits_in_list_++;
         splits_++;
@@ -5924,19 +5955,27 @@ private:
     std::chrono::steady_clock::time_point split_window_{};
     int split_changes_logged_ = 0;
     void SplitAutoCheck() {
-        if (dsr::GetRuntime().config.split_submit != 2) return;
+        const int mode = dsr::GetRuntime().config.split_submit;
+        if (mode != 2 && mode != 3) return;
         const auto now = std::chrono::steady_clock::now();
         if (split_window_ == std::chrono::steady_clock::time_point{}) {
             split_window_ = now;
             return;
         }
         const double ms = std::chrono::duration<double, std::milli>(now - split_window_).count();
-        if (ms < 5000.0) return;
+        if (ms < (mode == 3 ? 1000.0 : 5000.0)) return;
         const double busy = split_gpu_ms_ / ms;
         const uint64_t calls = split_submit_calls_.exchange(0), ns = split_submit_ns_.exchange(0);
         const double submit_ms = calls ? ns / 1e6 / double(calls) : 0.0;
         split_gpu_ms_ = 0;
         split_window_ = now;
+        if (mode == 3) {
+            adaptive_.Update(ms, busy, submit_ms, timeline_.boundaries, timeline_.long_gaps);
+            adaptive_boundaries_ += timeline_.boundaries;
+            adaptive_gaps_ += timeline_.long_gaps;
+            timeline_.boundaries = timeline_.long_gaps = 0;
+            return;
+        }
         const bool on = split_auto_on_ ? (busy <= 0.90 && submit_ms <= 0.5) : (busy < 0.75 && submit_ms <= 0.5);
         if (on != split_auto_on_) {
             split_auto_on_ = on;
@@ -10705,6 +10744,13 @@ private:
              "%.2f/%.2f ms, estimated GPU gap %u avg/max %.2f/%.2f ms, missing timestamps %u",
              (unsigned long long)splits_, split_auto_off_, split_recorder_, split_fence_,
              sub.count, sub.MeanMs(), sub.peak / 1e6, gaps.count, gaps.MeanMs(), gaps.peak / 1e6, timeline_.missing);
+        if (dsr::GetRuntime().config.split_submit == 3) {
+            LOGI(kTag, "adaptive submit: enabled %d early %d, early splits %u, backlog skips %u, "
+                 "first batch wakes %u, frame gaps >=1 ms %u/%u", int(adaptive_.enabled), int(adaptive_.early),
+                 adaptive_early_, adaptive_backlog_, adaptive_wakes_, adaptive_gaps_, adaptive_boundaries_);
+            adaptive_gaps_ = adaptive_boundaries_ = 0;
+            adaptive_early_ = adaptive_backlog_ = adaptive_wakes_ = 0;
+        }
         sub = gaps = {};
         timeline_.missing = split_auto_off_ = split_recorder_ = split_fence_ = 0;
         splits_ = 0;

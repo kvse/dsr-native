@@ -61,6 +61,7 @@ struct RuntimeConfig {
     // split_submit: a frame's command list goes to the GPU in up to three parts, at render pass ends, so the GPU starts
     // drawing while the rest is still being translated (vk_backend.cpp, MaybeSplitSubmit); 0 = one submission,
     // 1 = always, 2 = automatic (default): only while the GPU waits for the CPU and submissions are cheap.
+    // 3 = adaptive (experimental): earlier first split after recurring gaps, eager first recorder batch.
     int split_submit = 2;
     // mailbox_margin: how long before its refresh a paced frame is finished, in ms (0 = half a refresh). The
     // compositor takes the newest frame for a refresh some time before it: frames should finish in the middle

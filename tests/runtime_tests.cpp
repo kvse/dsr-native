@@ -23,6 +23,7 @@
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
 #include "common/frame_hint.h"
+#include "hle/nvn/adaptive_submit.h"
 #include "hle/nvn/gpu_speed.h"
 #include "hle/nvn/depth_pass.h"
 #include "platform/android/pause_state.h"
@@ -1892,23 +1893,66 @@ static void TestHintTimeline() {
     timeline.Add({1, 100, 120, 110}, 2, report);
     CHECK(!count);
     timeline.Add({2, 115, 130, 120}, 2, report);
-    CHECK(count == 1 && sample.cpu == 15 && sample.gpu == 80 && sample.total == 110);
+    CHECK(count == 1 && sample.cpu == 15 && sample.gpu == 80 && sample.total == 95 && sample.excluded == 15);
     CHECK(timeline.gpu_gaps.count == 2 && timeline.gpu_gaps.sum == 20);
     CHECK(timeline.submissions.count == 2 && timeline.submissions.sum == 20);
     // Missing timestamp invalidates the whole frame. Resume skips a report and resets state.
     timeline.Add({4, 0, 0, 110}, 2, report);
     timeline.Add({5, 200, 210, 120, true, f}, 2, report);
-    CHECK(count == 2 && sample.total == 0 && timeline.missing == 1);
+    CHECK(count == 2 && sample.total == 0 && timeline.missing == 1 && sample.reject == HintReject::Timestamp);
     timeline.Add({6, 220, 230, 130, true, {}}, 2, report);
     CHECK(count == 2);
     timeline.Add({7, 240, 245, 110, true, f}, 2, report);
     CHECK(count == 3 && sample.gpu == 10 && sample.total == 20);
-    timeline.Add({8, 250, 600, 110, true, f}, 2, report);
-    CHECK(count == 4 && !sample.total);
+    timeline.Add({8, 250, 100000250, 110, true, f}, 2, report);
+    CHECK(count == 4 && sample.reject == HintReject::Excessive);
     timeline.Add({9, 610, 630, 80, true, f}, 2, report);
-    CHECK(count == 5 && !sample.total);
+    CHECK(count == 5 && sample.reject == HintReject::Order);
     timeline.Add({10, 640, 650, 300000110, true, {}}, 2, report);
     CHECK(count == 5 && timeline.submissions.peak < 250000000);
+
+    // 60 fps, 90 ms queued ahead, 38 ms of GPU work. The old 4-frame cutoff discarded this.
+    HintTimeline slow;
+    FrameHint game{100, 24000000, 16666666, 8000000};
+    slow.Add({1, 1, 38000001, 90000100, true, game}, 1, report);
+    CHECK(count == 6 && sample.cpu == 8000000 && sample.gpu == 38000000);
+    CHECK(sample.total == 46000000 && sample.excluded == 82000000);
+    slow.Add({2, 40000001, 50000001, 95000100}, 1, report);
+    slow.Add({3, 53000001, 54000001, 96000100, true, game}, 1, report);
+    CHECK(slow.boundaries == 1 && slow.long_gaps == 1);  // ignore the gap inside the frame
+    slow.Add({4, 56000001, 60000001, 300000100, true, game}, 1, report);
+    CHECK(sample.reject == HintReject::Stale);
+    game.cpu = 0;
+    slow.Add({5, 60000001, 61000001, 310000100, true, game}, 1, report);
+    CHECK(sample.reject == HintReject::Clock);
+}
+
+static void TestAdaptiveSubmit() {
+    dsr::hle::nvn::AdaptiveSubmit policy;
+    CHECK(!policy.CanSplit(500, 3000000, 0, true));
+    policy.Update(1000, 0.7, 0.15, 40, 1);
+    CHECK(policy.CanSplit(300, 0, 0, true));
+    CHECK(!policy.CanSplit(160, 2000000, 0, true));
+    policy.Update(1000, 0.85, 0.15, 40, 10);
+    CHECK(policy.CanSplit(160, 2000000, 0, true));
+    CHECK(!policy.CanSplit(159, 2000000, 0, true));
+    CHECK(!policy.CanSplit(160, 1999999, 0, true));
+    CHECK(!policy.CanSplit(160, 2000000, 0, false));
+    CHECK(!policy.CanSplit(400, 2000000, 2, true));
+    policy.Update(1000, 0.93, 0.15, 40, 20);
+    CHECK(!policy.enabled);
+    policy.Update(1000, 0.86, 0.15, 40, 20);
+    CHECK(!policy.enabled);
+    policy.Update(1000, 0.6, 0.51, 40, 20);
+    CHECK(!policy.enabled);
+    policy.Update(1000, 0.6, 0.12, 0, 0);
+    CHECK(!policy.enabled);
+    policy.Update(5000, 0.6, 0.12, 40, 20);
+    CHECK(!policy.enabled);
+    CHECK(!policy.TakeWake());
+    policy.first_batch = true;
+    CHECK(policy.TakeWake());
+    CHECK(!policy.TakeWake());
 }
 
 static void TestGpuSpeed() {
@@ -2007,6 +2051,7 @@ int main() {
         {"async_draw_guard", TestAsyncDrawGuard},
         {"draw_bindings", TestDrawBindings},
         {"frame_hint", TestHintTimeline},
+        {"adaptive_submit", TestAdaptiveSubmit},
         {"gpu_speed", TestGpuSpeed},
         {"lz4", TestLz4},
         {"shader_disk_cache", TestShaderDiskCache},

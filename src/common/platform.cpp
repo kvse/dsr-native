@@ -700,7 +700,8 @@ int64_t g_hint_target = 0;
 bool g_hint_failed = false;
 struct HintStats {
     unsigned legacy = 0, extended = 0, errors = 0, over = 0, fallback = 0;
-    int64_t cpu = 0, gpu = 0, total = 0;
+    int64_t cpu = 0, gpu = 0, total = 0, excluded = 0;
+    unsigned clock = 0, timestamp = 0, order = 0, stale = 0, excessive = 0, api = 0;
 } g_stats;
 struct HintClock {
     clockid_t id;
@@ -824,11 +825,22 @@ void PerfHintComplete(const FrameHint& f, HintDurations d) {
             g_stats.cpu += d.cpu;
             g_stats.gpu += d.gpu;
             g_stats.total += d.total;
+            g_stats.excluded += d.excluded;
             if (d.total > g_hint_target) g_stats.over++;
         }
     }
     if (!reported) {
-        if (dsr::GetRuntime().config.perf_hints == 2) g_stats.fallback++;
+        if (dsr::GetRuntime().config.perf_hints == 2) {
+            ++g_stats.fallback;
+            switch (d.reject) {
+                case HintReject::Clock: ++g_stats.clock; break;
+                case HintReject::Timestamp: ++g_stats.timestamp; break;
+                case HintReject::Order: ++g_stats.order; break;
+                case HintReject::Stale: ++g_stats.stale; break;
+                case HintReject::Excessive: ++g_stats.excessive; break;
+                case HintReject::None: ++g_stats.api; break;
+            }
+        }
         const int rc = api.report(g_hint_session, std::min(f.work, target_ns * 4));
         if (rc) {
             if (!g_stats.errors++) LOGW("platform", "performance hints: original report failed (%d)", rc);
@@ -846,6 +858,10 @@ void PerfHintComplete(const FrameHint& f, HintDurations d) {
              "target %.2f ms, CPU+GPU avg cpu/gpu/total %.2f/%.2f/%.2f ms",
              dsr::GetRuntime().config.perf_hints, s.legacy, s.extended, s.fallback, s.errors, s.over,
              g_hint_target / 1e6, s.cpu / scale, s.gpu / scale, s.total / scale);
+        if (dsr::GetRuntime().config.perf_hints == 2)
+            LOGI("platform", "hint fallback: clock %u timestamp %u order %u stale %u excessive %u API %u, "
+                 "avg excluded wall time %.2f ms", s.clock, s.timestamp, s.order, s.stale, s.excessive,
+                 s.api, s.excluded / scale);
         g_hint_logged_at = now;
         g_stats = {};
     }

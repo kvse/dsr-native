@@ -912,7 +912,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             } else if (!strcmp(key, "mailbox_predictive")) {
                 cfg->mailbox_predictive = v != 0;
             } else if (!strcmp(key, "split_submit")) {
-                cfg->split_submit = std::clamp(v, 0, 2);
+                cfg->split_submit = std::clamp(v, 0, 3);
             } else if (!strcmp(key, "mailbox_margin")) {
                 cfg->mailbox_margin_ms = std::clamp(atof(value), 0.0, 30.0);
             } else if (!strcmp(key, "present_mode")) {

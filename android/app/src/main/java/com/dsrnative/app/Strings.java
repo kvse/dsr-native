@@ -275,6 +275,9 @@ final class Strings {
         put("touchgpu_n",
                 "Draws the touch controls with the game's renderer, easing the CPU. Turn off if they look wrong.");
         put("split_t", "Split frames for the GPU");
+        put("split_adaptive", "Adaptive (experimental)", "Adaptatif (expérimental)", "Adaptiv (experimentell)",
+                "Adattivo (sperimentale)", "Adaptativo (experimental)", "Adaptativo (experimental)",
+                "Адаптивно (экспериментально)", "適応型（試験的）", "적응형 (실험적)", "自适应（实验性）", "自適應（實驗性）");
         put("split_n",
                 "Sends each frame to the GPU in parts so it starts sooner. Auto turns it off when it wouldn't help.");
         put("cpuscale_t", "Helper threads");
