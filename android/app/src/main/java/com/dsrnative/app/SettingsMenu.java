@@ -2229,6 +2229,7 @@ public final class SettingsMenu {
         choice("aspect_ratio", Strings.t("aspect_t"), Strings.t("aspect_n"),
                 new String[] {"16:9", "auto", "4:3", "21:9"},
                 new String[] {"16:9 " + Strings.t("default_mark"), Strings.t("aspect_fill"), "4:3", "21:9"}, "16:9");
+        toggle("docked", Strings.t("docked_t"), Strings.t("docked_n"), "1", "0", "0");
         // The game's own light adaptation works now (it never did before: 1.37 made up for it), so 1.0 is the default.
         choice("exposure", Strings.t("bright_t"), null, new String[] {"1.0", "1.37"},
                 new String[] {Strings.t("bright_def"), Strings.t("bright_more")}, "1.0");
@@ -2278,7 +2279,6 @@ public final class SettingsMenu {
         choice("anisotropy", Strings.t("aniso_t"), Strings.t("aniso_n") + " " + Strings.t("changes_next"),
                 new String[] {"-1", "0", "2", "4", "8", "16"},
                 new String[] {Strings.t("aniso_game"), Strings.t("off"), "2x", "4x", "8x", "16x"}, "-1");
-        toggle("docked", Strings.t("docked_t"), Strings.t("docked_n"), "1", "0", "0");
         toggle("performance_mode", Strings.t("perf_t"), Strings.t("perf_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
         toggle("fsr", Strings.t("fsr_t"), Strings.t("fsr_n") + " " + Strings.t("changes_next"), "1", "0", "0");
