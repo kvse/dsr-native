@@ -2306,8 +2306,9 @@ public final class SettingsMenu {
                 new String[] {Strings.t("fps_auto"), Strings.t("cpuscale_full"), Strings.t("cpuscale_light")}, "0");
         choice("fast_core_limit", Strings.t("corelimit_t"), Strings.t("corelimit_n") + " " + Strings.t("changes_next"),
                 new String[] {"0", "4", "3", "2"}, new String[] {Strings.t("off"), "4", "3", "2"}, "0");
-        toggle("perf_hints", Strings.t("hints_t"), Strings.t("hints_n") + " " + Strings.t("changes_next"), "1", "0",
-                "1");
+        choice("perf_hints", Strings.t("hints_t"), Strings.t("hints_n") + " " + Strings.t("changes_next"),
+                new String[] {"0", "1", "2"},
+                new String[] {Strings.t("off"), Strings.t("hints_original"), "CPU + GPU"}, "1");
         toggle("pipeline_preload", Strings.t("preload_t"), Strings.t("preload_n") + " " + Strings.t("changes_next"),
                 "1", "0", "1");
         if (gpuHeader != null) foldable(sGpuOpen, gpuHeader, Strings.t("sec_gpu"), gpuFirst, mBody.getChildCount());

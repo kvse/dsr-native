@@ -666,8 +666,7 @@ std::string g_custom_game_dir;  // settings.txt `game_dir`: a game folder the pl
     "# (learned while playing; less memory traffic on Mali and Adreno; experimental: the game reads some depth only\n" \
     "# now and then, which can show a wrong frame). 0 = always written back (default)\n"
 #define PERF_HINTS_HELP                                                                                   \
-    "# perf_hints (Android 13+): 1 = tell the system how long each frame took against its target, so it raises\n" \
-    "# CPU clocks before a frame runs late (fewer hitches). 0 = off\n"
+    "# perf_hints: 0 off, 1 original frame timing, 2 CPU + GPU (experimental, Android 15+ with fallback)\n"
 #define PVR_SAFE_HELP                                                                                     \
     "# pvr_safe (experimental, for PowerVR GPUs that crash at the first frame): 1 = plainer shaders (no debug\n" \
     "# names, no invariant position, variables zeroed by plain writes), no pipeline cache, and the first\n"     \
@@ -926,7 +925,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 cfg->depth_discard = v != 0;
                 have_depth_discard = true;
             } else if (!strcmp(key, "perf_hints")) {
-                cfg->perf_hints = v != 0;
+                cfg->perf_hints = std::clamp(v, 0, 2);
                 have_perf_hints = true;
             } else if (!strcmp(key, "pvr_safe")) {
                 cfg->pvr_safe = v != 0;

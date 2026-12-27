@@ -318,18 +318,20 @@ final class Strings {
                 "성능 힌트",
                 "性能提示",
                 "效能提示");
+        put("hints_original", "Original", "Original", "Original", "Originale", "Original", "Original",
+                "Исходный", "従来", "기본", "原版", "原版");
         put("hints_n",
-                "Tells Android how long each frame takes, so it speeds up the CPU before a frame runs late. Android 13 and newer.",
-                "Indique à Android la durée de chaque image pour qu'il accélère le processeur avant un retard. Android 13 et plus.",
-                "Teilt Android mit, wie lange jedes Bild dauert, damit die CPU hochtaktet, bevor ein Bild zu spät kommt. Ab Android 13.",
-                "Comunica ad Android quanto dura ogni fotogramma, così accelera la CPU prima che un fotogramma ritardi. Android 13 e successivi.",
-                "Indica a Android cuánto tarda cada fotograma para que acelere la CPU antes de que uno se retrase. Android 13 o posterior.",
-                "Informa ao Android quanto cada quadro demora, para acelerar a CPU antes que um quadro atrase. Android 13 ou mais recente.",
-                "Сообщает Android, сколько длится каждый кадр, чтобы процессор ускорялся до того, как кадр опоздает. Android 13 и новее.",
-                "各フレームの所要時間を Android に伝え、フレームが遅れる前に CPU を高速化させます。Android 13 以降。",
-                "각 프레임에 걸린 시간을 Android에 알려 프레임이 늦기 전에 CPU 속도를 높입니다. Android 13 이상.",
-                "告诉 Android 每帧耗时，让它在帧延迟之前提升 CPU 频率。Android 13 及以上。",
-                "告訴 Android 每幀耗時，讓它在幀延遲之前提升 CPU 頻率。Android 13 以上。");
+                "CPU + GPU is experimental on Android 15+. Falls back to Original if unavailable.",
+                "CPU + GPU est expérimental sous Android 15+. Retour au mode original si indisponible.",
+                "CPU + GPU ist ab Android 15 experimentell. Sonst gilt der Originalmodus.",
+                "CPU + GPU sperimentale da Android 15. Se non disponibile, usa la modalità originale.",
+                "CPU + GPU experimental en Android 15+. Si no está disponible, se usa el modo original.",
+                "CPU + GPU experimental no Android 15+. Se indisponível, usa o modo original.",
+                "CPU + GPU — экспериментальный режим для Android 15+. Если он недоступен, используется исходный режим.",
+                "CPU + GPU は Android 15 以降の試験機能です。非対応の場合は従来方式を使います。",
+                "CPU + GPU는 Android 15 이상의 실험 기능입니다. 지원되지 않으면 기본 모드를 사용합니다.",
+                "CPU + GPU 是 Android 15 及以上版本的实验功能。不支持时使用原版。",
+                "CPU + GPU 是 Android 15 以上版本的實驗功能。不支援時使用原版。");
         put("corelimit_t", "Fast core limit (experimental)");
         put("corelimit_n",
                 "Uses only this many fast CPU cores, for testing. Off uses all of them.");

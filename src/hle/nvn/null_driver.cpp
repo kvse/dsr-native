@@ -615,6 +615,7 @@ void QueuePresentTexture(void* queue, void* window, int index) {
     // delaying the frames after a slow one (the catch-up) by its own schedule put them late for their refreshes.
     // Where the game turns its limiter off (loading screens, some menus) this one caps the frames again (they ran
     // uncapped: ~100 fps on a Thor, frames the screen never showed).
+    dsr::platform::FrameHint hint{};
     // Performance hints: the frame's work, from its start (the game's frame limiter) to here; without the limiter's
     // start, present to present less this pace's own wait.
     {
@@ -625,7 +626,7 @@ void QueuePresentTexture(void* queue, void* window, int index) {
         int64_t work = now_ns - fs_ns;
         if (fs_ns <= 0 || work <= 0 || work > target_ns * 4) work = now_ns - prev_ns - slept_ns;
         prev_ns = now_ns;
-        if (!was_paused) dsr::platform::PerfHintFrame(work, target_ns);
+        if (!was_paused) hint = dsr::platform::PerfHintFrame(now_ns - work, work, target_ns);
         slept_ns = 0;
         if (!dsr::LimiterPacedRecently() && next > now)
             slept_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(next - now).count();
@@ -646,8 +647,8 @@ void QueuePresentTexture(void* queue, void* window, int index) {
     const int64_t fs = dsr::LastFrameStartNs(), gp = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                           std::chrono::steady_clock::now().time_since_epoch()).count();
     const int64_t slot = dsr::LastFrameSlotNs();
-    presents[1] = GpuEnqueue([tex, fs, gp, slot] {
-        GetBackend().NoteGamePresent(fs, gp, slot);
+    presents[1] = GpuEnqueue([tex, fs, gp, slot, hint] {
+        GetBackend().NoteGamePresent(fs, gp, slot, hint);
         GetBackend().Present(tex);
     });
     NoteWindowTexturePresent(window, index, presents[1]);

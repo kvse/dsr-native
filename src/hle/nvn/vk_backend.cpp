@@ -1898,6 +1898,8 @@ public:
         sl.pending = true;
         sl.submits_queued++;
         sl.seq = ++submit_seq_;
+        sl.hint = note_hint_;
+        sl.hint_present = true;
         pj.seq = sl.seq;
         pj.frame_start = note_frame_start_;
         pj.frame_slot = note_frame_slot_;
@@ -2246,7 +2248,10 @@ private:
         uint32_t prof_first = ~0u;
     };
     int64_t note_frame_start_ = 0, note_game_present_ = 0, note_frame_slot_ = 0;
-    void NoteGamePresent(int64_t frame_start_ns, int64_t present_ns, int64_t frame_slot_ns) override {
+    dsr::platform::FrameHint note_hint_{};
+    void NoteGamePresent(int64_t frame_start_ns, int64_t present_ns, int64_t frame_slot_ns,
+                         const dsr::platform::FrameHint& hint) override {
+        note_hint_ = hint;
         note_frame_start_ = frame_start_ns;
         // Taken on the game thread with the frame (read here, the render thread being up to two frames behind,
         // it was often the next frame's refresh: held frames were then meant for a refresh two away, a refresh
@@ -5795,15 +5800,27 @@ private:
     uint64_t last_rt_sig_ = 0;  // the previous draw's render targets (Draw)
     int splits_in_list_ = 0;
     uint64_t splits_ = 0;
+    unsigned split_recorder_ = 0, split_fence_ = 0, split_auto_off_ = 0;
     void MaybeSplitSubmit() {
         const int mode = dsr::GetRuntime().config.split_submit;
-        if (!recording_ || mode == 0 || (mode == 2 && !split_auto_on_) || splits_in_list_ >= kMaxSplits ||
+        if (!recording_ || mode == 0 || splits_in_list_ >= kMaxSplits ||
             prof_state_ == kProfRecording || capture_active_ || drawn_ - split_from_draw_ < kSplitDraws)
             return;
-        Slot& next = slots_[(slot_ + 1) % kSlots];
-        if (next.pending && (next.submits_done.load(std::memory_order_acquire) != next.submits_queued ||
-                             vkGetFenceStatus(device_, next.fence) != VK_SUCCESS))
+        if (mode == 2 && !split_auto_on_) {
+            ++split_auto_off_;
             return;
+        }
+        Slot& next = slots_[(slot_ + 1) % kSlots];
+        if (next.pending) {
+            if (next.submits_done.load(std::memory_order_acquire) != next.submits_queued) {
+                ++split_recorder_;
+                return;
+            }
+            if (vkGetFenceStatus(device_, next.fence) != VK_SUCCESS) {
+                ++split_fence_;
+                return;
+            }
+        }
         split_from_draw_ = drawn_;
         splits_in_list_++;
         splits_++;
@@ -5931,11 +5948,22 @@ private:
                      busy * 100.0, ms / 1000.0, submit_ms);
         }
     }
+    dsr::platform::HintTimeline timeline_;
     void CollectGpuTime(Slot& sl) {
-        if (!sl.ts || !sl.ts_written) return;
+        static_assert(kSlots == dsr::platform::HintTimeline::capacity);
+        auto collect = [&](uint64_t begin, uint64_t end) {
+            timeline_.Add({sl.seq, begin, end, sl.submit_ns, sl.hint_present, sl.hint},
+                          props_.limits.timestampPeriod, dsr::platform::PerfHintComplete);
+        };
+        if (!sl.ts || !sl.ts_written) {
+            collect(0, 0);
+            return;
+        }
         sl.ts_written = false;
         uint64_t t[2] = {0, 0};
         const VkResult qr = vkGetQueryPoolResults(device_, sl.ts, 0, 2, sizeof(t), t, 8, VK_QUERY_RESULT_64_BIT);
+        if (qr == VK_SUCCESS && sl.submit_ns) collect(t[0], t[1]);
+        else collect(0, 0);
         CheckSilentFault(sl, qr == VK_SUCCESS && t[1] > t[0]
                                  ? double(t[1] - t[0]) * props_.limits.timestampPeriod / 1e6 : 0.0);
         if (qr == VK_SUCCESS && t[1] > t[0]) {
@@ -5972,6 +6000,8 @@ private:
         sl.pending = true;
         sl.submits_queued++;
         sl.seq = ++submit_seq_;
+        sl.hint = {};
+        sl.hint_present = false;
         Rec([this, i = slot_, wait, signal, copies = copy_batches_queued_](VkCommandBuffer) {
             WaitCopiesRecorder(copies);  // this slot's stream must be filled before the GPU reads it
             SubmitSlot(i, wait, signal);
@@ -6010,6 +6040,8 @@ private:
         }
         const auto ts = std::chrono::steady_clock::now();
         VkResult r = vkQueueSubmit(queue_, 1, &si, sl.fence);
+        sl.submit_ns = r == VK_SUCCESS ?
+            std::chrono::duration_cast<std::chrono::nanoseconds>(ts.time_since_epoch()).count() : 0;
         t_submit_.Add(ts);
         split_submit_ns_.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                        std::chrono::steady_clock::now() - ts).count()), std::memory_order_relaxed);
@@ -10667,6 +10699,14 @@ private:
         LOGI(kTag, "draws: %llu drawn, %zu pipelines, %d shaders, %d uploads, %d flushes, %llu split submissions (last 10 s)%s",
              (unsigned long long)drawn_, pipelines_.size(), shaders_translated_, uploads_, flushes_,
              (unsigned long long)splits_, skipped.c_str());
+        auto& sub = timeline_.submissions;
+        auto& gaps = timeline_.gpu_gaps;
+        LOGI(kTag, "split attempts: sent %llu auto-off %u recorder %u fence %u | submit interval %u avg/max "
+             "%.2f/%.2f ms, estimated GPU gap %u avg/max %.2f/%.2f ms, missing timestamps %u",
+             (unsigned long long)splits_, split_auto_off_, split_recorder_, split_fence_,
+             sub.count, sub.MeanMs(), sub.peak / 1e6, gaps.count, gaps.MeanMs(), gaps.peak / 1e6, timeline_.missing);
+        sub = gaps = {};
+        timeline_.missing = split_auto_off_ = split_recorder_ = split_fence_ = 0;
         splits_ = 0;
         {
             uint64_t slow = 0, outside = 0;
@@ -13204,6 +13244,9 @@ private:
         uint32_t occ_used = 0;
         std::vector<uint64_t> occ_keys;    // the draw key of each query
         bool ts_written = false;
+        dsr::platform::FrameHint hint{};
+        bool hint_present = false;
+        int64_t submit_ns = 0;  // recorder publishes with submits_done
         VkDescriptorPool pool = VK_NULL_HANDLE;
         std::vector<VkDescriptorPool> extra_pools;  // when `pool` fills up (recorder thread)
         std::vector<VkFramebuffer> framebuffers;    // render pass fallback: destroyed when the slot is reused
@@ -13278,8 +13321,9 @@ public:
     const char* Name() const override { return "vulkan"; }
     void Execute(const CmdList& cmds) override { Current()->Execute(cmds); }
     void Present(const TexRef& texture) override { Current()->Present(texture); }
-    void NoteGamePresent(int64_t fs, int64_t gp, int64_t slot) override {
-        static_cast<Backend*>(Current())->NoteGamePresent(fs, gp, slot);
+    void NoteGamePresent(int64_t fs, int64_t gp, int64_t slot,
+                         const dsr::platform::FrameHint& hint) override {
+        static_cast<Backend*>(Current())->NoteGamePresent(fs, gp, slot, hint);
     }
     void RequestCapture(int delay_s) override { cur_.load(std::memory_order_acquire)->RequestCapture(delay_s); }
     void MarkTextureDirty(uint64_t addr) override { cur_.load(std::memory_order_acquire)->MarkTextureDirty(addr); }

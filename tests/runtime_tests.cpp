@@ -22,6 +22,7 @@
 #include "hle/nvn/draw_bindings.h"
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
+#include "common/frame_hint.h"
 #include "hle/nvn/gpu_speed.h"
 #include "hle/nvn/depth_pass.h"
 #include "platform/android/pause_state.h"
@@ -1875,6 +1876,41 @@ static void TestAsyncDrawGuard() {
 }
 
 // Times from a #173 log (13:40, Turnip): full speed, held down, full speed again.
+static void TestHintTimeline() {
+    using namespace dsr::platform;
+    HintTimeline timeline;
+    FrameHint f{100, 20, 50, 15};
+    int count = 0;
+    HintDurations sample{};
+    auto report = [&](FrameHint frame, HintDurations d) {
+        CHECK(frame.start == 100);
+        ++count;
+        sample = d;
+    };
+    // Full drain in slot order, two overlapping intervals followed by a gap.
+    timeline.Add({3, 140, 150, 130, true, f}, 2, report);
+    timeline.Add({1, 100, 120, 110}, 2, report);
+    CHECK(!count);
+    timeline.Add({2, 115, 130, 120}, 2, report);
+    CHECK(count == 1 && sample.cpu == 15 && sample.gpu == 80 && sample.total == 110);
+    CHECK(timeline.gpu_gaps.count == 2 && timeline.gpu_gaps.sum == 20);
+    CHECK(timeline.submissions.count == 2 && timeline.submissions.sum == 20);
+    // Missing timestamp invalidates the whole frame. Resume skips a report and resets state.
+    timeline.Add({4, 0, 0, 110}, 2, report);
+    timeline.Add({5, 200, 210, 120, true, f}, 2, report);
+    CHECK(count == 2 && sample.total == 0 && timeline.missing == 1);
+    timeline.Add({6, 220, 230, 130, true, {}}, 2, report);
+    CHECK(count == 2);
+    timeline.Add({7, 240, 245, 110, true, f}, 2, report);
+    CHECK(count == 3 && sample.gpu == 10 && sample.total == 20);
+    timeline.Add({8, 250, 600, 110, true, f}, 2, report);
+    CHECK(count == 4 && !sample.total);
+    timeline.Add({9, 610, 630, 80, true, f}, 2, report);
+    CHECK(count == 5 && !sample.total);
+    timeline.Add({10, 640, 650, 300000110, true, {}}, 2, report);
+    CHECK(count == 5 && timeline.submissions.peak < 250000000);
+}
+
 static void TestGpuSpeed() {
     using namespace dsr::hle::nvn;
     using C = GpuSpeed::Change;
@@ -1970,6 +2006,7 @@ int main() {
         {"movie_source", TestMovieSource},
         {"async_draw_guard", TestAsyncDrawGuard},
         {"draw_bindings", TestDrawBindings},
+        {"frame_hint", TestHintTimeline},
         {"gpu_speed", TestGpuSpeed},
         {"lz4", TestLz4},
         {"shader_disk_cache", TestShaderDiskCache},

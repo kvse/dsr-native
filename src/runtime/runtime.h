@@ -215,9 +215,8 @@ struct RuntimeConfig {
     // cpu_scaling: how many helper threads (texture fill and conversion, geometry hashing) run beside the game's own.
     // 0 = automatic: fewer, on the efficiency cores, on chips with 4 or fewer fast cores; 1 = full; 2 = light.
     int cpu_scaling = 0;
-    // perf_hints (Android 13+): tell the system each frame's work time against its target (APerformanceHint), so
-    // CPU clocks rise before a frame runs late (common/platform.h PerfHintFrame). 0 = off.
-    bool perf_hints = true;
+    // perf_hints: 0 off, 1 original frame timing, 2 experimental CPU + GPU timing (Android 15+).
+    int perf_hints = 1;
     // fast_core_limit (experimental): use only this many of the fast cores (the fastest ones), and none of the others
     // left out, to act like a phone with fewer fast cores (0 = all).
     int fast_core_limit = 0;
