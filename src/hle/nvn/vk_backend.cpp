@@ -618,6 +618,7 @@ struct Image {
     // pending); store_dropped: that pass did not store it (predicted unneeded).
     uint64_t store_key = 0;
     DepthPass depth_pass;
+    uint64_t last_depth_write = 0;  // diagnostic only, in global depth generation units
     bool store_dropped = false;
     // Ever had depth written by a fragment shader (gl_FragDepth): depth tests against it are done in the shader.
     bool fragdepth_written = false;
@@ -870,7 +871,7 @@ public:
                     CopyImage(*src, c.copy->src_region, *dst, c.copy->dst_region, c.flags);
                     // New depth without a draw: the copies made for shaders (DepthSnapshot, SampledCopy) are old.
                     if (IsDepthFormat(dst->nvn_format)) {
-                        depth_gen_++;
+                        dst->last_depth_write = ++depth_gen_;
                         dst->attach_gen++;
                     }
                     break;
@@ -1377,11 +1378,10 @@ public:
         ts_count_++;
     }
     // ---- GPU time by pass: one frame every 10 s, in the regular log ---------------------------------------------
-    // Timestamps at each render pass start, around the presentation work (enlarge, FXAA / FSR, sharp HUD) and at
-    // the end of each list; read back a few frames later without waiting. An interval is labelled with the pass
-    // that starts it (its targets) and includes the copies, clears and barriers before the next pass. Gaps
-    // between submissions (GPU idle) are left out.
-    static constexpr uint32_t kProfMax = 160;
+    // One nonblocking sample. End each render interval before copies and layout changes. These are
+    // elapsed timestamp intervals (including dependencies), not independent GPU execution costs.
+    static constexpr uint32_t kProfMax = 512;
+    bool prof_list_ = false;  // only instrument the sampled game list, never the separate present commands
     enum { kProfIdle, kProfRecording, kProfPending };
     VkQueryPool prof_pool_ = VK_NULL_HANDLE;
     int prof_state_ = kProfIdle;
@@ -1441,10 +1441,14 @@ public:
         }
         if (prof_state_ == kProfRecording) {
             Begin();
+            prof_list_ = true;
             ProfStamp("between passes");
         }
     }
-    void ProfListEnd() { ProfStamp(""); }  // after the list's last pass: the submission gap is not counted
+    void ProfListEnd() {
+        prof_list_ = false;
+        ProfStamp("");  // exclude the gap between submissions
+    }
     void ProfMark(const std::vector<Image*>& colors, Image* depth, uint32_t w, uint32_t h) {
         if (prof_state_ != kProfRecording) return;
         char label[96];
@@ -1518,10 +1522,20 @@ public:
                 a.big = prof_big_[i];
             }
             total += ms;
-            if (prof_label_[i] != "between passes") passes++;
+            const auto& label = prof_label_[i];
+            if (label != "between passes" && label != "layout" && label != "depth transfer") passes++;
         }
+        // Keep small intervals visible even if they would fall outside the top 14.
+        const auto& layouts = by["layout"];
+        const auto& transfers = by["depth transfer"];
+        const auto& gaps = by["between passes"];
+        LOGI(kTag, "GPU pass boundaries (one frame%s): %u image transitions %.3f ms, %u depth transfers %.3f ms, "
+             "other between passes %.3f ms (included in frame total)",
+             prof_count_ >= kProfMax ? ", cut short" : "", layouts.passes, layouts.ms, transfers.passes,
+             transfers.ms, gaps.ms);
         std::vector<std::pair<double, std::string>> v;
         for (auto& [label, a] : by) {
+            if (!a.passes || label == "layout" || label == "depth transfer") continue;
             char d[200];
             snprintf(d, sizeof(d), " %s: %.2f ms (%u%s, %llu draws);", label.c_str(), a.ms, a.passes,
                      label == "between passes" ? " gaps" : a.passes == 1 ? " pass" : " passes",
@@ -6207,9 +6221,11 @@ private:
         b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b.image = image;
         b.subresourceRange = {aspect, 0, levels, 0, layers};
+        if (prof_list_) ProfStamp("layout");
         Rec([b, src_stages, dst_stages](VkCommandBuffer cb) {
             vkCmdPipelineBarrier(cb, src_stages, dst_stages, 0, 0, nullptr, 0, nullptr, 1, &b);
         });
+        if (prof_list_) ProfStamp("between passes");
     }
     void Transition(Image& img, VkImageLayout to) {
         // Sampled, copied, cleared by a command...: anything but a pass on it reads (or may read) the depth left.
@@ -6375,7 +6391,7 @@ private:
         // shadow_quality 0: nothing is drawn into the shadow map and its lookups answer "lit", so its clear is pointless
         // (left pending it ended the open world pass at the next draw sampling the map). From PR #47.
         if (dsr::GetRuntime().config.shadow_quality == 0 && shadow_maps_.count(ShadowMapKey(*img))) return;
-        depth_gen_++;
+        img->last_depth_write = ++depth_gen_;
         VkImageAspectFlags a = 0;
         if (c.depth_mask && HasDepth(img->nvn_format)) a |= VK_IMAGE_ASPECT_DEPTH_BIT;
         if (c.stencil_mask && HasStencil(img->nvn_format)) a |= VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -6454,6 +6470,7 @@ private:
         const bool can_blit = (src.features & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
                               (dst.features & VK_FORMAT_FEATURE_BLIT_DST_BIT) &&
                               (!IsDepthFormat(src.nvn_format) || src.vk_format == dst.vk_format);
+        const bool time_depth = prof_list_ && IsDepthFormat(src.nvn_format);
         if (can_blit) {
             VkImageBlit b{};
             b.srcSubresource = {src.aspect, 0, 0, 1};
@@ -6468,6 +6485,7 @@ private:
                                (src.features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
                                   ? VK_FILTER_LINEAR
                                   : VK_FILTER_NEAREST;
+            if (time_depth) ProfStamp("depth transfer");
             Rec([b, filter, si = src.image, di = dst.image](VkCommandBuffer cb) {
                 vkCmdBlitImage(cb, si, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, di, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
                                filter);
@@ -6479,6 +6497,7 @@ private:
             c.dstSubresource = {dst.aspect, 0, 0, 1};
             c.dstOffset = {d2.x, d2.y, 0};
             c.extent = {uint32_t(sw), uint32_t(sh), 1};
+            if (time_depth) ProfStamp("depth transfer");
             Rec([c, si = src.image, di = dst.image](VkCommandBuffer cb) {
                 vkCmdCopyImage(cb, si, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, di, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
             });
@@ -6486,6 +6505,7 @@ private:
             LogOnce("copy", "cannot copy format %d -> %d yet", src.nvn_format, dst.nvn_format);
             return;
         }
+        if (time_depth) ProfStamp("between passes");
         dst.written = dst.written || src.written;
         dst.cpu_source = false;
         // Each kind of copy once (sizes and formats), up to 64 kinds (only the first 16 copies were logged: all
@@ -6813,6 +6833,7 @@ private:
                     end_rendering_(cb);
             });
             rendering_ = false;
+            if (prof_list_) ProfStamp("between passes");
             pass_breaks_[line]++;
             ended_key_ = rendering_key_;
             ended_line_ = line;
@@ -6973,13 +6994,9 @@ private:
         if (begin_resumed_) resumed_passes_[ended_line_]++;
         EndRendering();
         ended_line_ = 0;
-        // Work done between passes (and the copies / clears recorded since the last pass started) is its own
-        // interval when there is any, not part of the previous pass's time.
-        if (!late_depth_q_.empty() || !early_clears_.empty()) ProfStamp("between passes");
         FlushLateDepth();
         EarlyDepthCopy(depth);
         FlushEarlyClears(&colors, depth);
-        ProfMark(colors, depth, w, h);
         if (depth && depth->depth_exported && dsr::GetRuntime().config.lrz_workaround) LrzTouch(*depth);
         // An image the previous pass rendered to, used again here in the same layout, gets no layout transition
         // and so had no barrier: without one the GPU may run the passes overlapped. On tiled GPUs (Adreno) a
@@ -7097,6 +7114,7 @@ private:
             depth->written = true;
             depth->cpu_source = false;
         }
+        ProfMark(colors, depth, w, h);
         bp.depth = da;
         bp.has_depth = depth && HasDepth(depth->nvn_format);
         bp.has_stencil = depth && HasStencil(depth->nvn_format);
@@ -7385,7 +7403,8 @@ private:
         else
             snap = CreateImage(snap_ref);
         if (!snap) return nullptr;
-        auto& gen = snapshot_gen_[snap_ref.addr];
+        auto& stamp = snapshot_gen_[snap_ref.addr];
+        const auto gen = stamp.generation;  // still the only freshness test for rendering
         EarlyDepth* ed = nullptr;
         if (auto e = early_depth_.find(depth.serial); e != early_depth_.end()) ed = &e->second;
         if (ed && ed->armed) {
@@ -7424,10 +7443,15 @@ private:
                 depth_snapshot_splits_--;  // not split: last frame's copy read
                 return snap;
             }
+            depth_demand_++;
+            if (stamp.OtherWriteOnly(depth.serial, snap->serial, depth.last_depth_write, depth_gen_)) {
+                depth_candidates_++;
+                if (rendering_ && InOpenPass(&depth)) depth_candidate_splits_++;
+            }
             EndRendering();
             CopyImage(depth, CopyRegion{}, *snap, CopyRegion{}, 0);
             snap->written = true;
-            gen = depth_gen_ + 1;
+            stamp = {depth_gen_ + 1, depth.serial, snap->serial};
             Transition(depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         }
         if (snap->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
@@ -7499,7 +7523,10 @@ private:
         Image& snap = sn->second;
         CopyImage(*depth, CopyRegion{}, snap, CopyRegion{}, 0);
         snap.written = true;
-        snapshot_gen_[e.snap] = depth_gen_ + 1;
+        auto& stamp = snapshot_gen_[e.snap];
+        if (stamp.OtherWriteOnly(depth->serial, snap.serial, depth->last_depth_write, depth_gen_))
+            depth_early_candidates_++;
+        stamp = {depth_gen_ + 1, depth->serial, snap.serial};
         Transition(*depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         Transition(snap, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         e.armed = true;
@@ -7517,7 +7544,7 @@ private:
             const VkImageLayout back = depth.layout;
             CopyImage(depth, CopyRegion{}, snap, CopyRegion{}, 0);
             snap.written = true;
-            snapshot_gen_[l.snap] = depth_gen_ + 1;
+            snapshot_gen_[l.snap] = {depth_gen_ + 1, depth.serial, snap.serial};
             if (back == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) Transition(depth, back);
             Transition(snap, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             late_depth_copies_++;
@@ -8833,7 +8860,7 @@ private:
             pass_fs_addr_ = st_.program[1]->address;
         }
         if (st_.program[0]) pass_vs_addr_ = st_.program[0]->address;
-        if (depth && st_.depth.depth_test && st_.depth.depth_write) depth_gen_++;
+        if (depth && st_.depth.depth_test && st_.depth.depth_write) depth->last_depth_write = ++depth_gen_;
         if (drawn_ == 1) LOGI(kTag, "first draw recorded");
     }
 
@@ -10797,6 +10824,13 @@ private:
                        "start (%llu used: no split)%s",
                  (unsigned long long)depth_snapshot_splits_, (unsigned long long)early_depth_copies_,
                  (unsigned long long)early_depth_hits_, dsr::GetRuntime().config.early_depth ? "" : " (early_depth off)");
+        if (depth_demand_ || early_depth_copies_)
+            LOGI(kTag, "depth snapshot audit (last 10 s): %llu demand copies, %llu invalidated only by other tracked "
+                 "writes (%llu splits), %llu of %llu early copies with the same pattern; no copies skipped",
+                 (unsigned long long)depth_demand_, (unsigned long long)depth_candidates_,
+                 (unsigned long long)depth_candidate_splits_, (unsigned long long)depth_early_candidates_,
+                 (unsigned long long)early_depth_copies_);
+        depth_demand_ = depth_candidates_ = depth_candidate_splits_ = depth_early_candidates_ = 0;
         depth_snapshot_splits_ = early_depth_copies_ = early_depth_hits_ = 0;
         if (early_depth_.size() > 256) early_depth_.clear();
         if (clears_early_ || clears_breaking_)
@@ -13021,7 +13055,9 @@ private:
     uint64_t view_standins_ = 0;
     int capture_draws_logged_ = 0;
     int geo_dumps_ = 0;
-    std::unordered_map<uint64_t, uint64_t> snapshot_gen_;
+    std::unordered_map<uint64_t, DepthSnapshotStamp> snapshot_gen_;
+    uint64_t depth_demand_ = 0, depth_candidates_ = 0, depth_candidate_splits_ = 0;
+    uint64_t depth_early_candidates_ = 0;
     double exec_ms_ = 0, wait_ms_ = 0;
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
 

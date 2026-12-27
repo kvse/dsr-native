@@ -1174,6 +1174,17 @@ static void TestHudMarkers() {
 
 static void TestDepthPass() {
     using dsr::hle::nvn::DepthPass;
+    using dsr::hle::nvn::DepthSnapshotStamp;
+    DepthSnapshotStamp stamp;
+    CHECK(!stamp.OtherWriteOnly(1, 2, 0, 0));
+    stamp = {6, 1, 2};  // copy taken at global write 5
+    CHECK(!stamp.OtherWriteOnly(1, 2, 5, 5));
+    CHECK(stamp.OtherWriteOnly(1, 2, 5, 6));
+    CHECK(stamp.OtherWriteOnly(1, 2, 0, 100));
+    CHECK(!stamp.OtherWriteOnly(1, 2, 6, 6));
+    CHECK(!stamp.OtherWriteOnly(1, 2, 7, 8));
+    CHECK(!stamp.OtherWriteOnly(3, 2, 5, 6));
+    CHECK(!stamp.OtherWriteOnly(1, 3, 5, 6));
     DepthPass images[5];
     // Reference the former per-frame serial tables even across splits and skipped frames.
     for (uint64_t frame = 0; frame < 40; ++frame) {
