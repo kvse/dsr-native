@@ -95,7 +95,43 @@ public class GameActivity extends NativeActivity {
         }
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         if (pm != null) s.append(s.length() > 0 ? ", " : "").append("battery saver ").append(pm.isPowerSaveMode() ? "ON" : "off");
-        return s.toString();
+        return s.append(", ").append(gamePolicy()).toString();
+    }
+
+    // Observe only. Game Mode, system battery saver and our rendering quality preset are independent.
+    private String gamePolicy() {
+        String mode = "pre-31";
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                android.app.GameManager gm = getSystemService(android.app.GameManager.class);
+                if (gm == null) mode = "no service";
+                else {
+                    int value = gm.getGameMode();
+                    switch (value) {
+                        case android.app.GameManager.GAME_MODE_UNSUPPORTED: mode = "unsupported"; break;
+                        case android.app.GameManager.GAME_MODE_STANDARD: mode = "standard"; break;
+                        case android.app.GameManager.GAME_MODE_PERFORMANCE: mode = "performance"; break;
+                        case android.app.GameManager.GAME_MODE_BATTERY: mode = "battery"; break;
+                        case android.app.GameManager.GAME_MODE_CUSTOM: mode = "custom"; break;
+                        default: mode = "unknown " + value;
+                    }
+                }
+            } catch (RuntimeException unavailable) {
+                mode = "unavailable";
+            }
+        }
+        String sustained = "unknown", hz = "unknown";
+        try {
+            PowerManager pm = getSystemService(PowerManager.class);
+            if (pm != null) sustained = pm.isSustainedPerformanceModeSupported() ? "yes" : "no";
+        } catch (RuntimeException ignored) {}
+        try {
+            hz = String.format(Locale.ROOT, "%.2f Hz", getWindowManager().getDefaultDisplay().getRefreshRate());
+        } catch (RuntimeException ignored) {}
+        android.content.pm.ApplicationInfo info = getApplicationInfo();
+        return "Android Game Mode " + mode + ", category " + info.category + ", isGame flag "
+                + ((info.flags & android.content.pm.ApplicationInfo.FLAG_IS_GAME) != 0)
+                + ", sustained supported " + sustained + " (not requested), display " + hz;
     }
 
     /** The app folder (AppFolder), or null while the player chooses it or its files are moved. Read by native code. */
@@ -759,6 +795,7 @@ public class GameActivity extends NativeActivity {
     protected void onResume() {
         if (watchingScreen) syncScreenState();
         super.onResume();
+        android.util.Log.i("DSRNative", "resume: " + gamePolicy());
         // Back from the "All files access" settings screen: on, the game starts; still off, asked again.
         if (mAsked && mPausedSinceAsk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             mAsked = false;

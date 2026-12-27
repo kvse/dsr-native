@@ -223,6 +223,7 @@ struct RuntimeConfig {
     int fast_core_limit = 0;
     // touch_gpu: the touch controls are drawn by the game's GPU driver onto each frame (0 = drawn by Android on the CPU).
     bool touch_gpu = true;
+    bool recorder_sleep = false;  // opt-in shorter idle spin under GPU pressure and parked long submit waits
     bool record_thread = true;  // record Vulkan commands on a second thread (draw preparation stays on the render thread)
     bool pin_render_thread = false;  // keep the render thread on the fastest CPU core(s) (slower on 8 Gen 2: off)
     float exposure = 1.0f;        // scales the tone-mapping exposure (1.0 = as the game draws it)

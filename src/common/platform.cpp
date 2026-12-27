@@ -711,12 +711,85 @@ std::vector<HintClock> g_clocks;
 bool g_legacy_only = false;
 int64_t g_hint_logged_at = 0;
 bool HintsOn() { return dsr::GetRuntime().config.perf_hints; }
+
+// Registered once even with hints off. All procfs I/O runs on the phone-state worker.
+struct SchedulerSample {
+    int tid;
+    std::string role;
+    unsigned long long run = 0, ready = 0;
+    int64_t at = 0;
+};
+std::mutex g_sample_mutex;
+std::vector<SchedulerSample> g_sample_threads;
+
+int LastProcessor(int tid) {
+    char path[80], line[2048];
+    snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+    FILE* f = fopen(path, "r");
+    if (!f) return -1;
+    const bool ok = fgets(line, sizeof(line), f) != nullptr;
+    fclose(f);
+    // comm (field 2) may contain spaces and closing parentheses. processor is field 39.
+    char* q = ok ? strrchr(line, ')') : nullptr;
+    if (!q) return -1;
+    for (int field = 3; field <= 39; ++field) {
+        q = strchr(q, ' ');
+        if (!q) return -1;
+        ++q;
+    }
+    int cpu = -1;
+    return sscanf(q, "%d", &cpu) == 1 ? cpu : -1;
+}
 }  // namespace
+
+void SampleScheduler() {
+    std::lock_guard<std::mutex> lock(g_sample_mutex);
+    const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    for (auto& s : g_sample_threads) {
+        char path[80];
+        snprintf(path, sizeof(path), "/proc/self/task/%d/schedstat", s.tid);
+        unsigned long long run = 0, ready = 0;
+        const bool ok = sscanf(ReadLine(path).c_str(), "%llu %llu", &run, &ready) == 2 && run > 0;
+        cpu_set_t mask;
+        std::string allowed;
+        if (sched_getaffinity(s.tid, sizeof(mask), &mask) == 0) {
+            for (int i = 0; i < CPU_SETSIZE; ++i)
+                if (CPU_ISSET(i, &mask)) allowed += (allowed.empty() ? "" : ",") + std::to_string(i);
+        }
+        char timing[128];
+        const auto dt = now - s.at;
+        if (ok && s.at && dt > 0 && dt < 15000000000LL && run >= s.run && ready >= s.ready)
+            snprintf(timing, sizeof(timing), "CPU %.1f ms runnable wait %.1f ms over %.2f s",
+                     (run - s.run) / 1e6, (ready - s.ready) / 1e6, dt / 1e9);
+        else
+            snprintf(timing, sizeof(timing), "%s", ok ? "baseline" : "schedstat unavailable");
+        LOGI("platform", "scheduler: %s tid %d %s, allowed %s, last CPU %d", s.role.c_str(), s.tid, timing,
+             allowed.empty() ? "?" : allowed.c_str(), LastProcessor(s.tid));
+        s.run = run;
+        s.ready = ready;
+        s.at = ok ? now : 0;
+    }
+}
 
 void PerfHintThread(const char* who) {
     thread_local bool done = false;
-    if (done || !HintsOn()) return;
+    if (done) return;
     done = true;
+    {
+        std::lock_guard<std::mutex> lock(g_sample_mutex);
+        // A replacement Vulkan recorder may register after a GPU reset.
+        bool replaced = false;
+        for (auto& s : g_sample_threads) {
+            if (s.role == who) {
+                s = {gettid(), who};
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced && g_sample_threads.size() < 16) g_sample_threads.push_back({gettid(), who});
+    }
+    if (!HintsOn()) return;
     std::lock_guard<std::mutex> lk(g_hint_mutex);
     if (g_hint_tids.size() >= 16) return;
     if (dsr::GetRuntime().config.perf_hints == 2) {
@@ -867,6 +940,7 @@ void PerfHintComplete(const FrameHint& f, HintDurations d) {
     }
 }
 #else
+void SampleScheduler() {}
 void PerfHintThread(const char*) {}
 FrameHint PerfHintFrame(int64_t, int64_t, int64_t) { return {}; }
 void PerfHintComplete(const FrameHint&, HintDurations) {}

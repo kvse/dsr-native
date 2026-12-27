@@ -111,6 +111,7 @@ std::string PhoneState();
 // "CPU limits 0-3 1804 of 1804 MHz, ..." (a limit below the maximum: held down by the system), and the GPU's clock
 // where the system lets apps read it.
 std::string ClockLimits();
+void SampleScheduler();  // Android phone-state worker, once per 10 s
 
 // Controller vibration. The game's rumble (nn::hid::SendVibrationValue) as one strength per side, 0..1
 // (SetRumble, from the game's threads); the platform forwards it (Android: android_main.cpp, the dsr-rumble

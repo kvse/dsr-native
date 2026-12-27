@@ -24,6 +24,7 @@
 #include "hle/nvn/geometry_spill.h"
 #include "common/frame_hint.h"
 #include "hle/nvn/adaptive_submit.h"
+#include "hle/nvn/recorder_sleep.h"
 #include "hle/nvn/gpu_speed.h"
 #include "hle/nvn/depth_pass.h"
 #include "platform/android/pause_state.h"
@@ -1927,6 +1928,31 @@ static void TestHintTimeline() {
     CHECK(sample.reject == HintReject::Clock);
 }
 
+static void TestRecorderSleep() {
+    using dsr::hle::nvn::RecorderSpin;
+    RecorderSpin original, adaptive;
+    CHECK(original.Budget(false, true) == 60);
+    CHECK(adaptive.Budget(true, true) == 15);
+    for (int i = 0; i < 2; ++i) {
+        original.Finish(false, false);
+        adaptive.Finish(false, true);
+    }
+    CHECK(original.us == 60 && adaptive.us == 30);
+    for (int i = 0; i < 20; ++i) {
+        original.Finish(false, false);
+        adaptive.Finish(false, true);
+    }
+    CHECK(original.us == 15 && adaptive.us == 5);
+    for (int i = 0; i < 12; ++i) adaptive.Finish(true, true);
+    CHECK(adaptive.us == 200 && adaptive.Budget(true, false) == 200);
+    CHECK(!RecorderSpin::Pressure(false, 1000, 850, 0));
+    CHECK(RecorderSpin::Pressure(false, 1000, 900, 0));
+    CHECK(RecorderSpin::Pressure(true, 1000, 850, 0));
+    CHECK(!RecorderSpin::Pressure(true, 1000, 810, 0));
+    CHECK(!RecorderSpin::Pressure(true, 1000, 980, 2));
+    CHECK(!RecorderSpin::Pressure(true, 2000, 1950, 0));
+}
+
 static void TestAdaptiveSubmit() {
     dsr::hle::nvn::AdaptiveSubmit policy;
     CHECK(!policy.CanSplit(500, 3000000, 0, true));
@@ -2051,6 +2077,7 @@ int main() {
         {"async_draw_guard", TestAsyncDrawGuard},
         {"draw_bindings", TestDrawBindings},
         {"frame_hint", TestHintTimeline},
+        {"recorder_sleep", TestRecorderSleep},
         {"adaptive_submit", TestAdaptiveSubmit},
         {"gpu_speed", TestGpuSpeed},
         {"lz4", TestLz4},

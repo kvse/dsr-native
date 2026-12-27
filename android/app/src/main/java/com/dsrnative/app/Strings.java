@@ -280,6 +280,20 @@ final class Strings {
                 "Адаптивно (экспериментально)", "適応型（試験的）", "적응형 (실험적)", "自适应（实验性）", "自適應（實驗性）");
         put("split_n",
                 "Sends each frame to the GPU in parts so it starts sooner. Auto turns it off when it wouldn't help.");
+        put("rec_sleep_t", "Adaptive recorder sleep", "Veille adaptative de l’enregistreur", "Adaptive Aufzeichnungspausen",
+                "Riposo adattivo del registratore", "Reposo adaptativo del grabador", "Repouso adaptativo do gravador",
+                "Адаптивный сон потока записи", "記録スレッドの自動スリープ", "기록 스레드 적응형 절전", "录制线程自适应休眠", "錄製執行緒自適應休眠");
+        put("rec_sleep_n", "Experimental. Lets the CPU sleep sooner when the GPU is busy. May affect frame timing.",
+                "Expérimental. Le CPU se repose plus tôt si le GPU est occupé. Peut affecter la fluidité.",
+                "Experimentell. Die CPU ruht bei hoher GPU-Last früher. Kann die Bildausgabe beeinflussen.",
+                "Sperimentale. La CPU riposa prima se la GPU è occupata. Può influire sulla fluidità.",
+                "Experimental. La CPU descansa antes si la GPU está ocupada. Puede afectar a la fluidez.",
+                "Experimental. A CPU descansa mais cedo se a GPU estiver ocupada. Pode afetar a fluidez.",
+                "Экспериментально. При нагрузке на GPU процессор раньше переходит в сон. Может влиять на плавность.",
+                "試験機能。GPU が高負荷のときに CPU を早く休ませます。滑らかさに影響する場合があります。",
+                "실험 기능입니다. GPU 부하가 높으면 CPU를 더 일찍 쉬게 합니다. 프레임 간격에 영향을 줄 수 있습니다.",
+                "实验功能。GPU 繁忙时让 CPU 更早休眠，可能影响画面流畅度。",
+                "實驗功能。GPU 忙碌時讓 CPU 提早休眠，可能影響畫面流暢度。");
         put("cpuscale_t", "Helper threads");
         put("cpuscale_n",
                 "Extra threads for loading textures and geometry. Auto uses fewer on phones with 4 or fewer fast cores.");

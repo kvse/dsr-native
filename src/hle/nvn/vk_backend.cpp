@@ -60,6 +60,7 @@
 #include "hle/nvn/geometry_spill.h"
 #include "hle/nvn/gpu_speed.h"
 #include "hle/nvn/adaptive_submit.h"
+#include "hle/nvn/recorder_sleep.h"
 #include "hle/nvn/depth_pass.h"
 #include "hle/nvn/bc_decode.h"
 #include "hle/nvn/astc_encode.h"
@@ -1921,6 +1922,7 @@ public:
                 dsr::platform::ShowNotice(notice);
         }
         SplitAutoCheck();
+        if (rec_sleep_enabled_) UpdateRecorderPressure();
         dsr::platform::CountFrameShown();
         // settings test_gpu_lost: act as if the GPU had been lost, every that many seconds (tests the recovery).
         if (const int every = dsr::GetRuntime().config.test_gpu_lost; every > 0) {
@@ -5572,9 +5574,32 @@ private:
     double drain_ms_ = 0;              // render thread waiting for the recorder
     uint64_t rec_batches_ = 0;
 
+    bool rec_sleep_enabled_ = false;  // immutable after recorder startup
+    std::atomic<bool> rec_pressure_{false};
+    double rec_gpu_ms_ = 0, rec_wait_ms_ = 0;
+    int64_t rec_sample_ns_ = 0;
+    std::atomic<uint64_t> spin_count_{0}, spin_hits_{0}, spin_samples_{0}, spin_cpu_ns_{0}, spin_wall_ns_{0};
+    std::atomic<uint64_t> rec_parks_{0}, rec_short_{0};
+    std::mutex submit_mu_;
+    std::condition_variable submit_cv_;
+    unsigned submit_parks_ = 0;
+    double parked_ms_ = 0;
+
+    void UpdateRecorderPressure() {
+        const auto now = SteadyNs();
+        if (!rec_sample_ns_) rec_sample_ns_ = now;
+        const double ms = (now - rec_sample_ns_) / 1e6;
+        if (ms < 1000) return;
+        rec_pressure_.store(RecorderSpin::Pressure(rec_pressure_.load(std::memory_order_relaxed), ms,
+                                                  rec_gpu_ms_, rec_wait_ms_), std::memory_order_relaxed);
+        rec_gpu_ms_ = rec_wait_ms_ = 0;
+        rec_sample_ns_ = now;
+    }
+
     bool Async() const { return rec_started_ && !capture_active_; }
     void StartRecorder() {
         if (rec_started_ || !dsr::GetRuntime().config.record_thread) return;
+        rec_sleep_enabled_ = dsr::GetRuntime().config.recorder_sleep;
         rec_started_ = true;
         std::thread([this] {
             pthread_setname_np(pthread_self(), "dsr-record");
@@ -5587,10 +5612,17 @@ private:
             // How long to wait awake for the next batch before sleeping: adapts to how often that wait pays off.
             // A fixed 250 us wait caught few batches (they come every ~0.8 ms on average, an AYN Thor log: 12600
             // batches per 10 s) and took ~1.5 s of CPU per 10 s, a third of it reading the clock.
-            int spin_us = 60, misses = 0;
+            RecorderSpin spin;
+            unsigned sample = 0;
             for (;;) {
-                if (rec_queued_.load(std::memory_order_acquire) == 0) {
-                    const auto spin_until = std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
+                const int queued = rec_queued_.load(std::memory_order_acquire);
+                if (queued == 0) {
+                    const int us = spin.Budget(rec_sleep_enabled_, rec_pressure_.load(std::memory_order_relaxed));
+                    // Sample CPU and wall separately. Time preempted is not CPU burned spinning.
+                    const bool measure = (++sample & 31) == 0;
+                    const auto cpu = measure ? ListTrace::ThreadNs() : -1;
+                    const auto start = std::chrono::steady_clock::now();
+                    const auto spin_until = start + std::chrono::microseconds(us);
                     bool caught = false;
                     for (int i = 1;; i++) {
                         if (rec_queued_.load(std::memory_order_acquire) != 0) {
@@ -5600,15 +5632,27 @@ private:
                         if ((i & 1023) == 0 && std::chrono::steady_clock::now() > spin_until) break;
                         CpuRelax();
                     }
-                    if (caught) {
-                        misses = 0;
-                        spin_us = std::min(spin_us + 20, 200);
-                    } else if (++misses >= 4) {
-                        misses = 0;
-                        spin_us = std::max(spin_us / 2, 15);
+                    if (cpu >= 0) {
+                        const auto end = std::chrono::steady_clock::now();
+                        const auto used = ListTrace::ThreadNs() - cpu;
+                        if (used >= 0) {
+                            spin_cpu_ns_.fetch_add(used, std::memory_order_relaxed);
+                            spin_wall_ns_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                end - start).count(), std::memory_order_relaxed);
+                            spin_samples_.fetch_add(1, std::memory_order_relaxed);
+                        }
                     }
+                    spin_count_.fetch_add(1, std::memory_order_relaxed);
+                    if (caught) spin_hits_.fetch_add(1, std::memory_order_relaxed);
+                    if (us < spin.us || us < 15) rec_short_.fetch_add(1, std::memory_order_relaxed);
+                    spin.Finish(caught, rec_sleep_enabled_);
+                } else if (rec_sleep_enabled_ && queued >= 2) {
+                    // Restore fast wakeups immediately when the producer gets ahead.
+                    rec_pressure_.store(false, std::memory_order_relaxed);
+                    spin = {};
                 }
                 if (rec_queue_.Empty()) {
+                    rec_parks_.fetch_add(1, std::memory_order_relaxed);
                     // Announced before the last look at the queue (both sides use sequentially consistent
                     // operations): a batch published after that look sees the flag and wakes us.
                     std::unique_lock<std::mutex> lk(rec_mutex_);
@@ -6009,6 +6053,7 @@ private:
             const double ms = double(t[1] - t[0]) * props_.limits.timestampPeriod / 1e6;
             gpu_busy_ms_ += ms;
             split_gpu_ms_ += ms;
+            if (rec_sleep_enabled_) rec_gpu_ms_ += ms;
             // A list split into several submissions (split_submit): its parts' time goes with its last part, so a
             // list still counts whole (fps = auto, and the pacing estimate).
             if (sl.partial) {
@@ -6091,7 +6136,16 @@ private:
             if (!logged.exchange(true)) LOGW(kTag, "vkQueueSubmit failed: %d", r);
             vkQueueSubmit(queue_, 0, nullptr, sl.fence);  // the render thread waits on this fence
         }
-        sl.submits_done.fetch_add(1, std::memory_order_release);
+        if (rec_sleep_enabled_) {
+            // Serialize predicate changes with the long-wait path to avoid lost notifications.
+            {
+                std::lock_guard<std::mutex> lk(submit_mu_);
+                sl.submits_done.fetch_add(1, std::memory_order_release);
+            }
+            submit_cv_.notify_one();  // one render-thread consumer
+        } else {
+            sl.submits_done.fetch_add(1, std::memory_order_release);
+        }
     }
     // A slot's fence may be waited on once the recorder has submitted it (a fence must not be used by two
     // threads at once).
@@ -6099,10 +6153,25 @@ private:
         if (sl.submits_done.load(std::memory_order_acquire) == sl.submits_queued) return;
         Publish();
         MsTimer t(drain_ms_);
-        for (int i = 0; sl.submits_done.load(std::memory_order_acquire) != sl.submits_queued; i++) {
-            if ((i & 1023) == 1023) std::this_thread::yield();
-            else CpuRelax();
+        const auto submitted = [&] {
+            return sl.submits_done.load(std::memory_order_acquire) == sl.submits_queued;
+        };
+        for (int i = 0; !submitted(); i++) {
+            if ((i & 1023) != 1023) {
+                CpuRelax();
+                continue;
+            }
+            if (rec_sleep_enabled_ && std::chrono::steady_clock::now() - t.t0 >= std::chrono::microseconds(100)) {
+                ++submit_parks_;
+                MsTimer parked(parked_ms_);
+                std::unique_lock<std::mutex> lk(submit_mu_);
+                submit_cv_.wait(lk, submitted);
+                break;
+            }
+            std::this_thread::yield();
         }
+        if (rec_sleep_enabled_)
+            rec_wait_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t.t0).count();
     }
     void UseSlot(int i) {
         slot_ = i;
@@ -10667,6 +10736,19 @@ private:
                  "(%llu woke it); %llu extra descriptor pools; %llu draws without descriptor sets",
                  rec_ns_.exchange(0) / 1e6, drain_ms_, (unsigned long long)rec_batches_, (unsigned long long)rec_wakes_,
                  (unsigned long long)desc_pools_added_, (unsigned long long)skipped_desc_);
+            const auto spins = spin_count_.exchange(0), samples = spin_samples_.exchange(0);
+            const auto sampled_cpu = spin_cpu_ns_.exchange(0), sampled_wall = spin_wall_ns_.exchange(0);
+            const double scale = samples ? double(spins) / samples / 1e6 : 0;
+            LOGI(kTag, "recorder sleep: adaptive %d pressure %d, spins %llu caught %llu short %llu "
+                 "sleep attempts %llu, samples %llu estimated spin CPU/wall %.2f/%.2f ms, "
+                 "submission parks %u (%.2f ms)",
+                 int(rec_sleep_enabled_), int(rec_pressure_.load()), (unsigned long long)spins,
+                 (unsigned long long)spin_hits_.exchange(0), (unsigned long long)rec_short_.exchange(0),
+                 (unsigned long long)rec_parks_.exchange(0), (unsigned long long)samples,
+                 samples ? sampled_cpu * scale : -1.0, samples ? sampled_wall * scale : -1.0,
+                 submit_parks_, parked_ms_);
+            submit_parks_ = 0;
+            parked_ms_ = 0;
             LOGI(kTag, "recorder in the driver (last 10 s): image acquire %s; present %s; submit %s",
                  t_acquire_.Take().c_str(), t_present_.Take().c_str(), t_submit_.Take().c_str());
             if (mailbox_) {

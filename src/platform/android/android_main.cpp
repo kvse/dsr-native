@@ -757,6 +757,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                     "pin_render_thread = 0\n"
                     "# record_thread: 1 = record GPU commands on a second CPU thread (faster), 0 = all on one thread\n"
                     "record_thread = 1\n"
+                    "# recorder_sleep: 0 original recorder waits, 1 adaptive sleep (experimental)\n"
+                    "recorder_sleep = 0\n"
                     "# fast_cores: 1 = keep the game's main, recording and submit threads on the performance cores\n"
                     "fast_cores = 1\n"
                     "# rumble: 1 = the game's controller vibration on the controller's motors (or the phone's when no\n"
@@ -810,6 +812,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "detailed_logs")) cfg->detailed_logs = v != 0;
             else if (!strcmp(key, "profile")) cfg->profile = v != 0;
             else if (!strcmp(key, "pin_render_thread")) cfg->pin_render_thread = v != 0;
+            else if (!strcmp(key, "recorder_sleep")) cfg->recorder_sleep = v == 1;
             else if (!strcmp(key, "record_thread")) cfg->record_thread = v != 0;
             else if (!strcmp(key, "fast_cores")) cfg->fast_cores = v != 0;
             else if (!strcmp(key, "cpu_scaling")) cfg->cpu_scaling = std::clamp(v, 0, 2);
@@ -1077,6 +1080,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
          int(cfg->sharp_hud), int(cfg->fsr), int(cfg->fsr_half), cfg->fxaa, cfg->shadow_quality, cfg->anisotropy, cfg->skip_hidden,
          int(cfg->skip_prepass), int(cfg->bc_astc), int(cfg->bc1_astc), cfg->astc_block, cfg->mali_bc, int(cfg->bc3_etc2), cfg->tex_cache_mb, cfg->geo_cache_mb, int(cfg->geo_watch),
          int(cfg->performance_mode), int(cfg->late_depth));
+    LOGI(kTag, "settings: recorder_sleep %d, record_thread %d, fast_cores %d, pin_render_thread %d",
+         int(cfg->recorder_sleep), int(cfg->record_thread), int(cfg->fast_cores), int(cfg->pin_render_thread));
     LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, depth_discard %d, pvr_safe %d, perf_hints %d, pipeline_preload %d",
          cfg->cpu_scaling, cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu), int(cfg->depth_discard),
          int(cfg->pvr_safe), int(cfg->perf_hints), int(cfg->pipeline_preload));
@@ -2040,6 +2045,7 @@ void StartThermalWatch(JavaVM* vm) {
                 s += ", " + dsr::platform::ClockLimits();
                 dsr::platform::SetPhoneState(s);
                 LOGI(kTag, "phone state: %s", s.c_str());
+                dsr::platform::SampleScheduler();
             }
             std::this_thread::sleep_for(std::chrono::seconds(2));
         }
