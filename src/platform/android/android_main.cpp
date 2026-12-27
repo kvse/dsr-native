@@ -1619,6 +1619,8 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
                 dsr::cheats::builtin::Set(t, atoi(value.c_str()) != 0);
                 now = true;
             }
+    } else if (key == "docked") {
+        now = dsr::RequestDocked(value == "1");
     } else if (key == "restart_renderer") {
         dsr::hle::nvn::RequestRendererRestart();
         now = true;

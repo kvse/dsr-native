@@ -2278,7 +2278,7 @@ public final class SettingsMenu {
         choice("anisotropy", Strings.t("aniso_t"), Strings.t("aniso_n") + " " + Strings.t("changes_next"),
                 new String[] {"-1", "0", "2", "4", "8", "16"},
                 new String[] {Strings.t("aniso_game"), Strings.t("off"), "2x", "4x", "8x", "16x"}, "-1");
-        toggle("docked", Strings.t("docked_t"), Strings.t("docked_n") + " " + Strings.t("changes_next"), "1", "0", "0");
+        toggle("docked", Strings.t("docked_t"), Strings.t("docked_n"), "1", "0", "0");
         toggle("performance_mode", Strings.t("perf_t"), Strings.t("perf_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
         toggle("fsr", Strings.t("fsr_t"), Strings.t("fsr_n") + " " + Strings.t("changes_next"), "1", "0", "0");

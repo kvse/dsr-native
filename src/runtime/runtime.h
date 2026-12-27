@@ -297,6 +297,11 @@ bool LimiterPacedRecently();
 // -1 not known yet (no Vulkan device). The menu turns texture_mip_skip on with performance mode only without BC.
 void SetGpuHasBc(bool has);
 int GpuHasBc();
+// Docked mode while the game runs (the menu's toggle). RequestDocked: false if this start's sizes do not allow it (it
+// then applies at the next start). PollDockChange: on the game's thread, when it asks for system messages; true once
+// after a change, for the message "operation mode changed", after which the game asks for the mode and switches.
+bool RequestDocked(bool on);
+bool PollDockChange();
 bool FrameRateAdjustable();  // the frame rate patches are in: config.target_fps may change while the game runs
 // The rate a fixed cap paces at: target_fps (30..60), or with fps = unlocked the screen's refresh rate (60..144).
 inline int FixedFps(const RuntimeConfig& c) {

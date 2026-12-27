@@ -25,4 +25,15 @@ inline RenderSize ComputeRenderSize(float aspect, float scale, bool docked) {
     return {width, height, docked ? width * 3 / 2 : width, docked ? height * 3 / 2 : height};
 }
 
+// Both modes' sizes, and whether the game can go from one to the other while it runs: it has one resolution for both
+// (docked draws at 1.5 times it), set when it starts. Wider than 16:9 near 100%, docked needs a smaller one.
+struct DockSizes {
+    RenderSize handheld, docked;
+    bool same_base;
+};
+inline DockSizes ComputeDockSizes(float aspect, float scale) {
+    const RenderSize h = ComputeRenderSize(aspect, scale, false), d = ComputeRenderSize(aspect, scale, true);
+    return {h, d, h.width == d.width && h.height == d.height};
+}
+
 }  // namespace dsr

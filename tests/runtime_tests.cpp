@@ -1144,6 +1144,10 @@ static void TestRenderSize() {
     // Wider than 16:9: handheld keeps 720 lines, docked stays within the 1920 wide frame buffers.
     CHECK(is(dsr::ComputeRenderSize(20.0f / 9.0f, 1.0f, false), 1600, 720, 1600, 720));
     CHECK(is(dsr::ComputeRenderSize(20.0f / 9.0f, 1.0f, true), 1280, 576, 1920, 864));
+    // Docked on and off while playing: only with the same resolution underneath.
+    for (float s : {0.4f, 0.5f, 0.75f, 1.0f}) CHECK(dsr::ComputeDockSizes(wide, s).same_base);
+    CHECK(dsr::ComputeDockSizes(21.0f / 9.0f, 0.5f).same_base);
+    CHECK(!dsr::ComputeDockSizes(21.0f / 9.0f, 1.0f).same_base);
 }
 
 static void TestHudMarkers() {
