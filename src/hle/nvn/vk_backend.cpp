@@ -57,6 +57,7 @@
 #include "hle/nvn/draw_bindings.h"
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
+#include "hle/nvn/pvr_tuning.h"
 #include "hle/nvn/depth_pass.h"
 #include "hle/nvn/bc_decode.h"
 #include "hle/nvn/astc_encode.h"
@@ -1508,7 +1509,7 @@ public:
         uint32_t passes = 0;
         for (uint32_t i = 0; i + 1 < prof_count_; i++) {
             if (prof_label_[i].empty() || ts[i + 1] < ts[i]) continue;
-            const double ms = double(ts[i + 1] - ts[i]) * props_.limits.timestampPeriod / 1e6;
+            const double ms = double(ts[i + 1] - ts[i]) * GpuPeriodNs() / 1e6;
             Agg& a = by[prof_label_[i]];
             a.ms += ms;
             a.passes++;
@@ -1700,7 +1701,7 @@ public:
             std::vector<uint64_t> ts(ts_count_);
             if (vkGetQueryPoolResults(device_, ts_pool_, 0, ts_count_, ts.size() * 8, ts.data(), 8,
                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-                const double ns = props_.limits.timestampPeriod;
+                const double ns = GpuPeriodNs();
                 std::string line;
                 double total = 0;
                 for (uint32_t i = 1; i < ts_count_; i++) {
@@ -5716,7 +5717,11 @@ private:
     // GPU time of a finished submission (its fence has signalled), added to the 10 s statistics.
     double gpu_busy_ms_ = 0;
     // A submission's top-to-bottom interval can overlap the next one. Compare the
-    // sum with the enclosing GPU span and real time without changing pacing.
+    // sum with the enclosing GPU span and real time. Fault detection keeps raw times.
+    PvrTimestampCalibration pvr_clock_;
+    double GpuPeriodNs() const {
+        return pvr_safe_ ? props_.limits.timestampPeriod / pvr_clock_.ratio : props_.limits.timestampPeriod;
+    }
     struct {
         uint64_t first = 0, last = 0;
         unsigned valid = 0, invalid = 0;
@@ -5890,7 +5895,7 @@ private:
         CheckSilentFault(sl, qr == VK_SUCCESS && t[1] > t[0]
                                  ? double(t[1] - t[0]) * props_.limits.timestampPeriod / 1e6 : 0.0);
         if (qr == VK_SUCCESS && t[1] > t[0]) {
-            const double ms = double(t[1] - t[0]) * props_.limits.timestampPeriod / 1e6;
+            const double ms = double(t[1] - t[0]) * GpuPeriodNs() / 1e6;
             gpu_busy_ms_ += ms;
             split_gpu_ms_ += ms;
             // A list split into several submissions (split_submit): its parts' time goes with its last part, so a
@@ -9145,6 +9150,9 @@ private:
         VkDevice device = VK_NULL_HANDLE;
         VkPipelineCache cache = VK_NULL_HANDLE;
         bool safe_preload = false;
+        bool blocking = false;  // accessed only under compile_mutex_
+        std::chrono::steady_clock::time_point enqueued{};
+        double queue_ms = 0;  // published with done, like ms
         VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
         std::vector<VkVertexInputBindingDescription> bindings;
         std::vector<VkVertexInputAttributeDescription> attributes;
@@ -9164,6 +9172,8 @@ private:
     };
     static void BuildPipeline(PipelineJob& j) {
         const auto t0 = std::chrono::steady_clock::now();
+        if (j.enqueued != std::chrono::steady_clock::time_point{})
+            j.queue_ms = std::chrono::duration<double, std::milli>(t0 - j.enqueued).count();
         VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                                      {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
         stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -9235,7 +9245,8 @@ private:
     bool pvr_safe_ = false;
     std::shared_ptr<PipelineJob> pvr_preload_job_;
     double pvr_brief_ms_ = 0, pvr_block_ms_ = 0, pvr_longest_ms_ = 0;
-    unsigned pvr_preload_failures_ = 0;
+    unsigned pvr_preload_failures_ = 0, pvr_promoted_ = 0;
+    double pvr_queue_ms_ = 0;
     // A draw whose pipeline is still compiling is skipped (async_pipelines): fine for what is drawn every frame
     // (it appears a frame or two later), not for something drawn once into a texture the game keeps (the player's
     // face is drawn into its texture when a character loads: skipped, the texture kept garbage). A draw into a
@@ -9251,14 +9262,27 @@ private:
         const std::shared_ptr<PipelineJob> job = it->second.second;
         using Clock = std::chrono::steady_clock;
         const auto start = pvr_safe_ ? Clock::now() : Clock::time_point{};
+        bool promoted = false;
+        if (pvr_safe_ && !job->done.load(std::memory_order_acquire)) {
+            {
+                std::lock_guard<std::mutex> lk(compile_mutex_);
+                promoted = PromoteBlockingPipeline(compile_queue_, job);
+            }
+            if (promoted) {
+                ++pvr_promoted_;
+                compile_cv_.notify_one();
+            }
+        }
         while (!job->done.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::microseconds(200));
         if (pvr_safe_) {
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
             pvr_block_ms_ += ms;
+            pvr_queue_ms_ += job->queue_ms;
             pvr_longest_ms_ = std::max(pvr_longest_ms_, ms);
             if (ms >= 50)
                 LOGI(kTag, "pvr_safe: one-shot pipeline blocked render thread %.1f ms (driver build %.1f ms, "
-                           "preload %s)", ms, job->ms, job == pvr_preload_job_ ? "yes" : "no");
+                           "queue %.1f ms, promoted %s, preload %s)", ms, job->ms, job->queue_ms,
+                     promoted ? "yes" : "no", job->safe_preload ? "yes" : "no");
         }
         one_shot_waits_++;
         pipeline_pending_ = false;
@@ -9288,8 +9312,9 @@ private:
                         compile_cv_.wait(lk, [&] {
                             return !compile_queue_.empty() || !xlate_queue_.empty() || quit_.load();
                         });
-                        // Translations first: the pipelines that need them come after.
-                        if (!xlate_queue_.empty()) {
+                        // Only a pipeline blocking the renderer takes precedence over translations.
+                        const bool urgent = !compile_queue_.empty() && compile_queue_.front()->blocking;
+                        if (!urgent && !xlate_queue_.empty()) {
                             x = std::move(xlate_queue_.front());
                             xlate_queue_.pop_front();
                         } else if (!compile_queue_.empty()) {
@@ -9753,6 +9778,7 @@ private:
             StartCompilers();
             {
                 std::lock_guard<std::mutex> lk(compile_mutex_);
+                if (pvr_safe_) job->enqueued = std::chrono::steady_clock::now();
                 compile_queue_.push_back(job);
             }
             compile_queue_size_++;
@@ -10548,9 +10574,21 @@ private:
             const auto& ts = pvr_timestamps_;
             const double elapsed = std::chrono::duration<double, std::milli>(now - last_report_).count();
             const double period = props_.limits.timestampPeriod;
+            const double span = double(ts.last - ts.first) * period / 1e6;
+            const double previous = pvr_clock_.ratio;
+            pvr_clock_.Observe(span, elapsed, ts.valid, ts.invalid);
             LOGI(kTag, "pvr_safe: GPU timestamps: %u valid, %u invalid, %.6f ns/tick, span %.1f ms, "
-                       "summed submissions %.1f ms, wall %.1f ms",
-                 ts.valid, ts.invalid, period, double(ts.last - ts.first) * period / 1e6, gpu_busy_ms_, elapsed);
+                       "summed submissions %.1f ms, wall %.1f ms (raw); GPU divisor %.4f -> %.4f, %.3f ns/tick",
+                 ts.valid, ts.invalid, period, span, gpu_busy_ms_ * previous, elapsed,
+                 previous, pvr_clock_.ratio, GpuPeriodNs());
+            if (previous != pvr_clock_.ratio) {
+                // Keep partial lists and rolling estimates in the same units after a rate change.
+                const double scale = previous / pvr_clock_.ratio;
+                gpu_partial_ms_ *= scale;
+                gpu_est_ms_ *= scale;
+                split_gpu_ms_ *= scale;
+                gpu_busy_ms_ *= scale;
+            }
             pvr_timestamps_ = {};
         }
         last_report_ = now;
@@ -10970,7 +11008,11 @@ private:
                        "longest %.1f ms); preload: %llu queued, %u failed, %zu recipes left",
                  pvr_brief_ms_, pvr_block_ms_, (unsigned long long)one_shot_waits_, pvr_longest_ms_,
                  (unsigned long long)preload_built_, pvr_preload_failures_, preload_queue_.size() - preload_next_);
-            pvr_brief_ms_ = pvr_block_ms_ = pvr_longest_ms_ = 0;
+            if (one_shot_waits_)
+                LOGI(kTag, "pvr_safe: %u one-shot jobs prioritized, %.1f ms total enqueue-to-start for all "
+                           "one-shot waits (includes time before blocking)", pvr_promoted_, pvr_queue_ms_);
+            pvr_promoted_ = 0;
+            pvr_queue_ms_ = pvr_brief_ms_ = pvr_block_ms_ = pvr_longest_ms_ = 0;
         }
         pipeline_waits_ = 0;
         one_shot_waits_ = 0;
