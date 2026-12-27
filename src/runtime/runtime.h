@@ -93,6 +93,7 @@ struct RuntimeConfig {
     // fsr_half: FSR 1 in half precision (colours and weights at 16 bits, positions at 32: up to twice as fast on
     // Mali and Adreno); 0 = the full-precision shaders.
     bool fsr_half = true;
+    bool fsr_optimized = false;  // experimental EASU texel fetches and shared tap offsets, either precision
     // shadow_quality: 0 = no shadows (the shadow map pass is not drawn, lookups say "lit"), 1 = 512, 2 = 1024,
     // 3 = the game's 2048 (1024 with performance_mode).
     int shadow_quality = 3;
@@ -107,6 +108,8 @@ struct RuntimeConfig {
     int skip_hidden = 0;
     int render_width = 1280;  // the game's render size once aspect_ratio and render_scale are applied
     int render_height = 720;
+    int frame_width = 1280;  // what the game draws its frame at: the render size, 1.5 times it when docked
+    int frame_height = 720;
     float render_scale = 1.0f;  // settings render_scale: 0.4 - 1.0 of the game's 720-line resolution
     // GPU driver: settings.txt `gpu_driver` (a file in DSRNative/drivers, or "system"). The Android front end
     // copies (or unzips) it into the app's private folder: gpu_driver_dir (ends in '/') holds gpu_driver_lib.
@@ -296,6 +299,11 @@ bool LimiterPacedRecently();
 // -1 not known yet (no Vulkan device). The menu turns texture_mip_skip on with performance mode only without BC.
 void SetGpuHasBc(bool has);
 int GpuHasBc();
+// Docked mode while the game runs (the menu's toggle). RequestDocked: false if this start's sizes do not allow it (it
+// then applies at the next start). PollDockChange: on the game's thread, when it asks for system messages; true once
+// after a change, for the message "operation mode changed", after which the game asks for the mode and switches.
+bool RequestDocked(bool on);
+bool PollDockChange();
 bool FrameRateAdjustable();  // the frame rate patches are in: config.target_fps may change while the game runs
 // The rate a fixed cap paces at: target_fps (30..60), or with fps = unlocked the screen's refresh rate (60..144).
 inline int FixedFps(const RuntimeConfig& c) {

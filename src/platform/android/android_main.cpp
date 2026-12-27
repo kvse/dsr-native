@@ -937,10 +937,12 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "fxaa")) cfg->fxaa = std::clamp(v, 0, 2);
             else if (!strcmp(key, "fsr")) cfg->fsr = v != 0;
             else if (!strcmp(key, "fsr_half")) cfg->fsr_half = v != 0;
+            else if (!strcmp(key, "fsr_optimized")) cfg->fsr_optimized = v != 0;
             else if (!strcmp(key, "shadow_quality")) cfg->shadow_quality = std::clamp(v, 0, 3);
             else if (!strcmp(key, "skip_prepass")) cfg->skip_prepass = std::clamp(v, 0, 2);
             else if (!strcmp(key, "skip_hidden")) cfg->skip_hidden = std::clamp(v, 0, 2);
             else if (!strcmp(key, "performance_mode")) cfg->performance_mode = v != 0;
+            else if (!strcmp(key, "docked")) cfg->docked = v != 0;
             else if (!strcmp(key, "texture_mip_skip")) cfg->texture_mip_skip = std::clamp(v, 0, 1);
             else if (!strcmp(key, "pass_load_skip")) cfg->pass_load_skip = v != 0;
             else if (!strcmp(key, "staging_memory")) cfg->staging_memory = value;
@@ -1073,10 +1075,10 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
          cfg->hole_test);
     // The newer graphics settings (one line, so a report shows what was tried).
     LOGI(kTag, "settings: sharp_hud %d, fsr %d (half %d), fxaa %d, shadow_quality %d, anisotropy %d, skip_hidden %d, skip_prepass %d, "
-         "bc_astc %d, bc1_astc %d, astc_block %d, mali_bc %d, bc3_etc2 %d, tex_cache_mb %d, geo_cache_mb %d, geo_watch %d, performance_mode %d, late_depth %d",
+         "bc_astc %d, bc1_astc %d, astc_block %d, mali_bc %d, bc3_etc2 %d, tex_cache_mb %d, geo_cache_mb %d, geo_watch %d, performance_mode %d, late_depth %d, docked %d",
          int(cfg->sharp_hud), int(cfg->fsr), int(cfg->fsr_half), cfg->fxaa, cfg->shadow_quality, cfg->anisotropy, cfg->skip_hidden,
          int(cfg->skip_prepass), int(cfg->bc_astc), int(cfg->bc1_astc), cfg->astc_block, cfg->mali_bc, int(cfg->bc3_etc2), cfg->tex_cache_mb, cfg->geo_cache_mb, int(cfg->geo_watch),
-         int(cfg->performance_mode), int(cfg->late_depth));
+         int(cfg->performance_mode), int(cfg->late_depth), int(cfg->docked));
     LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, depth_discard %d, pvr_safe %d, perf_hints %d, pipeline_preload %d",
          cfg->cpu_scaling, cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu), int(cfg->depth_discard),
          int(cfg->pvr_safe), int(cfg->perf_hints), int(cfg->pipeline_preload));
@@ -1618,6 +1620,8 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
                 dsr::cheats::builtin::Set(t, atoi(value.c_str()) != 0);
                 now = true;
             }
+    } else if (key == "docked") {
+        now = dsr::RequestDocked(value == "1");
     } else if (key == "restart_renderer") {
         dsr::hle::nvn::RequestRendererRestart();
         now = true;

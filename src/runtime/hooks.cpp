@@ -22,11 +22,15 @@
 #include "hle/input.h"
 #include "common/log.h"
 #include "common/profiler.h"
+#include "hle/nvn/backend.h"
 #include "hle/os/heap.h"
 #include "hle/os/os.h"
 #include <atomic>
 
 #include "runtime/hud_markers.h"
+#include "runtime/render_size.h"
+#include "runtime/docked_msaa.h"
+#include "runtime/docked_images.h"
 #include "runtime/builtin_cheats.h"
 #include "runtime/hud_hide.h"
 #include "runtime/runtime.h"
@@ -641,7 +645,8 @@ void ApplyFxClusterFix(Runtime& rt) {
 }
 
 // Lock-on cursor, enemy bars and damage numbers at the right height when the frame is not 1280x720: see hud_markers.h.
-void ApplyHudMarkerFix(Runtime& rt, int width) {
+// limits_only: leaves the heights alone.
+void ApplyHudMarkerFix(Runtime& rt, int width, bool limits_only) {
     const HudSites* f = nullptr;
     for (const HudSites& x : HudSiteBuilds())
         if (rt.main_nso.build_id_hex.rfind(x.build_id, 0) == 0) f = &x;
@@ -656,6 +661,7 @@ void ApplyHudMarkerFix(Runtime& rt, int width) {
         }
     std::string err;
     for (const HudSite& s : f->sites) {
+        if (limits_only && s.kind == HudSite::Height) continue;
         uint32_t to[3];
         s.Patched(width, to);
         for (int i = 0; i < 3; ++i)
@@ -665,6 +671,47 @@ void ApplyHudMarkerFix(Runtime& rt, int width) {
             }
     }
     LOGI("hooks", "HUD marker fix: lock-on, enemy bars and damage numbers placed for a %d wide frame", width);
+}
+
+// The heights of ApplyHudMarkerFix for another frame width, while the game runs (off 16:9 only: see limits_only).
+void ChangeHudMarkerHeight(Runtime& rt, int width) {
+    for (const HudSites& x : HudSiteBuilds()) {
+        if (rt.main_nso.build_id_hex.rfind(x.build_id, 0) != 0) continue;
+        for (const HudSite& s : x.sites) {
+            if (s.kind != HudSite::Height || !rt.main.Patched(s.at[0], 4)) continue;
+            uint32_t to[3];
+            s.Patched(width, to);
+            for (int i = 0; i < 2; ++i) rt.main.WriteReadOnly(s.at[i], &to[i], 4);  // movz / movk: the value
+        }
+    }
+}
+
+// Docked mode while the game runs. The game switches by itself when told (1.0.0 main+0x70bb80: one system message a
+// frame; 30: it asks for the mode, shows its other set of screen images and changes its resolution level); its images
+// for both modes are made when it starts. Set up once, before the game runs.
+namespace {
+struct DockLive {
+    bool possible = false;
+    bool heights = false;  // the marker heights are patched (off 16:9)
+    RenderSize handheld{}, docked{};
+};
+DockLive g_dock;
+std::atomic<bool> g_dock_want{false};
+}  // namespace
+
+// Docked: the game's anti-aliasing path off, by its own setting's default (see docked_msaa.h).
+void ApplyDockedMsaaOff(Runtime& rt) {
+    const loader::NsoSegment &text = rt.main_nso.text, &ro = rt.main_nso.rodata;
+    const uint32_t* code = reinterpret_cast<const uint32_t*>(rt.main.base() + text.mem_offset);
+    const int64_t at = FindMsaaDefault(code, text.size / 4, text.mem_offset,
+                                       reinterpret_cast<const uint8_t*>(rt.main.base() + ro.mem_offset), ro.size,
+                                       ro.mem_offset);
+    std::string err = "not found";
+    if (at >= 0 && rt.main.PatchInstruction(text.mem_offset + uint64_t(at), code[at / 4], 0x52800002, &err))
+        LOGI("hooks", "docked: the game's multisampling is off (Boost.MSAA.Enable, main+0x%llx)",
+             (unsigned long long)(text.mem_offset + uint64_t(at)));
+    else
+        LOGW("hooks", "docked: the game's multisampling stays on (%s): two more full-size copies a frame", err.c_str());
 }
 
 // Achievements (logging for now). The Switch build keeps the PC version's trophy manager (FrpgTrophyMan_forWIN32,
@@ -1285,6 +1332,27 @@ void SetMoviePlaying(bool playing) {
     playing ? ++g_movies : --g_movies;
     LOGI("hooks", "movie %s: frame rate %d fps", playing ? "started" : "ended", FrameRateNow());
 }
+bool RequestDocked(bool on) {
+    if (!g_dock.possible) return false;
+    g_dock_want.store(on, std::memory_order_release);
+    return true;
+}
+
+bool PollDockChange() {
+    RuntimeConfig& c = GetRuntime().config;
+    const bool on = g_dock_want.load(std::memory_order_acquire);
+    if (!g_dock.possible || on == c.docked) return false;
+    const RenderSize& s = on ? g_dock.docked : g_dock.handheld;
+    c.docked = on;
+    c.frame_width = s.frame_width;
+    c.frame_height = s.frame_height;
+    if (g_dock.heights) ChangeHudMarkerHeight(GetRuntime(), s.frame_width);
+    hle::nvn::GpuEnqueue([w = s.frame_width, h = s.frame_height] { hle::nvn::GetBackend().SetFrameSize(w, h); });
+    LOGI("hooks", "docked mode turned %s while playing: 3D picture %dx%d", on ? "on" : "off", s.frame_width,
+         s.frame_height);
+    return true;
+}
+
 bool FrameRateAdjustable() { return g_game_step != nullptr; }
 namespace {
 std::atomic<int> g_gpu_has_bc{-1};
@@ -1397,7 +1465,9 @@ void InstallGameHooks() {
     // The game draws less and the frame is enlarged to the screen at the end. Heights stay at or below 720 (the
     // fixed half- and quarter-size buffers are then larger than needed). One half-size target is sized from the
     // engine's screen size defaults instead (ApplyScreenSizeDefaults), which follow the render size.
-    if (!rt.config.docked) {
+    // Docked (settings docked): the game's own TV renderer draws at 1.5 times this resolution (see render_size.h),
+    // so the same patches apply underneath it.
+    {
         float ar = 16.0f / 9.0f;
         bool ar_ok = true;
         if (rt.config.aspect_ratio == "auto") {
@@ -1414,8 +1484,26 @@ void InstallGameHooks() {
             ar_ok = false;
         }
         const float scale = std::clamp(rt.config.render_scale, 0.4f, 1.0f);
-        const int height = std::clamp(int(std::lround(720.0f * scale / 8.0f)) * 8, 288, 720);
-        const int width = std::clamp(int(std::lround(float(height) * ar / 8.0f)) * 8, 320, 1920);
+        DockSizes sizes = ComputeDockSizes(ar, scale);
+        RenderSize size = rt.config.docked ? sizes.docked : sizes.handheld;
+        bool live = sizes.same_base;  // docked mode can be turned on and off while the game runs
+        std::vector<DockedImageSite> docked_images;
+        if ((rt.config.docked || live) && (sizes.docked.frame_width != 1920 || sizes.docked.frame_height != 1080)) {
+            const loader::NsoSegment& text = rt.main_nso.text;
+            docked_images = FindDockedImages(reinterpret_cast<const uint32_t*>(rt.main.base() + text.mem_offset),
+                                             text.size / 4, text.mem_offset, b.display_width);
+            if (docked_images.empty() && rt.config.docked) {
+                LOGW("hooks", "docked: the game's 1080p images were not found: 16:9 at a 100%% render scale instead");
+                sizes = ComputeDockSizes(16.0f / 9.0f, 1.0f);
+                size = sizes.docked;
+                live = true;
+                rt.config.render_scale = 1.0f;
+            } else if (docked_images.empty()) {
+                live = false;
+            }
+        }
+        const int width = size.width, height = size.height;
+        bool patched = true;
         if (width != 1280 || height != 720) {
             std::string err;
             auto mov = [](int rd, int v) { return 0x52800000u | (uint32_t(v) << 5) | uint32_t(rd); };
@@ -1428,20 +1516,42 @@ void InstallGameHooks() {
                 ok = ok && rt.main.PatchInstruction(b.height_cfg, 0x52805A02, mov(2, height), &err) &&
                      rt.main.PatchInstruction(b.height_get, 0x52805A02, mov(2, height), &err) &&
                      rt.main.PatchInstruction(b.display_height, 0x52805A02, mov(2, height), &err);
+            for (const DockedImageSite& s : docked_images)
+                ok = ok && rt.main.PatchInstruction(s.at_width, s.width_insn, mov(1, width * s.num / s.den), &err) &&
+                     rt.main.PatchInstruction(s.at_height, s.height_insn, mov(2, height * s.num / s.den), &err);
             if (ok) {
+                if (!docked_images.empty())
+                    LOGI("hooks", "docked: the game's own images are %dx%d and %dx%d (were 1920x1080 and 1600x900)",
+                         sizes.docked.frame_width, sizes.docked.frame_height, width * 5 / 4, height * 5 / 4);
                 LOGI("hooks", "aspect ratio %s (%.3f), render scale %.2f: the game renders at %dx%d (was 1280x720)",
                      ar_ok ? rt.config.aspect_ratio.c_str() : "16:9", ar, scale, width, height);
                 g_aspect = float(width) / float(height);
                 rt.config.render_width = width;
                 rt.config.render_height = height;
                 ApplyScreenSizeDefaults(rt, b, width, height);
-                ApplyHudMarkerFix(rt, width);
+                // At 16:9 the game's heights are right as they are, in both modes and at each of its docked levels.
+                const bool wide = std::fabs(g_aspect - 16.0f / 9.0f) > 0.01f;
+                ApplyHudMarkerFix(rt, size.frame_width, (rt.config.docked || live) && !wide);
+                g_dock.heights = wide;
                 if (std::fabs(g_aspect - 16.0f / 9.0f) > 0.01f) std::thread(CameraAspectThread).detach();
             } else {
                 LOGW("hooks", "resolution patch failed: %s", err.c_str());
+                patched = false;
             }
         }
+        rt.config.frame_width = patched ? size.frame_width : (rt.config.docked ? 1920 : 1280);
+        rt.config.frame_height = patched ? size.frame_height : (rt.config.docked ? 1080 : 720);
+        g_dock.possible = live && patched;
+        g_dock.handheld = sizes.handheld;
+        g_dock.docked = sizes.docked;
+        g_dock_want.store(rt.config.docked);
+        LOGI("hooks", "docked mode: %s, %s", rt.config.docked ? "on" : "off",
+             g_dock.possible ? "can be changed while playing" : "a change needs a restart (aspect ratio and render scale)");
+        if (rt.config.docked)
+            LOGI("hooks", "docked: the game's TV mode, 3D picture up to %dx%d (it may lower this itself under load)",
+                 rt.config.frame_width, rt.config.frame_height);
     }
+    if (rt.config.docked || g_dock.possible) ApplyDockedMsaaOff(rt);
     ApplyFxClusterFix(rt);
     ApplyFileRequestFix(rt);
     if (rt.config.skip_intro) SkipIntroLogos(rt, b);

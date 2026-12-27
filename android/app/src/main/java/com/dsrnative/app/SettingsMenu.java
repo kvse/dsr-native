@@ -2229,6 +2229,7 @@ public final class SettingsMenu {
         choice("aspect_ratio", Strings.t("aspect_t"), Strings.t("aspect_n"),
                 new String[] {"16:9", "auto", "4:3", "21:9"},
                 new String[] {"16:9 " + Strings.t("default_mark"), Strings.t("aspect_fill"), "4:3", "21:9"}, "16:9");
+        toggle("docked", Strings.t("docked_t"), Strings.t("docked_n"), "1", "0", "0");
         // The game's own light adaptation works now (it never did before: 1.37 made up for it), so 1.0 is the default.
         choice("exposure", Strings.t("bright_t"), null, new String[] {"1.0", "1.37"},
                 new String[] {Strings.t("bright_def"), Strings.t("bright_more")}, "1.0");
@@ -2281,6 +2282,8 @@ public final class SettingsMenu {
         toggle("performance_mode", Strings.t("perf_t"), Strings.t("perf_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
         toggle("fsr", Strings.t("fsr_t"), Strings.t("fsr_n") + " " + Strings.t("changes_next"), "1", "0", "0");
+        toggle("fsr_optimized", Strings.t("easu_t"), Strings.t("easu_n") + " " + Strings.t("changes_next"),
+                "1", "0", "0");
         toggle("sharp_hud", Strings.t("sharp_t"), Strings.t("sharp_n") + " " + Strings.t("changes_next"), "1", "0", "0");
         toggle("lighter_post_fx", Strings.t("post_t"), Strings.t("post_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
@@ -2730,6 +2733,15 @@ public final class SettingsMenu {
         int h = Math.max(288, Math.min(720, Math.round(720f * s / 8f) * 8));
         int w = Math.max(320, Math.min(1920, Math.round(h * aspect / 8f) * 8));
         if (Math.abs(aspect - 16f / 9f) < 0.01f && h == 720) w = 1280;
+        // Docked, the game draws at 1.5 times this size, inside 1920x1080 (see render_size.h).
+        if ("1".equals(mValues.get("docked"))) {
+            if (w > 1280) {
+                w = 1280;
+                h = Math.max(288, Math.min(720, Math.round(1280f / aspect / 8f) * 8));
+            }
+            w = w * 3 / 2;
+            h = h * 3 / 2;
+        }
         return new int[] {w, h};
     }
 
@@ -4483,6 +4495,7 @@ public final class SettingsMenu {
 
     private void applyChoice(String key, String title, String value) {
         if (key.equals("performance_mode")) performanceScale("1".equals(value));
+        if (key.equals("docked")) updateScaleLabel(parse(mValues.get("render_scale"), 1.0f));
         if (key.startsWith("cheat_") && "1".equals(value)) backupSaveOnce();
         boolean now = false;
         try {

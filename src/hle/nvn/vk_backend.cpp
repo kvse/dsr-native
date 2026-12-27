@@ -868,6 +868,11 @@ public:
                     Begin();
                     EndRendering();
                     CopyImage(*src, c.copy->src_region, *dst, c.copy->dst_region, c.flags);
+                    // New depth without a draw: the copies made for shaders (DepthSnapshot, SampledCopy) are old.
+                    if (IsDepthFormat(dst->nvn_format)) {
+                        depth_gen_++;
+                        dst->attach_gen++;
+                    }
                     break;
                 }
                 case CmdType::CopyBufferToTexture: CopyBufferToTexture(c); break;
@@ -1225,6 +1230,9 @@ public:
         }
     }
 
+    void SetFrameSize(int w, int h) override {
+        if (w != game_w_ || h != game_h_) SetupFrameSize(w, h);
+    }
     void SetTextureFrame(uint64_t addr, std::shared_ptr<const std::vector<uint8_t>> rgba, int w, int h) override {
         std::lock_guard<std::mutex> lk(frames_mutex_);
         PendingFrame& f = pending_frames_[addr];
@@ -1585,7 +1593,8 @@ public:
         }
         if (depth) raw_bpp = HasDepth(img.nvn_format) ? 4 : 0;
         // Depth up to 2048x2048 (shadow maps, 16 MB raw), the rest up to the screen size.
-        const uint32_t max_px = depth ? 2048u * 2048u : 1280u * 720u;
+        const uint32_t max_px = depth ? 2048u * 2048u
+                                     : dsr::GetRuntime().config.docked ? 1920u * 1080u : 1280u * 720u;
         if (raw_bpp && img.type == VK_IMAGE_TYPE_2D && it.src_w * it.src_h <= max_px) {
             // Array images: up to 4 layers, stacked vertically (flag 16).
             const uint32_t layers = uint32_t(std::min(6, std::max(1, img.layers)));
@@ -1778,6 +1787,11 @@ public:
         marker_follow_ = 99;
         present_count_++;
         frame_world_draws_ = 0;
+        if (frame3d_w_ && (frame3d_w_ != frame3d_logged_w_ || frame3d_h_ != frame3d_logged_h_) && frame3d_logs_ < 100) {
+            LOGI(kTag, "docked: the game's 3D picture is %dx%d", frame3d_w_, frame3d_h_);
+            frame3d_logged_w_ = frame3d_w_, frame3d_logged_h_ = frame3d_h_, frame3d_logs_++;
+        }
+        frame3d_w_ = frame3d_h_ = 0;
         hud_prev_group_ = -1;
         hud_prev_vs_ = 0;
         hud_bc_age_ = 99;
@@ -3462,57 +3476,7 @@ private:
         load_skip_ = dsr::GetRuntime().config.pass_load_skip;
         ChooseStagingMemory();
         if (mip_skip_) LOGI(kTag, "texture_mip_skip: big BC textures are loaded without their most detailed level");
-        if (const int rw = dsr::GetRuntime().config.render_width, rh = dsr::GetRuntime().config.render_height;
-            (rw != 1280 || rh != 720) && rw > 0 && rh > 0 && dsr::GetRuntime().config.hud_box) {
-            // The largest 16:9 box in the frame (the whole frame at 16:9, e.g. with a render scale).
-            hud_box_w_ = std::min(rw, rh * 16 / 9);
-            hud_box_h_ = std::min(rh, hud_box_w_ * 9 / 16);
-            LOGI(kTag, "aspect ratio: HUD and menus drawn in a centred %dx%d box of the %dx720 frame", hud_box_w_,
-                 hud_box_h_, rw);
-        }
-        // FXAA and FSR 1 work on the image the HUD is drawn into (the 3D picture filtered into it). FSR 1 enlarges, so
-        // it makes that image screen-sized like sharp_hud; FXAA alone keeps it at the game's size (a Mali G68 log:
-        // FXAA at 720p, then enlarged to 1080p with the HUD drawn there, ~13 ms a frame more than without FXAA).
-        if (const dsr::RuntimeConfig& rc = dsr::GetRuntime().config; rc.sharp_hud || rc.fxaa || rc.fsr) {
-            const int rw = rc.render_width, rh = rc.render_height;
-            const bool postfx = rc.fxaa || rc.fsr;
-            // Performance mode caps the screen-sized image at 720 lines: at 1080 the enlarge, FSR/FXAA and the HUD
-            // draws cost a slow GPU about what a 0.75 render scale saves (a Mali G68 log: 1922x1080, ~28 ms frames).
-            const int cap_h = rc.performance_mode ? 720 : 1080;
-            const int target_h =
-                (rc.sharp_hud || rc.fsr)
-                    ? std::max(std::min(rc.screen_height > 0 ? rc.screen_height : 1080, cap_h), postfx ? rh : 0)
-                    : rh;
-            if (rc.performance_mode && target_h <= 720)
-                LOGI(kTag, "sharp_hud: performance_mode, the HUD and post-processing image is capped at 720 lines");
-            if (rc.render_scale >= 0.999f && !postfx) {
-                LOGI(kTag, "sharp_hud: off at a 100%% render resolution (only used below it)");
-            } else if (rw > 0 && rh > 0 && (target_h > rh || (postfx && target_h == rh))) {
-                sharp_rw_ = rw;
-                sharp_rh_ = rh;
-                sharp_h_ = target_h;
-                sharp_w_ = std::min(4096, int(std::lround(double(target_h) * rw / rh)) & ~1);
-                sharp_full_h_ = sharp_h_;  // adaptive_output steps down from here
-                sharp_full_w_ = sharp_w_;
-                if (sharp_w_ == rw && sharp_h_ == rh && !rc.fsr && !rc.adaptive_output) {
-                    // FXAA alone at the game's own size: no second image at all. FXAA runs in place on the game's
-                    // frame when its HUD starts (or at presentation), every draw stays in the game's images. A second
-                    // image split the frame: effects drawn after a 2D effect taken for the HUD went into one copy
-                    // and the other was shown (bonfire rest screen, fire, fog walls missing or wrong).
-                    fxaa_in_place_ = true;
-                    sharp_w_ = sharp_h_ = sharp_full_w_ = sharp_full_h_ = 0;
-                    LOGI(kTag, "FXAA %s in place on the game's %dx%d frame, before its HUD",
-                         rc.fxaa >= 2 ? "quality" : "fast", rw, rh);
-                } else {
-                    LOGI(kTag, "sharp_hud: the game renders at %dx%d, its HUD, menus and text are drawn at %dx%d%s%s",
-                         rw, rh, sharp_w_, sharp_h_, rc.fxaa ? (rc.fxaa >= 2 ? ", FXAA quality" : ", FXAA fast") : "",
-                         rc.fsr ? ", FSR 1" : "");
-                }
-            } else {
-                LOGI(kTag, "sharp_hud: off, the render size (%dx%d) is already as sharp as the screen allows (%d lines)", rw,
-                     rh, target_h);
-            }
-        }
+        SetupFrameSize(dsr::GetRuntime().config.frame_width, dsr::GetRuntime().config.frame_height);
         // Samsung Xclipse (AMD RDNA based, Galaxy A55's Xclipse 530, driver 24.0): with dynamic rendering, depth
         // was only written in the top-left part of the screen, the size of the previous depth target (the depth
         // pre-pass and main pass at 1280x720 kept depth only where x < 640 and y < 360 after 640x360 depth passes),
@@ -7899,6 +7863,11 @@ private:
             }
         }
         if (depth && depth->width >= 256 && (st_.depth.depth_test || st_.depth.depth_write)) frame_world_draws_++;
+        if (dsr::GetRuntime().config.docked && depth && !colors.empty() && st_.depth.depth_write && st_.viewport_set) {
+            // The largest non-square viewport of the frame that writes depth (square ones: shadow and cube maps).
+            const int w = int(std::fabs(st_.viewport[2])), h = int(std::fabs(st_.viewport[3]));
+            if (w > h && w * h > frame3d_w_ * frame3d_h_) frame3d_w_ = w, frame3d_h_ = h;
+        }
         // The player's HUD layout: a 2D draw whose triangles belong to different zones is drawn in pieces (HudSplit).
         // The game's frame buffers are 1920x1080 (the docked limit) with the game drawing into the render size's
         // corner: at 100% the frame is larger than the render size (only the sharp image, below 100%, is that size).
@@ -8574,8 +8543,8 @@ private:
         // quads (fades, dimming behind menus) still cover the whole frame.
         bool hud_boxed_now = false;
         marker_fix_ = false;
-        if (hud_box_w_ && int(dyn_extent.height) == dsr::GetRuntime().config.render_height &&
-            int(dyn_extent.width) == dsr::GetRuntime().config.render_width && HudBoxed(p, vin)) {
+        if (hud_box_w_ && int(dyn_extent.height) == game_h_ &&
+            int(dyn_extent.width) == game_w_ && HudBoxed(p, vin)) {
             hud_boxed_now = true;
             const int fh = int(dyn_extent.height);
             const float sx = float(hud_box_w_) / float(dyn_extent.width), sy = float(hud_box_h_) / float(fh);
@@ -8592,14 +8561,14 @@ private:
                 !(st_.scissor[0] <= 0 && st_.scissor[1] <= 0 && st_.scissor[2] >= int(dyn_extent.width) &&
                   st_.scissor[3] >= int(dyn_extent.height))) {
                 const float kx = float(hud_box_w_) / 1280.0f, ky = float(hud_box_h_) / 720.0f;
-                l = std::max(l, x0 + float(st_.scissor[0]) * kx);
-                t = std::max(t, y0 + float(st_.scissor[1]) * ky);
+                l = std::max(l, x0 + float(st_.scissor[0]) / layout_k_ * kx);
+                t = std::max(t, y0 + float(st_.scissor[1]) / layout_k_ * ky);
                 // The game cuts its rectangles at the frame's edges (960 on a 4:3 frame, 540 high at a 0.75 render
                 // scale), which in layout units are not the layout's edges: one ending there runs to them.
                 const float right = st_.scissor[0] + st_.scissor[2] >= float(dyn_extent.width) - 0.5f
-                                        ? 1280.0f : st_.scissor[0] + st_.scissor[2];
+                                        ? 1280.0f : (st_.scissor[0] + st_.scissor[2]) / layout_k_;
                 const float bottom = st_.scissor[1] + st_.scissor[3] >= float(fh) - 0.5f
-                                         ? 720.0f : st_.scissor[1] + st_.scissor[3];
+                                         ? 720.0f : (st_.scissor[1] + st_.scissor[3]) / layout_k_;
                 r = std::min(r, x0 + right * kx);
                 b = std::min(b, y0 + bottom * ky);
             }
@@ -8628,8 +8597,8 @@ private:
         if (dsr::hud::Active() && HudInWorld() && int(dyn_extent.height) >= dsr::GetRuntime().config.render_height &&
             int(dyn_extent.width) >= dsr::GetRuntime().config.render_width && (!hud_box_w_ || hud_boxed_now))
             HudLayoutApply(p, vin,
-                           VkExtent2D{uint32_t(dsr::GetRuntime().config.render_width),
-                                      uint32_t(dsr::GetRuntime().config.render_height)},
+                           VkExtent2D{uint32_t(game_w_),
+                                      uint32_t(game_h_)},
                            hud_boxed_now, &d.dyn);
         if (sharp_src) {
             const float kx = float(extent.width) / float(sharp_rw_), ky = float(extent.height) / float(sharp_rh_);
@@ -11253,8 +11222,18 @@ private:
         if (m[1] != 0.0f || m[4] != 0.0f || std::fabs(m[3] + 1.0f) > 1e-4f || std::fabs(m[7] - 1.0f) > 1e-4f) return false;
         *sx = m[0];
         *sy = m[5];
+        // Docked, the game's 2D layout is 1920x1080: the 1280x720 one, projection, positions and clip rectangles all
+        // times 1.5. Everything here works in the 1280x720 one (layout_k_ converts).
+        layout_k_ = 1.0f;
+        if (std::fabs(m[0] - 2.0f / 1920.0f) < 1e-6f &&
+            std::fabs(m[5] + 2.0f / 1080.0f) < 1e-6f) {
+            layout_k_ = 1.5f;
+            *sx *= 1.5f;
+            *sy *= 1.5f;
+        }
         return true;
     }
+    float layout_k_ = 1.0f;  // the 2D layout of the draw Projection2D looked at last, in 1280x720 layouts
     // Reads the 2D position (attribute location 0) of a draw's vertices from guest memory, one by one.
     struct PosReader {
         const uint8_t* idx = nullptr;
@@ -11262,6 +11241,7 @@ private:
         uint32_t stride = 0, offset = 0;
         uint64_t vb_addr = 0, vb_size = 0;
         int64_t first = 0, base = 0;
+        float k = 1.0f;  // positions: to the 1280x720 layout (layout_k_)
     };
     static float HalfToFloat(uint16_t h) {
         const uint32_t sign = uint32_t(h >> 15) << 31;
@@ -11335,6 +11315,7 @@ private:
         r->vb_size = vb.size;
         r->first = p.first;
         r->base = p.base_vertex;
+        r->k = loc == 0 ? 1.0f / layout_k_ : 1.0f;
         return true;
     }
     bool PosAt(const PosReader& r, int k, float* x, float* y) {
@@ -11384,6 +11365,8 @@ private:
                 break;
             }
         }
+        *x *= r.k;
+        *y *= r.k;
         return std::isfinite(*x) && std::isfinite(*y);
     }
     // The 2D extent of a draw's vertices (position attribute at location 0), read from guest memory; false if it
@@ -11500,8 +11483,8 @@ private:
         // or its whole height on a narrower one, spans the frame that way as the game made it: in the box it ended
         // at the box's edges, a hard line across the picture. (Along the other axis the box is the whole frame.)
         const RuntimeConfig& cfg = dsr::GetRuntime().config;
-        const bool band = !full && ((full_w && hud_box_w_ < cfg.render_width && hud_box_h_ >= cfg.render_height) ||
-                                    (full_h && hud_box_h_ < cfg.render_height && hud_box_w_ >= cfg.render_width));
+        const bool band = !full && ((full_w && hud_box_w_ < game_w_ && hud_box_h_ >= game_h_) ||
+                                    (full_h && hud_box_h_ < game_h_ && hud_box_w_ >= game_w_));
         const uint64_t hash = st_.program[0]->hash;
         const int kind = full ? 1 : band ? 2 : 0;
         if (hud_box_logged_.insert(hash * 4 + uint64_t(kind)).second)
@@ -11649,6 +11632,7 @@ private:
     // depth-tested draws into a full-size depth buffer) and their text and effects, some in the corner zones, were
     // moved and bunched up. The HUD comes after the world in a frame, so the count is known by then.
     uint64_t frame_world_draws_ = 0;
+    int frame3d_w_ = 0, frame3d_h_ = 0, frame3d_logged_w_ = 0, frame3d_logged_h_ = 0, frame3d_logs_ = 0;
     bool HudInWorld() const { return frame_world_draws_ >= 64; }
     // Counts a 2D HUD draw that stays where the game puts it (kind 0: its vertices cannot be read, 1: in no zone, 2:
     // drawn after a full-screen draw) and logs the first few different ones: what they are decides whether
@@ -11801,6 +11785,69 @@ private:
     int mali_bc_ = 0;            // settings mali_bc (Mali only): 0 auto, 1 tested + native, 2 never native
     bool mip_skip_ = false;      // settings texture_mip_skip
     uint64_t mip_skipped_ = 0;   // images created without their top level
+    // The size the game draws its frame at, and what follows from it: the 16:9 HUD box and the sharp HUD / FXAA / FSR
+    // image. At the start, and again when docked mode is turned on or off while playing (SetFrameSize).
+    int game_w_ = 1280, game_h_ = 720;
+    void SetupFrameSize(int fw, int fh) {
+        game_w_ = fw;
+        game_h_ = fh;
+        hud_box_w_ = hud_box_h_ = 0;
+        sharp_w_ = sharp_h_ = sharp_full_w_ = sharp_full_h_ = sharp_rw_ = sharp_rh_ = 0;
+        fxaa_in_place_ = fxaa_done_ = false;
+        adaptive_low_ = false;
+        adaptive_level_ = adaptive_down_streak_ = adaptive_up_streak_ = 0;
+        if (const int rw = dsr::GetRuntime().config.render_width, rh = dsr::GetRuntime().config.render_height;
+            (rw != 1280 || rh != 720) && rw > 0 && rh > 0 && dsr::GetRuntime().config.hud_box) {
+            // The largest 16:9 box in the frame (the whole frame at 16:9, e.g. with a render scale).
+            hud_box_w_ = std::min(fw, fh * 16 / 9);
+            hud_box_h_ = std::min(fh, hud_box_w_ * 9 / 16);
+            LOGI(kTag, "aspect ratio: HUD and menus drawn in a centred %dx%d box of the %dx%d frame", hud_box_w_,
+                 hud_box_h_, fw, fh);
+        }
+        // FXAA and FSR 1 work on the image the HUD is drawn into (the 3D picture filtered into it). FSR 1 enlarges, so
+        // it makes that image screen-sized like sharp_hud; FXAA alone keeps it at the game's size (a Mali G68 log:
+        // FXAA at 720p, then enlarged to 1080p with the HUD drawn there, ~13 ms a frame more than without FXAA).
+        if (const dsr::RuntimeConfig& rc = dsr::GetRuntime().config; rc.sharp_hud || rc.fxaa || rc.fsr) {
+            const int rw = fw, rh = fh;
+            const bool postfx = rc.fxaa || rc.fsr;
+            // Performance mode caps the screen-sized image at 720 lines: at 1080 the enlarge, FSR/FXAA and the HUD
+            // draws cost a slow GPU about what a 0.75 render scale saves (a Mali G68 log: 1922x1080, ~28 ms frames).
+            const int cap_h = rc.performance_mode ? 720 : 1080;
+            const int target_h =
+                (rc.sharp_hud || rc.fsr)
+                    ? std::max(std::min(rc.screen_height > 0 ? rc.screen_height : 1080, cap_h), postfx ? rh : 0)
+                    : rh;
+            if (rc.performance_mode && target_h <= 720)
+                LOGI(kTag, "sharp_hud: performance_mode, the HUD and post-processing image is capped at 720 lines");
+            if (rc.render_scale >= 0.999f && !postfx) {
+                LOGI(kTag, "sharp_hud: off at a 100%% render resolution (only used below it)");
+            } else if (rw > 0 && rh > 0 && (target_h > rh || (postfx && target_h == rh))) {
+                sharp_rw_ = rw;
+                sharp_rh_ = rh;
+                sharp_h_ = target_h;
+                sharp_w_ = std::min(4096, int(std::lround(double(target_h) * rw / rh)) & ~1);
+                sharp_full_h_ = sharp_h_;  // adaptive_output steps down from here
+                sharp_full_w_ = sharp_w_;
+                if (sharp_w_ == rw && sharp_h_ == rh && !rc.fsr && !rc.adaptive_output) {
+                    // FXAA alone at the game's own size: no second image at all. FXAA runs in place on the game's
+                    // frame when its HUD starts (or at presentation), every draw stays in the game's images. A second
+                    // image split the frame: effects drawn after a 2D effect taken for the HUD went into one copy
+                    // and the other was shown (bonfire rest screen, fire, fog walls missing or wrong).
+                    fxaa_in_place_ = true;
+                    sharp_w_ = sharp_h_ = sharp_full_w_ = sharp_full_h_ = 0;
+                    LOGI(kTag, "FXAA %s in place on the game's %dx%d frame, before its HUD",
+                         rc.fxaa >= 2 ? "quality" : "fast", rw, rh);
+                } else {
+                    LOGI(kTag, "sharp_hud: the game renders at %dx%d, its HUD, menus and text are drawn at %dx%d%s%s",
+                         rw, rh, sharp_w_, sharp_h_, rc.fxaa ? (rc.fxaa >= 2 ? ", FXAA quality" : ", FXAA fast") : "",
+                         rc.fsr ? ", FSR 1" : "");
+                }
+            } else {
+                LOGI(kTag, "sharp_hud: off, the render size (%dx%d) is already as sharp as the screen allows (%d lines)", rw,
+                     rh, target_h);
+            }
+        }
+    }
     int hud_box_w_ = 0, hud_box_h_ = 0;
     // ---- sharp_hud ------------------------------------------------------------------------------------------
     // With a render scale the game draws its HUD, menus and text at the render size too (blurry once enlarged to the
@@ -12325,13 +12372,17 @@ private:
 #ifdef DSR_HAVE_FSR1
         {
             const bool half = dsr::GetRuntime().config.fsr_half;
+            const bool optimized = dsr::GetRuntime().config.fsr_optimized;
+            auto easu = [&](const auto& bytes) { return module(bytes, sizeof bytes, &post_fs_[kPostEasu]); };
             fsr_ready_ = module(kFsr1VertSpv, sizeof kFsr1VertSpv, &post_fsr_vs_) &&
-                         (half ? module(kFsr1EasuSpv, sizeof kFsr1EasuSpv, &post_fs_[kPostEasu])
-                               : module(kFsr1EasuFullSpv, sizeof kFsr1EasuFullSpv, &post_fs_[kPostEasu])) &&
+                         (optimized ? (half ? easu(kFsr1EasuOptSpv) : easu(kFsr1EasuOptFullSpv))
+                                    : (half ? easu(kFsr1EasuSpv) : easu(kFsr1EasuFullSpv))) &&
                          (half ? module(kFsr1RcasSpv, sizeof kFsr1RcasSpv, &post_fs_[kPostRcas])
                                : module(kFsr1RcasFullSpv, sizeof kFsr1RcasFullSpv, &post_fs_[kPostRcas]));
             if (fsr_ready_ && dsr::GetRuntime().config.fsr)
-                LOGI(kTag, "FSR 1 shaders: %s", half ? "half precision (fsr_half 1)" : "full precision (fsr_half 0)");
+                LOGI(kTag, "FSR 1 shaders: %s, EASU %s (fsr_optimized %d)",
+                     half ? "half precision (fsr_half 1)" : "full precision (fsr_half 0)",
+                     optimized ? "optimized" : "original", int(optimized));
         }
 #endif
         VkDescriptorSetLayoutBinding bind{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -13280,6 +13331,7 @@ public:
     }
     void RequestCapture(int delay_s) override { cur_.load(std::memory_order_acquire)->RequestCapture(delay_s); }
     void MarkTextureDirty(uint64_t addr) override { cur_.load(std::memory_order_acquire)->MarkTextureDirty(addr); }
+    void SetFrameSize(int w, int h) override { Current()->SetFrameSize(w, h); }
     void SetTextureFrame(uint64_t addr, std::shared_ptr<const std::vector<uint8_t>> rgba, int w, int h) override {
         cur_.load(std::memory_order_acquire)->SetTextureFrame(addr, std::move(rgba), w, h);
     }

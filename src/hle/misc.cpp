@@ -30,7 +30,13 @@ uint64_t PackCode(const char* s) {
 
 // ===== nn::oe ======================================================================================
 HLE_FUNC(_ZN2nn2oe10InitializeEv, void, oe_Initialize, ()) {}
-HLE_FUNC(_ZN2nn2oe16GetOperationModeEv, int, oe_GetOperationMode, ()) { return dsr::GetRuntime().config.docked ? 1 : 0; }
+HLE_FUNC(_ZN2nn2oe16GetOperationModeEv, int, oe_GetOperationMode, ()) {
+    const bool docked = dsr::GetRuntime().config.docked;
+    static int logged = -1;
+    if (logged != int(docked)) LOGI("oe", "operation mode asked: %s", docked ? "docked (TV)" : "handheld");
+    logged = int(docked);
+    return docked ? 1 : 0;
+}
 HLE_FUNC(_ZN2nn2oe20GetCurrentFocusStateEv, int, oe_GetCurrentFocusState, ()) { return 1; /* InFocus */ }
 // The Switch reports Chinese as the script codes zh-Hans / zh-Hant (the region codes zh-CN / zh-TW are only
 // legacy enum values), and the game looks for exactly those strings: given zh-CN or zh-TW it fell back to English.
@@ -44,7 +50,12 @@ HLE_FUNC(_ZN2nn2oe17GetDisplayVersionEPNS0_14DisplayVersionE, void, oe_GetDispla
     const char* v = dsr::GameVersion();  // the version the program is (1.0.0 or the 1.0.3 update)
     strncpy(out, v ? v : "1.0.0", 16);
 }
-HLE_FUNC(_ZN2nn2oe25TryPopNotificationMessageEPj, bool, oe_TryPopNotificationMessage, (uint32_t*)) { return false; }
+HLE_FUNC(_ZN2nn2oe25TryPopNotificationMessageEPj, bool, oe_TryPopNotificationMessage, (uint32_t* message)) {
+    // The game asks once a frame. 30 = the operation mode changed (docked or taken out of the dock).
+    if (!dsr::PollDockChange()) return false;
+    *message = 30;
+    return true;
+}
 HLE_FUNC(_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE, void, oe_SetFocusHandlingMode, (int)) {}
 HLE_FUNC(_ZN2nn2oe28SetResumeNotificationEnabledEb, void, oe_SetResumeNotificationEnabled, (bool)) {}
 HLE_FUNC(_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb, void, oe_SetOpModeNotif, (bool)) {}

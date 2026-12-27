@@ -44,6 +44,9 @@ static int g_failures = 0;
 #include "hle/nvn/tex_disk_cache.h"
 #include "runtime/cheat_vm.h"
 #include "runtime/hud_markers.h"
+#include "runtime/render_size.h"
+#include "runtime/docked_msaa.h"
+#include "runtime/docked_images.h"
 
 #define CHECK(cond)                                                              \
     do {                                                                         \
@@ -424,6 +427,27 @@ static void TestNvnCommands() {
         if (be.executed.size() == 1)
             ForEachCmd(be.executed[0], [&](const Cmd& c) { copies += c.type == CmdType::CopyBufferToTexture; });
         CHECK(copies == 1);
+    }
+
+    // Downsample (the multisample resolve of the game's docked mode) reaches the backend as a whole-image copy.
+    {
+        uint8_t resolved[192], cb6[256];
+        make_tex(resolved, 1280, 720, 37, 0);
+        for (const char* fn : {"nvnCommandBufferDownsample", "nvnCommandBufferTiledDownsample"}) {
+            Nvn<void (*)(void*)>("nvnCommandBufferBeginRecording")(cb6);
+            Nvn<void (*)(void*, const void*, const void*)>(fn)(cb6, depth, resolved);
+            const uint64_t list = Nvn<uint64_t (*)(void*)>("nvnCommandBufferEndRecording")(cb6);
+            be.executed.clear();
+            Nvn<void (*)(void*, int, const uint64_t*)>("nvnQueueSubmitCommands")(nullptr, 1, &list);
+            int copies = 0;
+            if (be.executed.size() == 1)
+                ForEachCmd(be.executed[0], [&](const Cmd& c) {
+                    if (c.type != CmdType::CopyTexture || !c.copy) return;
+                    copies += c.copy->src.addr == reinterpret_cast<uint64_t>(storage) + 0x200000 &&
+                              c.copy->dst.addr == reinterpret_cast<uint64_t>(storage) && c.copy->src_region.width == 0;
+                });
+            CHECK(copies == 1);
+        }
     }
 
     SetBackendForTesting(nullptr);
@@ -1061,6 +1085,69 @@ static void TestFlatMapSweep() {
     sweep = {};
     CHECK(m.RetainSome(sweep, 65536, live));
     CHECK(m.size() == 1 && m.Find(1) && *m.Find(1) == 10);
+}
+
+static void TestDockedMsaa() {
+    // The setting's lookup as 1.0.0 has it (main+0x6a19c8), at other addresses.
+    std::vector<uint8_t> ro(0x100);
+    const char16_t name[] = u"Boost.MSAA.Enable";
+    memcpy(ro.data() + 0x4c, name, sizeof(name));
+    std::vector<uint32_t> text(64, 0xD503201F);
+    text[10] = 0x90000001u | 2u << 5;            // adrp x1, +0x8000 (2 * 4 pages)
+    text[11] = 0x91000021u | 0x4cu << 10;        // add x1, x1, #0x4c
+    text[12] = 0x910023E0;                       // add x0, sp, #8
+    text[13] = 0x94000100;                       // bl
+    text[14] = 0x910023E1;                       // add x1, sp, #8
+    text[15] = 0x52800022;                       // mov w2, #1
+    auto find = [&] { return dsr::FindMsaaDefault(text.data(), text.size(), 0x1000, ro.data(), ro.size(), 0x9000); };
+    CHECK(find() == 15 * 4);
+    text[15] = 0x52800002;  // another default: nothing to change
+    CHECK(find() == -1);
+    text[15] = 0x52800022;
+    ro[0x4c] = 'X';
+    CHECK(find() == -1);
+}
+
+static void TestDockedImages() {
+    std::vector<uint32_t> text(256, 0xD503201F);
+    auto surface = [&](size_t i, uint32_t a, uint32_t b) {
+        text[i] = a, text[i + 1] = b, text[i + 2] = 0x320003E4, text[i + 4] = 0xAA1F03E5;
+    };
+    surface(10, 0x52808702, 0x32190FE1);  // mov w2, #1080 / mov w1, #1920
+    surface(30, 0x52808702, 0x32190FE1);
+    surface(50, 0x5280C801, 0x52807082);  // mov w1, #1600 / mov w2, #900
+    surface(70, 0x5280C801, 0x52807082);
+    surface(90, 0x52808702, 0x32190FE1);
+    text[120] = 0x5280A001;  // the handheld screen's width, then the docked screen's size
+    text[125] = 0x52808702, text[126] = 0x32190FE1;
+    text[200] = 0x52808702, text[201] = 0x32190FE1;  // another 1920x1080 (the movie player's): left alone
+    auto s = dsr::FindDockedImages(text.data(), text.size(), 0x1000, 0x1000 + 120 * 4);
+    CHECK(s.size() == 6);
+    if (s.size() == 6) {
+        CHECK(s[0].at_width == 0x1000 + 11 * 4 && s[0].at_height == 0x1000 + 10 * 4 && s[0].num == 3 && s[0].den == 2);
+        CHECK(s[2].at_width == 0x1000 + 50 * 4 && s[2].width_insn == 0x5280C801 && s[2].num == 5 && s[2].den == 4);
+        CHECK(s[5].at_width == 0x1000 + 126 * 4 && s[5].height_insn == 0x52808702);
+    }
+    text[90] = 0xD503201F;  // one missing: nothing is changed
+    CHECK(dsr::FindDockedImages(text.data(), text.size(), 0x1000, 0x1000 + 120 * 4).empty());
+}
+
+static void TestRenderSize() {
+    auto is = [](dsr::RenderSize r, int w, int h, int fw, int fh) {
+        return r.width == w && r.height == h && r.frame_width == fw && r.frame_height == fh;
+    };
+    const float wide = 16.0f / 9.0f;
+    CHECK(is(dsr::ComputeRenderSize(wide, 1.0f, false), 1280, 720, 1280, 720));
+    CHECK(is(dsr::ComputeRenderSize(wide, 1.0f, true), 1280, 720, 1920, 1080));
+    CHECK(is(dsr::ComputeRenderSize(wide, 0.75f, true), 968, 544, 1452, 816));  // heights in steps of 8
+    CHECK(is(dsr::ComputeRenderSize(4.0f / 3.0f, 1.0f, true), 960, 720, 1440, 1080));
+    // Wider than 16:9: handheld keeps 720 lines, docked stays within the 1920 wide frame buffers.
+    CHECK(is(dsr::ComputeRenderSize(20.0f / 9.0f, 1.0f, false), 1600, 720, 1600, 720));
+    CHECK(is(dsr::ComputeRenderSize(20.0f / 9.0f, 1.0f, true), 1280, 576, 1920, 864));
+    // Docked on and off while playing: only with the same resolution underneath.
+    for (float s : {0.4f, 0.5f, 0.75f, 1.0f}) CHECK(dsr::ComputeDockSizes(wide, s).same_base);
+    CHECK(dsr::ComputeDockSizes(21.0f / 9.0f, 0.5f).same_base);
+    CHECK(!dsr::ComputeDockSizes(21.0f / 9.0f, 1.0f).same_base);
 }
 
 static void TestHudMarkers() {
@@ -1932,6 +2019,9 @@ int main() {
         {"geometry_spill", TestGeometrySpill},
         {"depth_pass", TestDepthPass},
         {"hud_markers", TestHudMarkers},
+        {"render_size", TestRenderSize},
+        {"docked_msaa", TestDockedMsaa},
+        {"docked_images", TestDockedImages},
         {"bc_decode_rows", TestBcDecodeRows},
         {"tex_disk_cache", TestTexDiskCache},
         {"cheats", TestCheats},

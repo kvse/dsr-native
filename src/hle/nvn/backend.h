@@ -189,6 +189,8 @@ public:
     virtual void MarkTextureDirty(uint64_t /*addr*/) {}
     virtual void SetTextureFrame(uint64_t /*addr*/, std::shared_ptr<const std::vector<uint8_t>> /*rgba*/, int /*w*/,
                                  int /*h*/) {}
+    // The game draws its frame at another size from here on (docked or handheld). Render thread, between two lists.
+    virtual void SetFrameSize(int /*w*/, int /*h*/) {}
 };
 
 Backend& GetBackend();
