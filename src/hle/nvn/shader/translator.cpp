@@ -840,16 +840,26 @@ private:
             Id bx = b_.Glsl(t_f32_, G::kFloor, {tx}), by = b_.Glsl(t_f32_, G::kFloor, {ty});
             Id wx = b_.OpResult(SpvOpFSub, t_f32_, {tx, bx}), wy = b_.OpResult(SpvOpFSub, t_f32_, {ty, by});
             Id s[4];
-            for (int k = 0; k < 4; k++) {
-                const float dx = (k & 1) ? 1.5f : 0.5f, dy = (k & 2) ? 1.5f : 0.5f;
-                Id cu = b_.OpResult(SpvOpFDiv, t_f32_, {b_.OpResult(SpvOpFAdd, t_f32_, {bx, b_.ConstFloat(dx)}), fsx});
-                Id cv = b_.OpResult(SpvOpFDiv, t_f32_, {b_.OpResult(SpvOpFAdd, t_f32_, {by, b_.ConstFloat(dy)}), fsy});
-                Id ck = layer ? b_.OpResult(SpvOpCompositeConstruct, t_v3f_, {cu, cv, layer})
-                              : b_.OpResult(SpvOpCompositeConstruct, t_v2f_, {cu, cv});
-                std::vector<uint32_t> a = {image, ck, dref, uint32_t(SpvImageOperandsLodMask | offset_operand_mask),
-                                           b_.ConstFloat(0.0f)};
-                if (offset_operand_mask) a.push_back(offset);
-                s[k] = b_.OpResult(SpvOpImageSampleDrefExplicitLod, t_f32_, a);
+            // A gather uses the base level like the explicit LOD 0 taps. Keep the game's
+            // fractional weights. Gather order is BL, BR, TR, TL in increasing texture Y.
+            if (opt_.shadow_gather && stage_ == Stage::Fragment && !aoffi && !spv::g_safe_spirv) {
+                Id taps = b_.OpResult(SpvOpImageDrefGather, t_v4f_, {image, coords, dref});
+                constexpr uint32_t component[] = {3, 2, 0, 1};
+                for (uint32_t k = 0; k < 4; ++k)
+                    s[k] = b_.OpResult(SpvOpCompositeExtract, t_f32_, {taps, component[k]});
+                info_.gathered_pcf = true;
+            } else {
+                for (int k = 0; k < 4; k++) {
+                    const float dx = (k & 1) ? 1.5f : 0.5f, dy = (k & 2) ? 1.5f : 0.5f;
+                    Id cu = b_.OpResult(SpvOpFDiv, t_f32_, {b_.OpResult(SpvOpFAdd, t_f32_, {bx, b_.ConstFloat(dx)}), fsx});
+                    Id cv = b_.OpResult(SpvOpFDiv, t_f32_, {b_.OpResult(SpvOpFAdd, t_f32_, {by, b_.ConstFloat(dy)}), fsy});
+                    Id ck = layer ? b_.OpResult(SpvOpCompositeConstruct, t_v3f_, {cu, cv, layer})
+                                  : b_.OpResult(SpvOpCompositeConstruct, t_v2f_, {cu, cv});
+                    std::vector<uint32_t> a = {image, ck, dref, uint32_t(SpvImageOperandsLodMask | offset_operand_mask),
+                                               b_.ConstFloat(0.0f)};
+                    if (offset_operand_mask) a.push_back(offset);
+                    s[k] = b_.OpResult(SpvOpImageSampleDrefExplicitLod, t_f32_, a);
+                }
             }
             Id top = b_.Glsl(t_f32_, G::kFMix, {s[0], s[1], wx});
             Id bottom = b_.Glsl(t_f32_, G::kFMix, {s[2], s[3], wx});

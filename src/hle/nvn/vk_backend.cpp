@@ -653,6 +653,7 @@ struct Shader {
     std::string error;
     std::shared_ptr<XlateJob> job;  // translating in the background (ok false meanwhile)
     shader::ShaderDiskCache::Key disk_key{};
+    Shader* gather_variant = nullptr;  // stable node in shaders_, or self when no site qualifies
     bool cacheable = false;
 };
 
@@ -6403,6 +6404,7 @@ private:
             VkClearValue v{};
             v.depthStencil = {std::clamp(c.depth, 0.0f, 1.0f), uint32_t(c.stencil)};
             if (rendering_ && pass_depth_ == img) {
+                depth_audit_.read_only = false;
                 VkClearAttachment ca{a, 0, v};
                 const VkClearRect rect{{{0, 0}, pass_extent_}, 0, 1};
                 Rec([ca, rect](VkCommandBuffer cb) { vkCmdClearAttachments(cb, 1, &ca, 1, &rect); });
@@ -6824,6 +6826,11 @@ private:
     // rendering
     // ======================================================================================================
     // `line`: the caller (diagnostics: which code path breaks render passes, counted per 10 s).
+    DepthReadAudit depth_audit_;
+    bool clean_split_pending_ = false;
+    uint64_t sampled_segments_ = 0, readonly_segments_ = 0, readonly_reads_ = 0, readonly_pairs_ = 0;
+    uint64_t shadow_draws_ = 0, gather_draws_ = 0;
+
     void EndRendering(int line = __builtin_LINE()) {
         if (rendering_) {
             Rec([this](VkCommandBuffer cb) {
@@ -6832,6 +6839,14 @@ private:
                 else
                     end_rendering_(cb);
             });
+            if (depth_audit_.reads) {
+                sampled_segments_++;
+                if (depth_audit_.Candidate()) {
+                    readonly_segments_++;
+                    readonly_reads_ += depth_audit_.reads;
+                    readonly_pairs_ += depth_audit_.after_split;
+                }
+            }
             rendering_ = false;
             if (prof_list_) ProfStamp("between passes");
             pass_breaks_[line]++;
@@ -7114,6 +7129,14 @@ private:
             depth->written = true;
             depth->cpu_source = false;
         }
+        // Count a possible join only when the copy interrupted a clean segment and
+        // rendering resumed on exactly the same targets. Keep STORE and all copies intact.
+        depth_audit_.Begin(depth && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD,
+                           depth && !rp_fallback_ && !capture_active_ && HasDepth(depth->nvn_format) &&
+                               depth->levels == 1 && depth->layers == 1 && depth->type == VK_IMAGE_TYPE_2D &&
+                               (depth->features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT),
+                           begin_resumed_ && clean_split_pending_);
+        clean_split_pending_ = false;
         ProfMark(colors, depth, w, h);
         bp.depth = da;
         bp.has_depth = depth && HasDepth(depth->nvn_format);
@@ -7153,11 +7176,16 @@ private:
     // returned shader is then not ok yet and has a `job` (the draw is skipped, or waits: see Draw), and a later
     // call takes the finished translation. Translating on the render thread took 13-22 ms of a frame whenever new
     // effects came into view (Thor 16:27 log).
+    static constexpr uint32_t kGatherPCF = 0x200u;  // shader key word 5, separate from alpha, debug and depth
+    bool GatherPCFEnabled() const {
+        const auto& cfg = dsr::GetRuntime().config;
+        return cfg.shadow_gather && cfg.shadow_quality != 0 && !cfg.pvr_safe;
+    }
     Shader* GetShader(const ShaderCode& code, const shader::TranslateOptions& opt, bool async = false) {
         const uint32_t parts[7] = {uint32_t(code.hash), uint32_t(code.hash >> 32), opt.int_attrib_mask,
                                    opt.signed_attrib_mask, uint32_t(opt.gl_depth_range),
                                    uint32_t(opt.alpha_func) | (opt.debug_outputs ? 0x100u : 0u) |
-                                       (uint32_t(opt.depth_test_func) << 12),  // the depth test variant is its own shader
+                                       (opt.shadow_gather ? kGatherPCF : 0u) | (uint32_t(opt.depth_test_func) << 12),
                                    opt.manual_filter_mask};
         Key64 fk;
         fk.Add(parts, sizeof(parts));
@@ -7448,6 +7476,7 @@ private:
                 depth_candidates_++;
                 if (rendering_ && InOpenPass(&depth)) depth_candidate_splits_++;
             }
+            if (rendering_) clean_split_pending_ = pass_depth_ == &depth && depth_audit_.read_only;
             EndRendering();
             CopyImage(depth, CopyRegion{}, *snap, CopyRegion{}, 0);
             snap->written = true;
@@ -8008,6 +8037,7 @@ private:
         // ---- textures (uploads and layout changes happen outside rendering) ---------------------------------
         std::vector<TexWrite>& tex_writes = scratch_tex_writes_;  // members: no allocation per draw
         tex_writes.clear();
+        bool samples_attached_depth = false;
         uint32_t manual_filter = 0;  // fragment texture slots the shader filters itself (TranslateOptions)
         for (int stage = 0; stage < 2; stage++) {
             const shader::ShaderInfo& info = stage == 0 ? vs->info : fs->info;
@@ -8024,6 +8054,7 @@ private:
                     for (int k = 0; k < 4; k++) bt.texture.tex.swizzle[k] = uint8_t(2 + k);
                     img = DepthSnapshot(*depth, st_.rts[size_t(st_.num_rt)]);
                     if (!img) return Skip("no depth copy for the shader depth test");
+                    samples_attached_depth = true;
                     shader_depth_draws_++;
                 } else {
                     if (!bt.valid) bt = HandleFromUniforms(stage, slot);
@@ -8061,6 +8092,7 @@ private:
                     // Sampling the bound depth buffer (soft particles, fog): read a snapshot copy instead.
                     img = DepthSnapshot(*depth, st_.rts[size_t(st_.num_rt)]);
                     if (!img) return Skip("texture is also the depth target");
+                    samples_attached_depth = true;
                 }
                 if (stage == 0 && img->frag_only_sync && img->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
                     !img->clear_pending) {  // mali_barriers: released to fragment shaders only
@@ -8149,11 +8181,26 @@ private:
             Shader* mfs = GetShader(*st_.program[1], mopt);
             if (mfs->ok) {
                 fs = mfs;
+                fopt = mopt;
                 if (manual_filter_logged_.insert(st_.program[1]->hash).second && manual_filter_logged_.size() <= 8)
                     LOGI(kTag, "pixel shader %016llx: texture slots %#x filtered in the shader (the GPU cannot filter "
                                "their format linearly)",
                          (unsigned long long)st_.program[1]->hash, manual_filter);
             }
+        }
+
+        // Specialize only shadow shaders. Keep the original available while the variant
+        // translates, on module failure and for shaders without eligible comparison sites.
+        Shader* original_fs = fs;
+        if (fs->info.shadow_mask && st_.program[1] && GatherPCFEnabled()) {
+            if (!fs->gather_variant) {
+                auto gopt = fopt;
+                gopt.shadow_gather = true;
+                Shader* variant = GetShader(*st_.program[1], gopt, async_xlate);
+                if (!variant->job)
+                    fs->gather_variant = variant->ok && variant->info.gathered_pcf ? variant : fs;
+            }
+            if (fs->gather_variant) fs = fs->gather_variant;
         }
 
         // Storage images the fragment shader writes (SUST). Kept in GENERAL layout while bound.
@@ -8521,6 +8568,14 @@ private:
             st_.depth.depth_test = false;
         VkPipeline pipeline = GetPipeline(vs, fs, vin, topology, color_formats, depth ? depth->nvn_format : 0,
                                           depth_format, layout);
+        if (!pipeline && fs != original_fs && !pipeline_pending_) {
+            // Both shaders use identical descriptors. A rejected experimental pipeline
+            // must not permanently remove the original draw.
+            LogOnce("gather_fallback", "shadow gather pipeline unavailable, using original filtering");
+            fs = original_fs;
+            pipeline = GetPipeline(vs, fs, vin, topology, color_formats, depth ? depth->nvn_format : 0,
+                                   depth_format, layout);
+        }
         st_.depth.depth_test = saved_depth_test;
         st_.color.blend_enable = saved_blend_enable;
         st_.channel.mask = saved_mask;
@@ -8860,6 +8915,13 @@ private:
             pass_fs_addr_ = st_.program[1]->address;
         }
         if (st_.program[0]) pass_vs_addr_ = st_.program[0]->address;
+        if (depth)
+            depth_audit_.Draw(samples_attached_depth, st_.depth.stencil_test || fs->info.writes_depth ||
+                                                        (st_.depth.depth_test && st_.depth.depth_write));
+        if (fs->info.shadow_mask) {
+            shadow_draws_++;
+            gather_draws_ += fs->info.gathered_pcf;
+        }
         if (depth && st_.depth.depth_test && st_.depth.depth_write) depth->last_depth_write = ++depth_gen_;
         if (drawn_ == 1) LOGI(kTag, "first draw recorded");
     }
@@ -9513,6 +9575,10 @@ private:
             return false;
         for (uint32_t i = 0; i < nc; i++)
             if (!get(&blend[i], sizeof(BlendStateObj))) return false;
+        if (!no_fs && (fk[5] & kGatherPCF) && !GatherPCFEnabled()) {
+            preload_skipped_++;
+            return true;
+        }
         Shader* vs = PreloadShader(vk);
         Shader* fs = no_fs ? &no_fragment_ : PreloadShader(fk);
         if (!vs || !fs) {
@@ -10824,6 +10890,16 @@ private:
                        "start (%llu used: no split)%s",
                  (unsigned long long)depth_snapshot_splits_, (unsigned long long)early_depth_copies_,
                  (unsigned long long)early_depth_hits_, dsr::GetRuntime().config.early_depth ? "" : " (early_depth off)");
+        if (sampled_segments_ || depth_demand_ || early_depth_copies_)
+            LOGI(kTag, "read-only depth audit (last 10 s): %llu segments sampling attached depth, %llu candidates "
+                 "(%llu draws sampling depth), %llu resumed after a read-only snapshot split; no rendering changes",
+                 (unsigned long long)sampled_segments_, (unsigned long long)readonly_segments_,
+                 (unsigned long long)readonly_reads_, (unsigned long long)readonly_pairs_);
+        sampled_segments_ = readonly_segments_ = readonly_reads_ = readonly_pairs_ = 0;
+        if (shadow_draws_)
+            LOGI(kTag, "shadow filtering (last 10 s): %llu draws with fragment shadow lookups, %llu using gather PCF",
+                 (unsigned long long)shadow_draws_, (unsigned long long)gather_draws_);
+        shadow_draws_ = gather_draws_ = 0;
         if (depth_demand_ || early_depth_copies_)
             LOGI(kTag, "depth snapshot audit (last 10 s): %llu demand copies, %llu invalidated only by other tracked "
                  "writes (%llu splits), %llu of %llu early copies with the same pattern; no copies skipped",

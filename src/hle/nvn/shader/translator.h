@@ -42,6 +42,7 @@ struct TranslateOptions {
     // Texture slots sampled through a linear sampler whose texture the GPU cannot filter linearly (2D, one mip
     // level): the shader blends the four nearest texels itself (the sampler is point-sampling).
     uint32_t manual_filter_mask = 0;
+    bool shadow_gather = false;
     bool debug_outputs = false;
     uint32_t debug_slot = 2;
 };                                    // block offset 0 (fragment stage)
@@ -64,6 +65,7 @@ struct ShaderInfo {
     bool uses_discard = false;
     bool writes_point_size = false;
     bool uses_primitive_id = false;     // fragment shader reads gl_PrimitiveID (needs geometryShader)
+    bool gathered_pcf = false;  // at least one 2D comparison site used the experimental path
     uint32_t instruction_count = 0;
 };
 

@@ -937,6 +937,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "fxaa")) cfg->fxaa = std::clamp(v, 0, 2);
             else if (!strcmp(key, "fsr")) cfg->fsr = v != 0;
             else if (!strcmp(key, "fsr_half")) cfg->fsr_half = v != 0;
+            else if (!strcmp(key, "shadow_gather")) cfg->shadow_gather = v != 0;
             else if (!strcmp(key, "shadow_quality")) cfg->shadow_quality = std::clamp(v, 0, 3);
             else if (!strcmp(key, "skip_prepass")) cfg->skip_prepass = std::clamp(v, 0, 2);
             else if (!strcmp(key, "skip_hidden")) cfg->skip_hidden = std::clamp(v, 0, 2);
@@ -1081,7 +1082,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
     LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, depth_discard %d, pvr_safe %d, perf_hints %d, pipeline_preload %d",
          cfg->cpu_scaling, cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu), int(cfg->depth_discard),
          int(cfg->pvr_safe), int(cfg->perf_hints), int(cfg->pipeline_preload));
-    LOGI(kTag, "settings: early_depth %d", int(cfg->early_depth));
+    LOGI(kTag, "settings: early_depth %d, shadow_gather %d", int(cfg->early_depth), int(cfg->shadow_gather));
     if (!g_custom_game_dir.empty()) LOGI(kTag, "settings: game_dir %s", g_custom_game_dir.c_str());
     LOGI(kTag, "settings: touch controls %s, opacity %.2f, camera speed %.2f%s", g_touch.enabled ? "on" : "off",
          g_touch.opacity, g_touch.camera_speed, g_touch.camera_invert ? ", camera inverted" : "");

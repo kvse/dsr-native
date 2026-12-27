@@ -1325,6 +1325,22 @@ final class Strings {
                 "낮은 렌더 배율에서 단순 확대보다 선명하게 키웁니다. GPU를 조금 더 씁니다.",
                 "低渲染比例时比直接拉伸更清晰。会多占一些 GPU。",
                 "低渲染比例時比直接拉伸更清晰。會多佔一些 GPU。");
+        put("gather_t",
+                "Experimental shadow filtering", "Filtrage expérimental des ombres", "Experimenteller Schattenfilter",
+                "Filtro ombre sperimentale", "Filtrado experimental de sombras", "Filtro de sombras experimental",
+                "Экспериментальная фильтрация теней", "試験的な影フィルタリング", "실험적 그림자 필터링",
+                "实验性阴影过滤", "實驗性陰影過濾");
+        put("gather_n",
+                "Uses a single gather for four shadow comparisons. Turn off if shadows look wrong.",
+                "Regroupe quatre comparaisons en une lecture. Désactivez si les ombres sont incorrectes.",
+                "Bündelt vier Schattenvergleiche. Bei Schattenfehlern deaktivieren.",
+                "Raggruppa quattro confronti. Disattiva se le ombre appaiono errate.",
+                "Agrupa cuatro comparaciones. Desactívalo si las sombras se ven mal.",
+                "Agrupa quatro comparações. Desative se as sombras ficarem incorretas.",
+                "Объединяет четыре сравнения. Отключите при ошибках отображения теней.",
+                "4 回分の比較をまとめます。影の表示がおかしい場合はオフにしてください。",
+                "네 번의 비교를 하나로 묶습니다. 그림자가 이상하면 끄세요.",
+                "一次读取完成四次比较。若阴影显示异常，请关闭。", "一次讀取完成四次比較。若陰影顯示異常，請關閉。");
         put("shq_t",
                 "Shadow quality",
                 "Qualité des ombres",

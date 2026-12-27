@@ -533,6 +533,30 @@ static void TestShaderTranslator() {
     CHECK(m.ok && count_op(m.spirv, 88 /* OpImageSampleExplicitLod */) == 4 && count_op(m.spirv, 103 /* QuerySizeLod */) == 1);
     CHECK(f.ok && count_op(f.spirv, 88) == 0);
 
+    // Shadow TEX.B with a depth reference. The optimized path keeps PCF weights and
+    // reorders the gather into top-left, top-right, bottom-left, bottom-right.
+    const auto shadow_tex = TexB(0, 4, 11, 2, 1) | (1ull << 50);
+    auto shadow = MakeShader(5, 1, {MovCbuf(11, 13, 0x20), shadow_tex, kExit});
+    TranslateOptions gather;
+    gather.shadow_gather = true;
+    auto original = Translate(shadow.data(), shadow.size(), TranslateOptions{});
+    auto fast = Translate(shadow.data(), shadow.size(), gather);
+    CHECK(original.ok && !original.info.gathered_pcf && count_op(original.spirv, 90) == 4);
+    CHECK(fast.ok && fast.info.gathered_pcf && fast.info.shadow_mask == 1);
+    CHECK(count_op(fast.spirv, 97) == 1 && count_op(fast.spirv, 90) == 0);
+    uint32_t taps = 0;
+    std::vector<uint32_t> lanes;
+    const auto& words = fast.spirv;
+    for (size_t i = 5; i < words.size() && (words[i] >> 16); i += words[i] >> 16) {
+        if ((words[i] & 0xffff) == 97) taps = words[i + 2];
+        if ((words[i] & 0xffff) == 81 && taps && words[i + 3] == taps) lanes.push_back(words[i + 4]);
+    }
+    CHECK(lanes == std::vector<uint32_t>({3, 2, 0, 1}));
+    auto offset = MakeShader(5, 1, {MovCbuf(11, 13, 0x20), shadow_tex | (1ull << 36), kExit});
+    auto fallback = Translate(offset.data(), offset.size(), gather);
+    CHECK(fallback.ok && !fallback.info.gathered_pcf && count_op(fallback.spirv, 90) == 4);
+    CHECK(Translate(fs.data(), fs.size(), gather).spirv == f.spirv);
+
     // A texture handle that does not come from the binding table is reported, not guessed.
     auto bad = MakeShader(5, 0xF, {Ipa(4, 0x80, 0, 255), TexB(0, 4, 4, 2, 0xF), kExit});
     CHECK(!Translate(bad.data(), bad.size(), TranslateOptions{}).ok);
@@ -1185,6 +1209,23 @@ static void TestDepthPass() {
     CHECK(!stamp.OtherWriteOnly(1, 2, 7, 8));
     CHECK(!stamp.OtherWriteOnly(3, 2, 5, 6));
     CHECK(!stamp.OtherWriteOnly(1, 3, 5, 6));
+    dsr::hle::nvn::DepthReadAudit audit;
+    audit.Begin(true, true, true);
+    CHECK(!audit.Candidate());
+    audit.Draw(true, false);
+    CHECK(audit.Candidate() && audit.after_split && audit.reads == 1);
+    audit.Draw(false, true);  // a later write disqualifies the whole segment
+    CHECK(!audit.Candidate());
+    audit.Begin(false, true, false);  // clear on load
+    audit.Draw(true, false);
+    CHECK(!audit.Candidate() && !audit.after_split && audit.reads == 1);
+    audit.Begin(true, false, false);  // unsupported attachment
+    audit.Draw(true, false);
+    CHECK(!audit.Candidate());
+    audit.Begin(true, true, false);
+    audit.Draw(false, true);
+    audit.Draw(true, false);
+    CHECK(!audit.Candidate());
     DepthPass images[5];
     // Reference the former per-frame serial tables even across splits and skipped frames.
     for (uint64_t frame = 0; frame < 40; ++frame) {

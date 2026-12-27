@@ -15,6 +15,23 @@ struct DepthSnapshotStamp {
     }
 };
 
+// Observe actual rendering segments. A sampled draw alone cannot establish read-only
+// eligibility: a later clear, stencil operation or depth write disqualifies the segment.
+struct DepthReadAudit {
+    bool read_only = false, after_split = false;
+    uint64_t reads = 0;
+    void Begin(bool loaded, bool supported, bool resumed_after_clean_split) {
+        read_only = loaded && supported;
+        after_split = resumed_after_clean_split;
+        reads = 0;
+    }
+    void Draw(bool sampled, bool may_write) {
+        reads += sampled;
+        if (may_write) read_only = false;
+    }
+    bool Candidate() const { return read_only && reads != 0; }
+};
+
 // Image-local counterpart of the per-frame ordinal and split tables. Parked images
 // carry their counters with them. An image unused since Present has zero passes.
 struct DepthPass {
