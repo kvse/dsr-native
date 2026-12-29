@@ -1,6 +1,8 @@
 #pragma once
 // Mods (settings menu "Mods" tab), laid out as for Switch emulators (LayeredFS):
 //   <mods>/<Mod name>/romfs/...   files that replace or add to the game's files (same paths as in the game folder)
+//                                 also files inside dvdbnd0 / dvdbnd1, by their path there: romfs/msg/ENGLISH/...
+//                                 (runtime/archive_overlay.h)
 //   <mods>/<Mod name>/exefs/...   code patches: <build id>.ips (IPS / IPS32) and .pchtxt (IPSwitch text)
 // A mod folder may sit deeper, as emulators keep them (load/01004AB00A260800/<Mod name>/romfs,
 // contents/01004AB00A260800/romfs, a folder inside the folder a .zip unpacked to): any folder holding romfs/ or exefs/

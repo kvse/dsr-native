@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "runtime/archive_overlay.h"
 #include "runtime/area.h"
 #include "runtime/trophy_guard.h"
 #include "common/log.h"
@@ -55,6 +56,7 @@ struct HostFile {
     int mode;
     std::string path;
     bool dirty = false;  // written since opened (fsynced by CommitSaveData)
+    dsr::archive::Opened overlay;  // files replaced inside the game's archives (runtime/archive_overlay.h)
 };
 struct HostDir {
     std::vector<std::pair<std::string, struct stat>> entries;
@@ -382,7 +384,10 @@ HLE_FUNC(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci, uint32_t, fs_OpenFile, (void
         LOGD(kTag, "OpenFile('%s') failed: %s", path, strerror(errno));
         return fs_timer_.Ret(FromErrno(errno));
     }
-    *out = new HostFile{fd, mode, host, false};
+    auto* file = new HostFile{fd, mode, host, false, {}};
+    std::string rel;
+    if (!(mode & kWrite) && RomRel(path, &rel)) file->overlay = dsr::archive::Find(rel);
+    *out = file;
     NoteRecent((mode & kWrite) ? "open for writing" : "open", path);
     LOGD(kTag, "OpenFile('%s', %d) -> fd %d", path, mode, fd);
     return fs_timer_.Ret(kOk);
@@ -417,9 +422,28 @@ static uint32_t ReadImpl(size_t* out, HostFile* f, int64_t off, void* buf, size_
     size_t done = 0;
     // The kernel writing a page the write tracking made read-only fails (EFAULT) instead of faulting.
     dsr::hle::os::WatchBeforeWrite(buf, size);
+    if (const auto* index = f->overlay.index.get()) {  // an archive's index with entries replaced
+        if (off >= 0 && size_t(off) < index->size()) {
+            done = std::min(size, index->size() - size_t(off));
+            memcpy(buf, index->data() + off, done);
+        }
+        if (done != size && must_fill) LogReadFailure(f, off, size, done, 0);
+        if (out) *out = done;
+        return kOk;
+    }
+    const dsr::archive::Extra* extra = f->overlay.extra.get();
     int eio_retries = 0;
     while (done < size) {
-        ssize_t r = pread(f->fd, static_cast<char*>(buf) + done, size - done, off + int64_t(done));
+        size_t want = size - done;
+        if (extra) {  // past the archive's real end: the replaced files
+            const int64_t at = off + int64_t(done);
+            if (at >= extra->real_size) {
+                done += extra->Read(at, static_cast<char*>(buf) + done, want);
+                break;
+            }
+            want = size_t(std::min<int64_t>(int64_t(want), extra->real_size - at));
+        }
+        ssize_t r = pread(f->fd, static_cast<char*>(buf) + done, want, off + int64_t(done));
         if (r < 0) {
             if (errno == EINTR) continue;
             // An SD card or a slow storage driver can fail a read once and succeed when asked again.
@@ -483,6 +507,10 @@ HLE_FUNC(_ZN2nn2fs9FlushFileENS0_10FileHandleE, uint32_t, fs_FlushFile, (HostFil
     return fs_timer_.Ret(kOk);
 }
 HLE_FUNC(_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE, uint32_t, fs_GetFileSize, (int64_t * out, HostFile* f)) {
+    if (f->overlay.index || f->overlay.extra) {
+        *out = f->overlay.index ? int64_t(f->overlay.index->size()) : f->overlay.extra->size;
+        return kOk;
+    }
     struct stat st;
     if (fstat(f->fd, &st) != 0) return FromErrno(errno);
     *out = st.st_size;

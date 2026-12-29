@@ -1,6 +1,7 @@
 #include "runtime/runtime.h"
 #include "runtime/builtin_cheats.h"
 #include "runtime/cheats.h"
+#include "runtime/archive_overlay.h"
 #include "runtime/mods.h"
 
 #include <cxxabi.h>
@@ -69,6 +70,7 @@ bool LoadGame(const RuntimeConfig& cfg, std::string* err) {
     // fast_core_limit: this thread and every game thread it starts stay off the left-out cores.
     dsr::platform::ApplyCoreLimit();
     mods::Start(cfg.mods_dir, cfg.mods_order, cfg.mods_off);  // before the game mounts its files
+    archive::Start(cfg.game_dir, cfg.lang_dir);
     std::vector<uint8_t> file;
     const std::string exefs = cfg.game_dir + "/exefs/";
     if (!loader::ReadFile(exefs + "main", &file)) {

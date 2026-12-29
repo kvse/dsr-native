@@ -33,7 +33,9 @@
 #include "loader/nso.h"
 #include "loader/sha256.h"
 #include "runtime/area.h"
+#include "runtime/archive_overlay.h"
 #include "runtime/mods.h"
+#include "runtime/runtime.h"
 
 static int g_failures = 0;
 #include "hle/nvn/astc_encode.h"
@@ -1838,6 +1840,97 @@ static void TestMods() {
     CHECK(system(cmd.c_str()) == 0);
 }
 
+// Single files replaced inside the game's archives, seen through the game's own file calls.
+static void TestArchiveOverlay() {
+    namespace ar = dsr::archive;
+    char tmpl[] = "/tmp/dsr_archive_XXXXXX";
+    const std::string root = mkdtemp(tmpl);
+    CHECK(system(("mkdir -p '" + root + "/game' '" + root + "/lang/msg/ENGLISH' '" + root +
+                  "/mods/M/romfs/MSG/english' '" + root + "/mods/M/romfs/font'").c_str()) == 0);
+    auto put = [&](const std::string& rel, const std::string& text) {
+        FILE* f = fopen((root + rel).c_str(), "wb");
+        CHECK(f != nullptr);
+        if (f) {
+            fwrite(text.data(), 1, text.size(), f);
+            fclose(f);
+        }
+    };
+    const char* names[3] = {"/msg/ENGLISH/item.msgbnd.dcx", "/msg/ENGLISH/menu.msgbnd.dcx", "/font/a.ccm.dcx"};
+    const std::string bdt = "item-original...menu-original...font-original...";
+    // Two buckets: header 32, buckets 2 x 16, entries 3 x 16.
+    std::vector<uint8_t> idx(32 + 32 + 48);
+    auto w32 = [&](size_t at, uint32_t v) { memcpy(&idx[at], &v, 4); };
+    memcpy(&idx[0], "BHD5\xff", 5);
+    w32(8, 1), w32(12, uint32_t(idx.size())), w32(16, 2), w32(24, 32);
+    w32(32, 2), w32(40, 64), w32(48, 1), w32(56, 96);
+    for (int i = 0; i < 3; i++) w32(64 + i * 16, ar::PathHash(names[i])), w32(68 + i * 16, 13), w32(72 + i * 16, i * 16);
+    // The game's own index holds this hash for its English item text.
+    CHECK(ar::PathHash(names[0]) == 0x50B424BFu);
+    CHECK(ar::PathHash("msg\\English/ITEM.msgbnd.dcx") == ar::PathHash(names[0]));
+    put("/game/dvdbnd1.bhd5", std::string(idx.begin(), idx.end()));
+    put("/game/dvdbnd1.bdt", bdt);
+    put("/lang/msg/ENGLISH/item.msgbnd.dcx", "language item");
+    put("/lang/msg/ENGLISH/menu.msgbnd.dcx", std::string(9000, 'L'));
+    put("/lang/msg/ENGLISH/unknown.dcx", "not in the index");
+    put("/mods/M/romfs/MSG/english/item.msgbnd.dcx", "mod's item file");
+    put("/mods/M/romfs/font/a.ccm.dcx", "");  // empty: refused, the game's own stays
+
+    dsr::mods::Start(root + "/mods", "", "");
+    ar::Start(root + "/game", root + "/lang");
+    dsr::GetRuntime().config.game_dir = root + "/game";
+    auto Find = [](const char* n) { return dsr::hle::FindFunction(n); };
+    auto mount = reinterpret_cast<uint32_t (*)(const char*, void*, size_t)>(Find("_ZN2nn2fs8MountRomEPKcPvm"));
+    auto unmount = reinterpret_cast<void (*)(const char*)>(Find("_ZN2nn2fs7UnmountEPKc"));
+    auto open = reinterpret_cast<uint32_t (*)(void**, const char*, int)>(Find("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci"));
+    auto close = reinterpret_cast<void (*)(void*)>(Find("_ZN2nn2fs9CloseFileENS0_10FileHandleE"));
+    auto read = reinterpret_cast<uint32_t (*)(void*, int64_t, void*, size_t)>(Find("_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm"));
+    auto readn = reinterpret_cast<uint32_t (*)(size_t*, void*, int64_t, void*, size_t)>(Find("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm"));
+    auto size = reinterpret_cast<uint32_t (*)(int64_t*, void*)>(Find("_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE"));
+    CHECK(mount && unmount && open && close && read && readn && size);
+    CHECK(mount("arctest", nullptr, 0) == 0);
+    void *hi = nullptr, *hd = nullptr;
+    CHECK(open(&hi, "arctest:/dvdbnd1.bhd5", 1) == 0 && open(&hd, "arctest:/dvdbnd1.bdt", 1) == 0);
+    int64_t n = 0, total = 0;
+    CHECK(size(&n, hi) == 0 && n == int64_t(idx.size()) && size(&total, hd) == 0 && total > int64_t(bdt.size()));
+    std::vector<uint8_t> got(idx.size());
+    CHECK(read(hi, 0, got.data(), got.size()) == 0);
+    auto entry = [&](int i) {
+        uint32_t len;
+        uint64_t off;
+        memcpy(&len, &got[68 + i * 16], 4);
+        memcpy(&off, &got[72 + i * 16], 8);
+        std::string s(len, '?');
+        CHECK(off % 16 == 0 && read(hd, int64_t(off), s.data(), len) == 0);
+        return s;
+    };
+    CHECK(entry(0) == "mod's item file");  // mods win over the language pack
+    CHECK(entry(1) == std::string(9000, 'L'));
+    CHECK(entry(2) == "font-original");
+    // The archive itself is unchanged, and one read may cross from it into the added part.
+    std::string cross(8192, '?');
+    CHECK(read(hd, 0, cross.data(), cross.size()) == 0);
+    CHECK(cross.compare(0, bdt.size(), bdt) == 0 && cross[bdt.size()] == 0 && cross.compare(4096, 15, "mod's item file") == 0);
+    size_t part = 0;
+    CHECK(readn(&part, hd, total - 10, cross.data(), 100) == 0 && part == 10);
+    CHECK(readn(&part, hd, total, cross.data(), 100) == 0 && part == 0);
+    CHECK(read(hd, total - 10, cross.data(), 100) != 0);
+    close(hi);
+    close(hd);
+    // Damaged indexes are left alone.
+    std::vector<std::string> applied;
+    const std::vector<ar::Replacement> one = {{names[0], root + "/lang/msg/ENGLISH/item.msgbnd.dcx"}};
+    for (size_t cut : {size_t(0), size_t(20), size_t(40), size_t(100)}) {
+        std::vector<uint8_t> bad(idx.begin(), idx.begin() + cut);
+        CHECK(!ar::Patch(&bad, 48, one, &applied));
+    }
+    // Nothing to replace: the game reads its own files.
+    dsr::mods::Start("", "", "");
+    ar::Start(root + "/game", "");
+    CHECK(!ar::Find("dvdbnd1.bhd5").index && !ar::Find("dvdbnd1.bdt").extra);
+    unmount("arctest");
+    CHECK(system(("rm -rf '" + root + "'").c_str()) == 0);
+}
+
 static void TestAreaBackground() {
     using namespace dsr::area;
     // One representative point per asset in numerical order, including both states of shared maps.
@@ -2026,6 +2119,7 @@ int main() {
         {"tex_disk_cache", TestTexDiskCache},
         {"cheats", TestCheats},
         {"mods", TestMods},
+        {"archive_overlay", TestArchiveOverlay},
 #if defined(__aarch64__)
         {"abi_arm64", TestAbi},
 #endif
