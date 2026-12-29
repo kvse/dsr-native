@@ -25,7 +25,8 @@ import java.util.zip.CRC32;
 /**
  * Languages the game does not have (issue #185). The game runs in English and reads these files instead of its English
  * ones (runtime/archive_overlay.h). They are made once on the phone from the player's own game files: the app only
- * brings the translation (assets/languages/&lt;code&gt;.txt), and the letters are drawn with Android's own font. Made
+ * brings the translation (assets/languages/&lt;code&gt;.txt), and the letters are drawn with Android's own font. A file
+ * languages/&lt;code&gt;.txt in the app's folder (Download/DSRNative) is used instead of the app's own translation. Made
  * again when the translation, the game files, Android's fonts (a system update) or this code change.
  */
 final class ExtraLanguage {
@@ -33,7 +34,7 @@ final class ExtraLanguage {
 
     private static final String TAG = "dsr";
     /** Raise when LanguagePack or this class change what the files hold. */
-    private static final int VERSION = 1;
+    private static final int VERSION = 2;
     private static final String[] TEXTS = {"/msg/ENGLISH/item.msgbnd.dcx", "/msg/ENGLISH/menu.msgbnd.dcx"};
     /** Each font's letters table and sheets, for handheld and docked (_H) mode. */
     private static final String[] FONTS = {"/font/ENGLISH/DSFont24", "/font/ENGLISH/TalkFont24"};
@@ -48,9 +49,13 @@ final class ExtraLanguage {
         final File dir = new File(cacheDir, "lang/" + code), work = new File(cacheDir, "lang/" + code + ".new");
         try {
             byte[] translation;
-            try (InputStream in = context.getAssets().open("languages/" + code + ".txt")) {
+            final File own = new File(new File(cacheDir).getParentFile(), "languages/" + code + ".txt");
+            final boolean useOwn = own.isFile() && own.length() > 0;
+            try (InputStream in = useOwn ? new FileInputStream(own) : context.getAssets().open("languages/" + code + ".txt")) {
                 translation = readAll(in);
             }
+            Log.i(TAG, "language " + code + ": translation " + (useOwn ? own.getPath() : "of the app") + ", "
+                    + translation.length + " bytes");
             final File index = new File(gameDir, "dvdbnd1.bhd5"), data = new File(gameDir, "dvdbnd1.bdt");
             CRC32 crc = new CRC32();
             crc.update(translation);
@@ -66,7 +71,7 @@ final class ExtraLanguage {
                 }
             }
             delete(work);
-            build(new String(translation, StandardCharsets.UTF_8), index, data, work);
+            build(new String(translation, StandardCharsets.UTF_8).replace("\uFEFF", ""), index, data, work);
             write(new File(work, "stamp"), stamp.getBytes(StandardCharsets.UTF_8));
             delete(dir);
             if (!work.renameTo(dir)) throw new IOException("cannot rename " + work);
@@ -108,7 +113,8 @@ final class ExtraLanguage {
                 write(new File(out, font + size + ".ccm.dcx"), LanguagePack.pack(packedTable, f.ccm));
             }
             Log.i(TAG, "language: " + font + ": " + f.added + " letters added to sheet " + f.sheet + ", size "
-                    + f.letterSize + ", baseline " + f.baseline + " of " + f.height);
+                    + f.letterSize + ", baseline " + f.baseline + " of " + f.height
+                    + (f.missing.isEmpty() ? "" : ", no letter for" + f.missing));
         }
     }
 

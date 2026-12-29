@@ -335,6 +335,7 @@ final class LanguagePack {
     /** What was added to a font: the new .ccm and how to draw the letters onto either size of the sheets. */
     static final class Font {
         byte[] ccm;
+        String missing = "";  // characters of the translation that neither the game's font nor the pen has
         int sheet, added, baseline, height;
         float letterSize;
         private final List<Placed> cells = new ArrayList<>();
@@ -381,7 +382,7 @@ final class LanguagePack {
             if (pen.has(c)) add.add(c);
             else missing.append(String.format(" U+%04X", (int) c));
         }
-        if (missing.length() > 0) throw new IOException("no letter for" + missing);
+        f.missing = missing.toString();
         if (add.isEmpty()) {
             f.ccm = ccm.clone();
             return f;
