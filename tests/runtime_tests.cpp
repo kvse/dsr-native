@@ -15,7 +15,7 @@
 #include <vector>
 
 #include "arch/arch.h"
-#include "hle/nvn/water.h"
+#include "hle/nvn/reflection_clip.h"
 #include "hle/movie_source.h"
 #include "hle/nvn.h"
 #include "hle/nvn/backend.h"
@@ -2000,31 +2000,60 @@ static void TestReflection() {
 
     Bounds box;
     float points[] = {-1, -2, 0, 0, 1, 2, 0};
-    float m[] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
-    CHECK(!box.Outside(m));
     CHECK(box.Build(reinterpret_cast<const uint8_t*>(points), sizeof points, 16));
-    CHECK(!box.Outside(m));
-    m[3] = 2.05f;
-    CHECK(!box.Outside(m));  // padded border
+    using namespace dsr::hle::nvn::shader;
+    using namespace enc;
+    // x' = x * c3[16] + c3[17]. The first 16 floats deliberately contain
+    // no transform. Test actual translated register writes and GLSL Fma.
+    constexpr uint64_t fma = (0x5980ull << 48) | (5ull << 39) | (4ull << 20) | kPT;
+    auto make = [&](uint32_t attribute) {
+        auto code = MakeShader(1, 0, {Ald(0, attribute), Ald(1, 0x84), Ald(2, 0x88), Ald(3, 0x8c),
+             MovCbuf(4, 3, 64), MovCbuf(5, 3, 68), fma, Ast(0, 0x70), Ast(1, 0x74), Ast(2, 0x78), Ast(3, 0x7c), kExit});
+        return Translate(code.data(), code.size(), TranslateOptions{});
+    };
+    ClipProgram clip;
+    auto translated = make(0x80);
+    CHECK(translated.ok && clip.Compile(translated.spirv));
+    ClipProgram::Inputs buffers;
+    uint64_t key = 0, old = 0;
+    CHECK(clip.Test(box, buffers, key) == ClipProgram::Unsupported);
+    float c3[18]{};
+    buffers.c3 = {reinterpret_cast<const uint8_t*>(c3), sizeof c3};
+    c3[16] = 1;
+    c3[17] = 2.05f;
+    CHECK(clip.Test(box, buffers, old) == ClipProgram::Keep);
     for (float x : {-3.f, 3.f}) {
-        m[3] = x;
-        CHECK(box.Outside(m));
+        c3[17] = x;
+        CHECK(clip.Test(box, buffers, key) == ClipProgram::Outside && key != old);
     }
-    m[3] = 0;
-    m[7] = -4;
-    CHECK(box.Outside(m));
-    m[7] = NAN;
-    CHECK(!box.Outside(m));
+    c3[16] = -4;
+    CHECK(clip.Test(box, buffers, key) == ClipProgram::Keep);
+    c3[17] = NAN;
+    CHECK(clip.Test(box, buffers, key) == ClipProgram::Unsupported);
+    CHECK(!clip.Compile(make(0x90).spirv));  // second attribute not in bounds
+    CHECK(clip.Test(box, buffers, key) == ClipProgram::Unsupported);
+    translated.spirv.pop_back();
+    translated.spirv.push_back(0);
+    CHECK(!clip.Compile(translated.spirv));
     points[4] = NAN;
     CHECK(!box.Build(reinterpret_cast<const uint8_t*>(points), sizeof points, 16));
 
     Proof proof;
+    proof.Observe(8);
+    proof.Observe(8);
+    proof.Observe(9);
+    CHECK(!proof.Ready());
+    proof.Observe(10);
+    CHECK(proof.Ready());
     proof.tested = 10;
     proof.Result(false);
     CHECK(!proof.CanSkip(12));
     proof.Result(false);
     CHECK(proof.CanSkip(13));
-    CHECK(!proof.CanSkip(40));
+    CHECK(!proof.CanSkip(130));
+    auto moved = proof;
+    moved.Observe(15);
+    CHECK(!moved.CanSkip(15) && moved.empty == 0);
     proof.pending = true;
     CHECK(!proof.CanSkip(14));
     proof.Result(true);

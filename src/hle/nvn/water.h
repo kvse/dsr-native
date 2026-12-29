@@ -47,23 +47,6 @@ struct Bounds {
         valid = true;
         return true;
     }
-
-    bool Outside(const float (&m)[16]) const {
-        if (!valid) return false;
-        for (float a : m) if (!std::isfinite(a) || std::abs(a) > 1e6f) return false;
-        for (int row : {0, 4}) {
-            for (int sign : {-1, 1}) {
-                // Keep a 10% border and use double precision for cancellation.
-                double best = 1.1 * m[15] + sign * double(m[row + 3]);
-                for (int j = 0; j < 3; ++j) {
-                    const double a = 1.1 * m[12+j] + sign * double(m[row+j]);
-                    best += a * (a > 0 ? hi[j] : lo[j]);
-                }
-                if (best < -0.1) return true;
-            }
-        }
-        return false;
-    }
 };
 
 // Require two completed empty queries for this exact projection and mesh.
@@ -72,13 +55,26 @@ struct Proof {
     unsigned empty = 0;
     uint64_t tested = 0;
     bool visible = false, pending = false;
+    unsigned consecutive = 0;
+    uint64_t last = 0;
+    void Observe(uint64_t frame) {
+        if (consecutive && last == frame) return;
+        if (consecutive && frame == last + 1) {
+            if (consecutive < 3) ++consecutive;
+        } else {
+            consecutive = 1;
+            empty = 0;
+        }
+        last = frame;
+    }
+    bool Ready() const { return consecutive >= 3 && !visible && !pending; }
     void Result(bool samples) {
         pending = false;
         visible |= samples;
         if (!visible && empty < 2) ++empty;
     }
     bool CanSkip(uint64_t frame) const {
-        return !visible && !pending && empty == 2 && frame - tested < 30;
+        return Ready() && empty == 2 && frame - tested < 120;
     }
 };
 
