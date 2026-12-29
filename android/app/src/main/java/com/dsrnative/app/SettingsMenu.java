@@ -4238,6 +4238,7 @@ public final class SettingsMenu {
             final String code = Strings.CODES[i];
             final TextView row = chip(Strings.NAMES[i], false);
             row.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            row.setTextDirection(View.TEXT_DIRECTION_LTR);  // a right-to-left name starts on the left like the others
             row.setSelected(i == curIndex);
             row.setOnClickListener(v -> {
                 if (row.isSelected()) return;
