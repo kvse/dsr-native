@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "arch/arch.h"
+#include "hle/nvn/water.h"
 #include "hle/movie_source.h"
 #include "hle/nvn.h"
 #include "hle/nvn/backend.h"
@@ -1989,7 +1990,29 @@ static void TestDrawBindings() {
     CHECK(state.buffers[15] == 0);
 }
 
+static void TestWater() {
+    using namespace dsr::hle::nvn::water;
+    for (int mode : {-1, 0, 1, 2, 3, 4}) {
+        auto plan = ForMode(mode);
+        CHECK(plan.resolve == (mode == 1));
+        CHECK(plan.full == (mode == 2 || mode == 3));
+        CHECK(plan.reflections == (mode == 3));
+    }
+    for (unsigned w : {640u, 960u}) {
+        unsigned h = w * 9 / 16;
+        float dims[] = {float(w), float(h), 1.f / w, 1.f / h};
+        CHECK(!ScaleSurface(dims, w + 1, h));
+        CHECK(ScaleSurface(dims, w, h));
+        CHECK(dims[0] == 2 * w && dims[1] == 2 * h);
+        CHECK(dims[2] == 0.5f / w && dims[3] == 0.5f / h);
+        CHECK(!ScaleSurface(dims, w, h));
+        dims[3] = 1.f;
+        CHECK(!ScaleSurface(dims, w * 2, h * 2));
+    }
+}
+
 int main() {
+    TestWater();
     struct T { const char* name; void (*fn)(); } tests[] = {
         {"area_background", TestAreaBackground},
         {"movie_source", TestMovieSource},

@@ -66,6 +66,7 @@
 #endif
 #include "hle/nvn/etc_encode.h"
 #include "hle/nvn/parallel.h"
+#include "hle/nvn/water.h"
 #include "runtime/runtime.h"
 #include "hle/nvn/layout.h"
 #include "hle/nvn/hud_layout.h"
@@ -1786,6 +1787,7 @@ public:
         hud_menu_seen_ = false;
         marker_follow_ = 99;
         present_count_++;
+        water_ = {};
         frame_world_draws_ = 0;
         if (frame3d_w_ && (frame3d_w_ != frame3d_logged_w_ || frame3d_h_ != frame3d_logged_h_) && frame3d_logs_ < 100) {
             LOGI(kTag, "docked: the game's 3D picture is %dx%d", frame3d_w_, frame3d_h_);
@@ -2079,6 +2081,10 @@ private:
         for (auto& [a, img] : images_) kill_image(img);
         for (auto& [k, p] : parked_) kill_image(p.img);
         for (auto& [k, e] : sharp_imgs_) kill_image(e.img);
+        kill_image(water_before_);
+        kill_image(water_surface_);
+        kill_image(water_reflection_);
+        kill_image(water_z_);
         kill_image(post_fxaa_img_);
         kill_image(post_fsr_tmp_);
         for (Retired& r : retired_) {
@@ -2159,7 +2165,7 @@ private:
         if (post_set_layout_) vkDestroyDescriptorSetLayout(d, post_set_layout_, nullptr);
         for (auto& [k, sh] : shaders_)
             if (sh.module) vkDestroyShaderModule(d, sh.module, nullptr);
-        for (VkShaderModule m : {post_vs_, post_fsr_vs_})
+        for (VkShaderModule m : {post_vs_, post_fsr_vs_, water_shader_.module})
             if (m) vkDestroyShaderModule(d, m, nullptr);
         for (VkShaderModule m : post_fs_)
             if (m) vkDestroyShaderModule(d, m, nullptr);
@@ -7633,6 +7639,164 @@ private:
     std::vector<uint64_t> scratch_rendering_key_;
     VertexInput scratch_vin_;
 
+    // Follow the game's plane -> reflection -> reduced plane -> material -> composite
+    // sequence. The same targets are recycled for other effects. Never resize a guest image.
+    struct WaterFrame {
+        uint64_t address = 0, plane = 0, reduced = 0, surface = 0, reflection = 0;
+        int w = 0, h = 0;
+        bool before = false, full = false;
+    } water_;
+    struct WaterDraw {
+        VkExtent2D original{};
+        Image* plane = nullptr;
+        Image* sample = nullptr;
+        uint64_t surface = 0;
+        bool full = false, resolve = false, composite = false;
+    };
+    Shader water_shader_;
+    Image water_before_, water_surface_, water_reflection_, water_z_;
+    uint64_t reflection_source_ = 0;
+    unsigned water_planes_ = 0, water_edges_ = 0, water_full_ = 0, water_mirrors_ = 0;
+
+    bool WaterTarget(Image& out, const Image& src, int w, int h) {
+        if (out.image && out.width == w && out.height == h && out.vk_format == src.vk_format &&
+            out.nvn_format == src.nvn_format) return true;
+        if (out.image) DestroyImage(out);
+        out = Image{};
+        out.width = w;
+        out.height = h;
+        out.nvn_format = src.nvn_format;
+        out.vk_format = src.vk_format;
+        out.twin = src.twin;
+        out.aspect = src.aspect;
+        out.features = src.features;
+        if (!AllocImage(out, false, src.mutable_fmt, &out.image, &out.memory)) {
+            LogOnce("water", "enhanced water allocation failed, keeping original target");
+            out = Image{};
+            return false;
+        }
+        out.serial = ++image_serial_;
+        LOGI(kTag, "enhanced water: allocated %dx%d format %d", w, h, out.nvn_format);
+        return true;
+    }
+
+    bool WaterShader() {
+#ifdef DSR_HAVE_FSR1
+        if (water_shader_.ok) return true;
+        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        ci.codeSize = sizeof kWaterFragSpv;
+        ci.pCode = reinterpret_cast<const uint32_t*>(kWaterFragSpv);
+        if (vkCreateShaderModule(device_, &ci, nullptr, &water_shader_.module) != VK_SUCCESS) return false;
+        auto& info = water_shader_.info;
+        info.stage = shader::Stage::Fragment;
+        info.texture_mask = 7;
+        info.output_mask = 1;
+        info.uses_discard = true;
+        for (int i = 0; i < 3; ++i) info.texture_dim[i] = shader::TexDim::D2;
+        water_shader_.ok = true;
+#endif
+        return water_shader_.ok;
+    }
+
+    void WaterBefore(Image& z) {
+        if (!WaterShader() || !WaterTarget(water_before_, z, z.width, z.height)) return;
+        EndRendering();
+        Transition(z, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        Transition(water_before_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageCopy c{};
+        c.srcSubresource = c.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+        c.extent = {uint32_t(z.width), uint32_t(z.height), 1};
+        Rec([c, si = z.image, di = water_before_.image](VkCommandBuffer cb) {
+            vkCmdCopyImage(cb, si, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, di,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        });
+        water_before_.written = water_.before = true;
+    }
+
+    void PrepareWater(int mode, const DrawParams& p, std::vector<Image*>& colors, Image*& z,
+                      Shader*& fs, bool shader_test, WaterDraw& d) {
+        constexpr uint64_t plane = 0x4c6718d0693d2a7fULL, material = 0x50187202f97cd66cULL;
+        constexpr uint64_t composite = 0x8801d1d8f9f8273bULL;
+        const uint64_t frag = st_.program[1] ? st_.program[1]->hash : 0;
+        const auto plan = water::ForMode(mode);
+        const bool quad = st_.program[0]->hash == plane && p.count == 4 && p.index_type >= 0;
+        auto& f = water_;
+        if (!quad && !(plan.reflections && f.plane && !f.reduced) && frag != composite) return;
+        if (colors.size() > 1 && std::any_of(colors.begin() + 1, colors.end(), [](Image* i) { return i; })) return;
+        Image* c = colors.empty() ? nullptr : colors[0];
+        if (quad && !c && z && st_.depth.depth_test && st_.depth.depth_write && z->layers == 1) {
+            if (f.plane && z->width * 2 == f.w && z->height * 2 == f.h) {
+                f.reduced = z->serial;
+            } else if (z->written && !z->clear_pending && z->width == game_w_ && z->height == game_h_) {
+                f = {};
+                f.address = z->addr;
+                f.plane = z->serial;
+                f.w = z->width;
+                f.h = z->height;
+                ++water_planes_;
+                if (plan.resolve) WaterBefore(*z);
+            }
+            return;
+        }
+        if (!f.plane || !c || c->layers != 1) return;
+        // Learn the reflection from the material's actual binding. Leave the first frame
+        // at original resolution, including after the game recreates the target.
+        if (plan.reflections && !f.reduced && c->serial == reflection_source_ && z &&
+            c->width * 4 == f.w && c->height * 4 == f.h && z->width == c->width && z->height == c->height) {
+            if (!f.reflection) {
+                if (!WaterTarget(water_reflection_, *c, f.w/2, f.h/2) ||
+                    !WaterTarget(water_z_, *z, f.w/2, f.h/2)) return;
+                auto start = [](Image& dst, const Image& src) {
+                    dst.written = false;
+                    dst.clear_pending = src.clear_pending;
+                    dst.clear_value = src.clear_value;
+                    dst.clear_aspect = src.clear_aspect;
+                };
+                start(water_reflection_, *c);
+                start(water_z_, *z);
+                f.reflection = c->serial;
+            }
+            d.original = {uint32_t(c->width), uint32_t(c->height)};
+            colors[0] = &water_reflection_;
+            z = &water_z_;
+            return;
+        }
+        if (!f.reduced || (frag != material && frag != composite)) return;
+        auto it = images_.find(f.address);
+        if (it == images_.end() || it->second.serial != f.plane || it->second.clear_pending) return;
+        d.plane = &it->second;
+        BoundTexture bt = st_.textures[1][0];
+        if (!bt.valid) bt = HandleFromUniforms(1, 0);
+        Image* input = bt.valid ? FindImage(bt.texture) : nullptr;
+        if (!input) return;
+        if (quad && frag == material && z && z->serial == f.reduced &&
+            c->width * 2 == f.w && c->height * 2 == f.h && st_.depth.depth_test &&
+            !st_.depth.depth_write && !st_.depth.stencil_test && !(st_.color.blend_enable & 1)) {
+            d.surface = c->serial;
+            if (plan.reflections) {
+                reflection_source_ = input->serial;
+                if (f.reflection == input->serial && water_reflection_.written) d.sample = &water_reflection_;
+            }
+            if (plan.full && WaterTarget(water_surface_, *c, f.w, f.h)) {
+                d.original = {uint32_t(c->width), uint32_t(c->height)};
+                d.full = true;
+                // A transparent clear replaces the half-size background copy. The
+                // original alpha-blended composite keeps the scene on dry pixels.
+                if (!f.full) water_surface_.written = false;
+                colors[0] = &water_surface_;
+                z = shader_test ? nullptr : d.plane;
+            }
+        } else if (frag == composite && !z && (st_.color.blend_enable & 1) && f.surface && input->serial == f.surface &&
+                   c->width == f.w && c->height == f.h) {
+            d.composite = true;
+            if (f.full) d.sample = &water_surface_;
+            else if (f.before) {
+                d.resolve = true;
+                fs = &water_shader_;
+            }
+        }
+    }
+
     void Draw(const DrawParams& p) {
         phase_timing_ = (drawn_ & 7) == 0;
         Phase(-1);
@@ -7977,6 +8141,10 @@ private:
             }
         }
 
+        WaterDraw water;
+        const int water_mode = dsr::GetRuntime().config.enhanced_water;
+        if (water_mode && !sharp_src && !debug_fx) PrepareWater(water_mode, p, colors, depth, fs, shader_depth_test, water);
+
         Phase(1);
         // ---- textures (uploads and layout changes happen outside rendering) ---------------------------------
         std::vector<TexWrite>& tex_writes = scratch_tex_writes_;  // members: no allocation per draw
@@ -7989,18 +8157,24 @@ private:
                 if (!plain && !shadow) continue;
                 BoundTexture bt = st_.textures[stage][slot];
                 Image* img = nullptr;
-                if (shader_depth_test && stage == 1 && slot == 31 && depth) {
+                if (water.resolve && stage == 1 && (slot == 1 || slot == 2)) {
+                    bt = BoundTexture{};
+                    for (int k = 0; k < 4; k++) bt.texture.tex.swizzle[k] = uint8_t(2 + k);
+                    bt.sampler.min_filter = bt.sampler.mag_filter = 0;
+                    img = slot == 1 ? &water_before_ : water.plane;
+                } else if (shader_depth_test && stage == 1 && slot == 31 && (depth || water.full)) {
                     // The depth copy the shader tests against (TranslateOptions::depth_test_func).
                     bt = BoundTexture{};
                     bt.valid = true;
                     bt.texture = st_.rts[size_t(st_.num_rt)];
                     for (int k = 0; k < 4; k++) bt.texture.tex.swizzle[k] = uint8_t(2 + k);
-                    img = DepthSnapshot(*depth, st_.rts[size_t(st_.num_rt)]);
+                    img = water.full ? water.plane : DepthSnapshot(*depth, st_.rts[size_t(st_.num_rt)]);
                     if (!img) return Skip("no depth copy for the shader depth test");
                     shader_depth_draws_++;
                 } else {
                     if (!bt.valid) bt = HandleFromUniforms(stage, slot);
-                    img = bt.valid ? GetImage(bt.texture, true) : nullptr;
+                    img = stage == 1 && slot == 0 && water.sample ? water.sample :
+                          bt.valid ? GetImage(bt.texture, true) : nullptr;
                 }
                 if (!img) {
                     // Missing or unsupported texture: draw with a white stand-in rather than dropping the
@@ -8023,7 +8197,8 @@ private:
                     }
                 for (Image* c : colors)
                     if (c == img) return Skip("texture is also a render target");
-                if (img != depth && IsDepthFormat(img->nvn_format) && (dsr::GetRuntime().config.hole_test & 16)) {
+                if (img != depth && IsDepthFormat(img->nvn_format) && (dsr::GetRuntime().config.hole_test & 16) &&
+                    !water.resolve && !water.full) {
                     // `hole_test` 16 (square holes): depth textures are read from a copy made after their last
                     // render pass, instead of directly.
                     Image* copy = SampledCopy(*img, bt.texture);
@@ -8115,7 +8290,7 @@ private:
                                            view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
             }
         }
-        if (manual_filter && st_.program[1]) {
+        if (manual_filter && !water.resolve && st_.program[1]) {
             // The variant of the pixel shader that filters those slots itself: same resources, same layout.
             shader::TranslateOptions mopt = fopt;
             mopt.manual_filter_mask = manual_filter;
@@ -8222,7 +8397,20 @@ private:
                         }
                         exposure_last_ = ge;
                     }
-                    if (scale_exposure) {
+                    // The water material uses fs c3[164] for screen coordinates. Only
+                    // replace a matching dimensions tuple in this draw's private upload.
+                    if (water.full && stage == 1 && n == 3 && size >= 165 * 16) {
+                        off = StreamAlloc(padded, ubo_align);
+                        if (off != VK_WHOLE_SIZE) {
+                            memset(stream_ptr_ + off, 0, padded);
+                            memcpy(stream_ptr_ + off, src, size);
+                            auto* tuple = stream_ptr_ + off + 164 * 16;
+                            float dims[4];
+                            memcpy(dims, tuple, sizeof dims);
+                            if (water::ScaleSurface(dims, water.original.width, water.original.height))
+                                memcpy(tuple, dims, sizeof dims);
+                        }
+                    } else if (scale_exposure) {
                         off = StreamAlloc(padded, ubo_align);
                         if (off != VK_WHOLE_SIZE) {
                             memset(stream_ptr_ + off, 0, padded);
@@ -8516,7 +8704,7 @@ private:
         d.set_layouts[0] = vsl;
         d.set_layouts[1] = fsl;
         // sharp_hud: viewport, scissor and HUD box worked out for the frame's own size, then scaled to the sharp image.
-        const VkExtent2D dyn_extent = sharp_src ? VkExtent2D{uint32_t(sharp_rw_), uint32_t(sharp_rh_)} : extent;
+        const VkExtent2D dyn_extent = water.original.width ? water.original : sharp_src ? VkExtent2D{uint32_t(sharp_rw_), uint32_t(sharp_rh_)} : extent;
         DynamicState(dyn_extent, modes, &d.dyn);
         // Other aspect ratios (aspect_ratio): the game lays its HUD and menus out for 1280x720 and stretches that
         // over the whole (wider or narrower) frame. Every draw made with that 1280x720 2D projection (several
@@ -8582,8 +8770,9 @@ private:
                            VkExtent2D{uint32_t(game_w_),
                                       uint32_t(game_h_)},
                            hud_boxed_now, &d.dyn);
-        if (sharp_src) {
-            const float kx = float(extent.width) / float(sharp_rw_), ky = float(extent.height) / float(sharp_rh_);
+        if (sharp_src || water.original.width) {
+            const float kx = float(extent.width) / float(dyn_extent.width);
+            const float ky = float(extent.height) / float(dyn_extent.height);
             d.dyn.vp.x *= kx;
             d.dyn.vp.width *= kx;
             d.dyn.vp.y *= ky;
@@ -8812,6 +9001,16 @@ private:
                     CaptureImage(im);
                 }
             }
+        }
+        if (water.surface) {
+            water_.surface = water.surface;
+            water_.full = water.full;
+            if (water.sample) ++water_mirrors_;
+        }
+        if (water.composite) {
+            if (water.resolve) ++water_edges_;
+            if (water.sample) ++water_full_;
+            water_ = {};
         }
         drawn_++;
         pass_draws_++;
@@ -10787,6 +10986,11 @@ private:
              "in the shader",
              (unsigned long long)clears_deferred_, (unsigned long long)clears_in_pass_, (unsigned long long)clears_flushed_,
              (unsigned long long)pass_barriers_, (unsigned long long)lrz_touches_, (unsigned long long)shader_depth_draws_);
+        if (dsr::GetRuntime().config.enhanced_water) {
+            LOGI(kTag, "enhanced water: mode %d, planes %u, depth resolves %u, full surfaces %u, larger reflections %u",
+                 dsr::GetRuntime().config.enhanced_water, water_planes_, water_edges_, water_full_, water_mirrors_);
+            water_planes_ = water_edges_ = water_full_ = water_mirrors_ = 0;
+        }
         clears_deferred_ = clears_in_pass_ = clears_flushed_ = pass_barriers_ = lrz_touches_ = shader_depth_draws_ = 0;
         if (late_depth_reads_ || late_depth_copies_)
             LOGI(kTag, "late_depth: %llu draws read the depth copied at a pass end, %llu copies made there",

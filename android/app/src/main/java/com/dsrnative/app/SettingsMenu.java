@@ -2276,6 +2276,9 @@ public final class SettingsMenu {
         choice("shadow_quality", Strings.t("shq_t"), Strings.t("shq_n") + " " + Strings.t("changes_next"),
                 new String[] {"0", "1", "2", "3"},
                 new String[] {Strings.t("shq_off"), Strings.t("shq_low"), Strings.t("shq_med"), Strings.t("shq_high")}, "3");
+        choice("enhanced_water", Strings.t("water_t"), Strings.t("water_n") + " " + Strings.t("changes_next"),
+                new String[] {"0", "1", "2", "3"},
+                new String[] {Strings.t("water_orig"), Strings.t("water_bal"), Strings.t("water_high"), Strings.t("water_ultra")}, "0");
         choice("anisotropy", Strings.t("aniso_t"), Strings.t("aniso_n") + " " + Strings.t("changes_next"),
                 new String[] {"-1", "0", "2", "4", "8", "16"},
                 new String[] {Strings.t("aniso_game"), Strings.t("off"), "2x", "4x", "8x", "16x"}, "-1");
