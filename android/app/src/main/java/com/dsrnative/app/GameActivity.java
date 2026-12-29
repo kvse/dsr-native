@@ -90,6 +90,11 @@ public class GameActivity extends NativeActivity {
     // The screen's highest refresh rate at its current resolution (fps = unlocked paces up to it). Read by native.
     private static volatile int sDisplayHz = 60;
 
+    /** Native, before the game starts: the files of a language the game does not have (ExtraLanguage). */
+    public String prepareLanguage(String code, String gameDir, String cacheDir) {
+        return ExtraLanguage.prepare(getApplicationContext(), code, gameDir, cacheDir);
+    }
+
     public static int displayMaxHz() {
         return sDisplayHz;
     }

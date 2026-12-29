@@ -11,10 +11,13 @@ import java.util.Map;
 final class Strings {
     private Strings() {}
 
-    /** The game's languages: settings.txt code and name in the language itself. Same order as the columns below. */
-    static final String[] CODES = {"en-US", "fr", "de", "it", "es", "pt", "ru", "ja", "ko", "zh-CN", "zh-TW"};
+    /**
+     * The game's languages: settings.txt code and name in the language itself. Same order as the columns below. Then the
+     * ones the app adds (ExtraLanguage): the menu has no column for them and stays English.
+     */
+    static final String[] CODES = {"en-US", "fr", "de", "it", "es", "pt", "ru", "ja", "ko", "zh-CN", "zh-TW", "fa"};
     static final String[] NAMES = {"English", "Français", "Deutsch", "Italiano", "Español", "Português", "Русский",
-            "日本語", "한국어", "简体中文", "繁體中文"};
+            "日本語", "한국어", "简体中文", "繁體中文", "فارسی (test)"};
 
     private static int sLang = 0;
 
