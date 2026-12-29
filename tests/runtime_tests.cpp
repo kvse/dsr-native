@@ -1990,6 +1990,48 @@ static void TestDrawBindings() {
     CHECK(state.buffers[15] == 0);
 }
 
+static void TestReflection() {
+    using namespace dsr::hle::nvn::water;
+    CHECK(!DiscardDepth(59, 0, true, false));
+    CHECK(DiscardDepth(60, 0, true, false));
+    CHECK(!DiscardDepth(600, 1, true, false));
+    CHECK(!DiscardDepth(600, 0, false, false));
+    CHECK(!DiscardDepth(600, 0, true, true));
+
+    Bounds box;
+    float points[] = {-1, -2, 0, 0, 1, 2, 0};
+    float m[] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    CHECK(!box.Outside(m));
+    CHECK(box.Build(reinterpret_cast<const uint8_t*>(points), sizeof points, 16));
+    CHECK(!box.Outside(m));
+    m[3] = 2.05f;
+    CHECK(!box.Outside(m));  // padded border
+    for (float x : {-3.f, 3.f}) {
+        m[3] = x;
+        CHECK(box.Outside(m));
+    }
+    m[3] = 0;
+    m[7] = -4;
+    CHECK(box.Outside(m));
+    m[7] = NAN;
+    CHECK(!box.Outside(m));
+    points[4] = NAN;
+    CHECK(!box.Build(reinterpret_cast<const uint8_t*>(points), sizeof points, 16));
+
+    Proof proof;
+    proof.tested = 10;
+    proof.Result(false);
+    CHECK(!proof.CanSkip(12));
+    proof.Result(false);
+    CHECK(proof.CanSkip(13));
+    CHECK(!proof.CanSkip(40));
+    proof.pending = true;
+    CHECK(!proof.CanSkip(14));
+    proof.Result(true);
+    proof.Result(false);
+    CHECK(!proof.CanSkip(15));
+}
+
 static void TestWater() {
     using namespace dsr::hle::nvn::water;
     for (int mode : {-1, 0, 1, 2, 3, 4}) {
@@ -2013,6 +2055,7 @@ static void TestWater() {
 
 int main() {
     TestWater();
+    TestReflection();
     struct T { const char* name; void (*fn)(); } tests[] = {
         {"area_background", TestAreaBackground},
         {"movie_source", TestMovieSource},
