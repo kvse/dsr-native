@@ -191,6 +191,8 @@ public:
                                  int /*h*/) {}
     // The game draws its frame at another size from here on (docked or handheld). Render thread, between two lists.
     virtual void SetFrameSize(int /*w*/, int /*h*/) {}
+    // Render thread, while it has nothing to do. True: call again soon (half a millisecond), if still idle.
+    virtual bool Idle() { return false; }
 };
 
 Backend& GetBackend();

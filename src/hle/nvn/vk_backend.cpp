@@ -73,6 +73,9 @@
 #include "hle/nvn/layout.h"
 #include "hle/nvn/hud_layout.h"
 #include "hle/nvn/shader_cache_path.h"
+#include "hle/nvn/gpu_queue_time.h"
+#include "hle/nvn/copy_use.h"
+#include "hle/nvn/split_auto.h"
 #include "hle/nvn/sharp_use.h"
 #include "hle/nvn/water.h"
 #include "hle/nvn/lookup_memo.h"
@@ -642,6 +645,8 @@ struct Image {
     uint64_t serial = 0;      // unique per created image (a background conversion finds its image again)
     uint64_t upload_gen = 0;  // uploads so far (a conversion for an older upload is dropped)
     bool presented = false;   // has been shown as the game's frame (Present): see sharp_hud
+    bool copy_left_out_logged = false;
+    CopyUse copy_use;         // whether the game's copies into it are read (skip_unread_copies)
 };
 
 // A shader translation running on a pipeline compiler thread (GetShader with async_pipelines).
@@ -1241,6 +1246,7 @@ public:
         }
     }
 
+    bool Idle() override { return PollQueueTime(); }
     void SetFrameSize(int w, int h) override {
         if (w != game_w_ || h != game_h_) SetupFrameSize(w, h);
     }
@@ -1829,6 +1835,7 @@ public:
         // A frame shown through its sharp image counts as drawn: after a renderer restart in the middle of play,
         // every draw went into the sharp image from the first frame on and the game's own image was never written
         // (issue #136: a black screen with the game still running, until a menu drew into the frame directly).
+        if (src) NoteRead(*src);
         if (src && !((src->written || SharpActive(*src)) && !IsDepthFormat(src->nvn_format))) src = nullptr;
         // sharp_hud: the frame shown is the sharp image (the HUD drawn into it, or at least the frame enlarged into
         // it), every frame, so the swapchain keeps one size.
@@ -1896,6 +1903,7 @@ public:
         sl.ts_written = sl.ts != VK_NULL_HANDLE;
         sl.draws = drawn_ - slot_draw_mark_;
         slot_draw_mark_ = drawn_;
+        sl.t_unfinished = sl.t_done = 0;
         sl.pending = true;
         sl.submits_queued++;
         sl.seq = ++submit_seq_;
@@ -3353,6 +3361,10 @@ private:
             driver_id = uint32_t(dp.driverID);
             LOGI(kTag, "driver: %.*s, id %u", int(sizeof(dp.driverName)), dp.driverName, driver_id);
         }
+        own_clock_ = driver_id == kPanVkDriverId ||
+                     (!g_system_driver_only &&
+                      dsr::GetRuntime().config.gpu_driver_lib.find("panfrost") != std::string::npos);
+        if (own_clock_) LOGI(kTag, "PanVK: how busy the GPU is comes from our own clock, not from its timestamps");
         // Adreno (OnePlus 6T, Adreno 630, 2026-12-08): skip_hidden cost about 2.5 ms of GPU time a frame (its checks;
         // the depth-only pass took 8-14 ms with them, 2-5 ms without) and left almost nothing out while moving;
         // skip_prepass saved 1-2 ms at most (the colour pass then shades the overdraw the pre-pass rejected). Both are
@@ -5903,12 +5915,17 @@ private:
         }
         const double ms = std::chrono::duration<double, std::milli>(now - split_window_).count();
         if (ms < 5000.0) return;
-        const double busy = split_gpu_ms_ / ms;
+        double busy = split_gpu_ms_ / ms, busy_most = busy;
+        if (own_clock_) {
+            const GpuQueueTime::Result q = split_queue_time_.Take();
+            busy = q.at_least / ms;
+            busy_most = q.at_most / ms;
+        }
         const uint64_t calls = split_submit_calls_.exchange(0), ns = split_submit_ns_.exchange(0);
         const double submit_ms = calls ? ns / 1e6 / double(calls) : 0.0;
         split_gpu_ms_ = 0;
         split_window_ = now;
-        const bool on = split_auto_on_ ? (busy <= 0.90 && submit_ms <= 0.5) : (busy < 0.75 && submit_ms <= 0.5);
+        const bool on = SplitFrames(split_auto_on_, busy, busy_most, submit_ms);
         if (on != split_auto_on_) {
             split_auto_on_ = on;
             if (split_changes_logged_++ < 20)
@@ -5942,6 +5959,42 @@ private:
         load_from_ = load_end_;
         load_busy_ = 0;
         load_at_ = now;
+    }
+    // How long the GPU's queue had work by our own clock (gpu_queue_time.h), logged next to the driver's own GPU time.
+    // Only on drivers whose timestamps cannot be trusted (own_clock_: PanVK). The render thread looks at the oldest unfinished submissions at every pass end and wait,
+    // and every half millisecond while it has nothing to do (Idle).
+    // No other thread may: a fence is not reset while another thread asks for it.
+    bool own_clock_ = false;
+    GpuQueueTime queue_time_, split_queue_time_;  // for the log, for SplitAutoCheck
+    static double QueueClockMs() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    // True if the submission was still running just now.
+    bool LookAtSubmission(Slot& sl) {
+        if (sl.t_done > 0) return false;
+        const bool done = vkGetFenceStatus(device_, sl.fence) == VK_SUCCESS;
+        (done ? sl.t_done : sl.t_unfinished) = QueueClockMs();
+        return !done;
+    }
+    // True while a submission is unfinished.
+    bool PollQueueTime() {
+        if (!own_clock_ || Lost()) return false;
+        for (int k = 1; k <= kSlots; k++) {  // oldest first
+            Slot& sl = slots_[(slot_ + k) % kSlots];
+            if (!sl.pending) continue;
+            if (sl.submits_done.load(std::memory_order_acquire) != sl.submits_queued || LookAtSubmission(sl))
+                return true;
+        }
+        return false;
+    }
+    // The submission has finished; `waited`: the CPU waited for exactly this one until now.
+    void NoteSubmissionDone(Slot& sl, bool waited) {
+        if (!own_clock_ || Lost()) return;
+        if (sl.t_done <= 0) sl.t_done = QueueClockMs();
+        if (waited) sl.t_unfinished = sl.t_done;
+        const GpuQueueTime::Submission done{sl.t_before, sl.t_after, sl.t_unfinished, sl.t_done};
+        queue_time_.Add(done);
+        split_queue_time_.Add(done);
     }
     void CollectGpuTime(Slot& sl) {
         if (!sl.ts || !sl.ts_written) return;
@@ -5992,6 +6045,7 @@ private:
         sl.ts_written = sl.ts != VK_NULL_HANDLE;
         sl.draws = drawn_ - slot_draw_mark_;
         slot_draw_mark_ = drawn_;
+        sl.t_unfinished = sl.t_done = 0;
         sl.pending = true;
         sl.submits_queued++;
         sl.seq = ++submit_seq_;
@@ -6032,7 +6086,9 @@ private:
             si.pSignalSemaphores = &signal;
         }
         const auto ts = std::chrono::steady_clock::now();
+        sl.t_before = QueueClockMs();
         VkResult r = vkQueueSubmit(queue_, 1, &si, sl.fence);
+        sl.t_after = QueueClockMs();
         t_submit_.Add(ts);
         split_submit_ns_.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                        std::chrono::steady_clock::now() - ts).count()), std::memory_order_relaxed);
@@ -6175,7 +6231,9 @@ private:
         if (sl.pending) {
             WaitSubmitted(sl);
             MsTimer wait_timer(wait_ms_);
+            const bool running = own_clock_ && !Lost() && LookAtSubmission(sl);
             WaitSlotFence(sl);
+            NoteSubmissionDone(sl, running);
             DeliverReadbacks(sl);
             CollectGpuTime(sl);
             CollectOcclusion(sl);
@@ -6194,7 +6252,10 @@ private:
     void WaitGpuIdle() {
         Drain();
         MsTimer wait_timer(wait_ms_);
+        PollQueueTime();
         if (!Lost()) NoteLost(vkQueueWaitIdle(queue_), "vkQueueWaitIdle");
+        for (int k = 1; k <= kSlots; k++)  // oldest first
+            if (Slot& sl = slots_[(slot_ + k) % kSlots]; sl.pending) NoteSubmissionDone(sl, false);
         for (Slot& sl : slots_)
             if (sl.pending) {
                 DeliverReadbacks(sl);
@@ -6509,6 +6570,7 @@ private:
     }
 
     void CopyImage(Image& src, const CopyRegion& sr, Image& dst, const CopyRegion& dr, int flags) {
+        NoteRead(src);
         if (IsDepthFormat(src.nvn_format) != IsDepthFormat(dst.nvn_format)) return;
         if (&src != &dst && SharpActive(src) && !SharpActive(dst)) SharpResolveBack(src);  // the copy reads src as drawn
         SharpWritten(&dst);
@@ -6709,6 +6771,7 @@ private:
     void WriteBackSmallTargets() {
         if (small_rts_.empty()) return;
         for (Image* img : small_rts_) {
+            NoteRead(*img);
             const FormatInfo fi = GetFormatInfo(img->nvn_format);
             if (IsDepthFormat(img->nvn_format) || fi.block_w != 1 || fi.block_h != 1 ||
                 VkTexelBytes(img->vk_format) != uint32_t(fi.bytes_per_block) || !img->addr)
@@ -6765,6 +6828,7 @@ private:
             LogOnce("t2b-noimg", "texture-to-buffer copy from a texture never rendered or uploaded: skipped");
             return;
         }
+        NoteRead(*img);
         const FormatInfo fi = GetFormatInfo(img->nvn_format);
         if (IsDepthFormat(img->nvn_format) || fi.block_w != 1 || fi.block_h != 1 ||
             VkTexelBytes(img->vk_format) != uint32_t(fi.bytes_per_block)) {
@@ -6903,6 +6967,7 @@ private:
                     end_rendering_(cb);
             });
             rendering_ = false;
+            PollQueueTime();
             pass_breaks_[line]++;
             ended_key_ = rendering_key_;
             ended_line_ = line;
@@ -7534,6 +7599,41 @@ private:
                h == 0x82aa25701a19c22bull;
     }
     bool no_bloom_ = false;
+    // skip_unread_copies (copy_use.h): the game's plain shrinking copy (FRPG_Fil_Dof_DownSample), one colour target, no
+    // blending. It also makes copies that are read (for the light adaptation): those stay.
+    uint64_t copies_made_ = 0, copies_left_out_ = 0, copies_missed_ = 0;
+    int copy_use_logged_ = 0;
+    void NoteRead(Image& img) {
+        if (!img.copy_use.Read()) return;
+        copies_missed_++;
+        if (copy_use_logged_++ < 20)
+            LOGW(kTag, "skip_unread_copies: %dx%d fmt %d was read after all: an old picture was used once, its copies are "
+                 "made from now on", img.width, img.height, img.nvn_format);
+    }
+    bool LeaveOutCopy(const DrawParams& p) {
+        if (!no_bloom_ || !dsr::GetRuntime().config.skip_unread_copies || !st_.program[1] ||
+            st_.program[1]->hash != 0x8801d1d8f9f8273bull || p.count != 4 || p.instances != 1 ||
+            st_.color.blend_enable || (st_.channel.mask & 0xF) != 0xF || st_.depth.depth_write)
+            return false;
+        Image* target = nullptr;
+        for (int i = 0; i < st_.num_rt && size_t(i) < st_.rts.size(); i++) {
+            const TexRef& t = st_.rts[size_t(i)];
+            Image* img = GetImage(t, false);
+            if (!img) continue;
+            if (target || t.level || t.layer || IsDepthFormat(img->nvn_format)) return false;
+            target = img;
+        }
+        if (!target) return false;
+        if (!target->copy_use.Copy()) {
+            copies_made_++;
+            return false;
+        }
+        if (copies_left_out_++ == 0 || (!target->copy_left_out_logged && copy_use_logged_++ < 20))
+            LOGI(kTag, "skip_unread_copies: the copy into %dx%d fmt %d is not made (the last %u were never read)",
+                 target->width, target->height, target->nvn_format, CopyUse::kLearn);
+        target->copy_left_out_logged = true;
+        return true;
+    }
     uint64_t bloom_skipped_ = 0;
     // A colour target the game would have drawn into, cleared to transparent black instead (a pending clear done at
     // the next pass boundary: no pass of its own).
@@ -7927,6 +8027,7 @@ private:
 
     // A draw is about to sample the image: made readable (which ends the open pass) unless it already is.
     void PrepareSampled(Image& img, int stage, const Image* depth) {
+        NoteRead(img);
         if (stage == 0 && img.frag_only_sync && img.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
             !img.clear_pending) {  // mali_barriers: released to fragment shaders only
             EndRendering();
@@ -8029,6 +8130,7 @@ private:
             if (bloom_skipped_++ == 0) LOGI(kTag, "lighter post-processing: bloom passes not drawn");
             return;
         }
+        if (LeaveOutCopy(p)) return;
         const bool async_xlate = dsr::GetRuntime().config.async_pipelines;
         Shader* vs = GetShader(*st_.program[0], vopt, async_xlate);
         // No pixel program: a depth-only pass (shadow maps, depth prepass). Draw with the vertex stage only.
@@ -11145,6 +11247,10 @@ private:
              gpu_busy_ms_, list_counter_ > stat_lists_ ? gpu_busy_ms_ / double(list_counter_ - stat_lists_) : 0.0,
              (unsigned long long)prehash_used_, (unsigned long long)(prehash_used_ + prehash_inline_),
              fence_retries_ ? ("; GPU fence waits repeated: " + std::to_string(fence_retries_)).c_str() : "");
+        if (const GpuQueueTime::Result q = queue_time_.Take(); q.count)
+            LOGI(kTag, "GPU queue by our own clock (last 10 s): had work for %.0f to %.0f ms; %llu submissions, %.1f ms "
+                 "each from submit to seen done; the driver's timestamps say %.0f ms",
+                 q.at_least, q.at_most, (unsigned long long)q.count, q.latency, gpu_busy_ms_);
         fence_retries_ = 0;
         gpu_busy_ms_ = 0;
         stat_lists_ = list_counter_;
@@ -11333,6 +11439,12 @@ private:
                  "written: %llu", (unsigned long long)rt_writebacks_, (unsigned long long)stale_writebacks_,
                  (unsigned long long)reports_done_);
             rt_writebacks_ = reports_done_ = stale_writebacks_ = 0;
+        }
+        if (copies_made_ || copies_left_out_ || copies_missed_) {
+            LOGI(kTag, "copies of the picture (last 10 s, skip_unread_copies %d): %llu made, %llu left out, %llu read after "
+                 "all", int(dsr::GetRuntime().config.skip_unread_copies), (unsigned long long)copies_made_,
+                 (unsigned long long)copies_left_out_, (unsigned long long)copies_missed_);
+            copies_made_ = copies_left_out_ = copies_missed_ = 0;
         }
         if (exposure_seen_ || exposure_bad_) {
             const float setting = dsr::GetRuntime().config.exposure;
@@ -13685,6 +13797,8 @@ private:
         uint32_t marker = 0;                        // the value its last submission writes to progress_buf_ (recorder)
         bool partial = false;                       // a list's earlier part (split_submit): GPU time counted with the rest
         uint64_t seq = 0;                           // submit_seq_ of its last submission
+        double t_before = 0, t_after = 0;           // around its vkQueueSubmit (recorder; read once submits_done is up)
+        double t_unfinished = 0, t_done = 0;        // last seen unfinished, first seen done (render thread; 0: not yet)
         std::atomic<uint64_t> submits_done{0};      // recorder, after vkQueueSubmit
         size_t extra_used = 0;
         VkBuffer stream = VK_NULL_HANDLE;
@@ -13757,6 +13871,7 @@ public:
     void RequestCapture(int delay_s) override { cur_.load(std::memory_order_acquire)->RequestCapture(delay_s); }
     void MarkTextureDirty(uint64_t addr) override { cur_.load(std::memory_order_acquire)->MarkTextureDirty(addr); }
     void SetFrameSize(int w, int h) override { Current()->SetFrameSize(w, h); }
+    bool Idle() override { return cur_.load(std::memory_order_relaxed)->Idle(); }  // no recovery here: between two tasks
     void SetTextureFrame(uint64_t addr, std::shared_ptr<const std::vector<uint8_t>> rgba, int w, int h) override {
         cur_.load(std::memory_order_acquire)->SetTextureFrame(addr, std::move(rgba), w, h);
     }

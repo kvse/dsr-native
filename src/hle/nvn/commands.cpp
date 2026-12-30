@@ -781,7 +781,14 @@ private:
             std::function<void()> task;
             {
                 std::unique_lock<std::mutex> lk(m_);
-                cv_.wait(lk, [&] { return !tasks_.empty(); });
+                while (tasks_.empty()) {
+                    lk.unlock();
+                    const bool again = GetBackend().Idle();
+                    lk.lock();
+                    const auto ready = [&] { return !tasks_.empty(); };
+                    if (again) cv_.wait_for(lk, std::chrono::microseconds(500), ready);
+                    else cv_.wait(lk, ready);
+                }
                 task = std::move(tasks_.front());
                 tasks_.pop_front();
             }

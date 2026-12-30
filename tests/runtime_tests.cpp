@@ -2242,6 +2242,8 @@ int RunDrawLookupTests();  // draw_lookup_tests.cpp
 int RunShaderCachePathTests();  // shader_cache_path_tests.cpp
 int RunTouchFaceTests();  // touch_face_tests.cpp
 int RunPassMethodTests();  // pass_method_tests.cpp
+int RunGpuQueueTimeTests();  // gpu_queue_time_tests.cpp
+int RunCopyUseTests();  // copy_use_tests.cpp
 
 int main() {
     TestWater();
@@ -2319,6 +2321,16 @@ int main() {
         const int failed = RunPassMethodTests();
         g_failures += failed;
         printf("%-20s %s\n", "pass_method", failed ? "FAILED" : "ok");
+    }
+    {
+        const int failed = RunGpuQueueTimeTests();
+        g_failures += failed;
+        printf("%-20s %s\n", "gpu_queue_time", failed ? "FAILED" : "ok");
+    }
+    {
+        const int failed = RunCopyUseTests();
+        g_failures += failed;
+        printf("%-20s %s\n", "copy_use", failed ? "FAILED" : "ok");
     }
 #if !defined(__aarch64__)
     printf("%-20s skipped (not arm64)\n", "abi_arm64");
