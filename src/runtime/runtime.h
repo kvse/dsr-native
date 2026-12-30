@@ -58,6 +58,9 @@ struct RuntimeConfig {
     bool mailbox_pacing = true;
     bool mailbox_smoothing = true;  // Test branch: 0 restores Phase 2 corrections with the same timing logs.
     bool mailbox_predictive = true;  // 0 restores 049c1ee pacing with the same replacement traces.
+    // mailbox_fallback = 1 (settings.txt, default): FIFO while mailbox loses many frames to a full GPU
+    // (hle/nvn/mailbox_fallback.h). 0 = always mailbox.
+    bool mailbox_fallback = true;
     // split_submit: a frame's command list goes to the GPU in up to three parts, at render pass ends, so the GPU starts
     // drawing while the rest is still being translated (vk_backend.cpp, MaybeSplitSubmit); 0 = one submission,
     // 1 = always, 2 = automatic (default): only while the GPU waits for the CPU and submissions are cheap.

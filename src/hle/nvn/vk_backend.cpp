@@ -57,6 +57,7 @@
 #include "hle/nvn/draw_bindings.h"
 #include "hle/nvn/pass_method.h"
 #include "hle/nvn/mailbox_feedback.h"
+#include "hle/nvn/mailbox_fallback.h"
 #include "hle/nvn/geometry_spill.h"
 #include "hle/nvn/pvr_tuning.h"
 #include "hle/nvn/upscaler.h"
@@ -1850,7 +1851,9 @@ public:
             frame_h_ = src->height;
             if (swapchain_) swapchain_dirty_ = true;
         }
-        if (swapchain_ && WantFifoHold() != fifo_switched_) swapchain_dirty_ = true;  // the 30 cap was set or lifted
+        CheckMailboxFallback();
+        // The 30 cap was set or lifted, or mailbox loses too many frames (or may be used again).
+        if (swapchain_ && WantFifoInstead() != fifo_switched_) swapchain_dirty_ = true;
         // No swapchain yet and no game frame to show: wait for one, so the first swapchain already has its size
         // (made at the window's size first, it was remade a frame later; issue #153).
         if (!swapchain_ && !src && frame_w_ == 0 &&
@@ -2652,8 +2655,10 @@ private:
             const uint64_t t = past_[k].actualPresentTime;
             if (!t) continue;
             // Frames presented but never reported shown: replaced by a newer one before the screen took them.
-            if (last_fed_id_ && past_[k].presentID > last_fed_id_ + 1)
+            if (last_fed_id_ && past_[k].presentID > last_fed_id_ + 1) {
                 shown_missing_ += past_[k].presentID - last_fed_id_ - 1;
+                lost_total_ += past_[k].presentID - last_fed_id_ - 1;
+            }
             if (past_[k].presentID > last_fed_id_) {
                 // Proxy for presentation latency, not an input timestamp. Skip stale records and pauses.
                 const auto& rec = frame_recs_[past_[k].presentID % kFrameRecs];
@@ -2673,6 +2678,7 @@ private:
                 last_fed_late_ = slot > 0;
                 last_fed_id_ = past_[k].presentID;
                 last_fed_ns_ = t;
+                shown_total_++;
                 PinLearn(past_[k]);
                 FeedDisplayMargin(past_[k], vp, early, prev);
                 ExplainFrame(past_[k], prev, vp, early);
@@ -3911,8 +3917,31 @@ private:
         return dsr::GetRuntime().config.present_mode == "mailbox" && HoldWanted() &&
                (display_timing_ || g_vsync.Get(&vs, &vp));
     }
+    // mailbox_fallback.h: FIFO while the GPU is full and mailbox loses many frames. Known only with display timing.
+    MailboxFallback fallback_;                          // render thread
+    std::atomic<uint64_t> shown_total_{0}, lost_total_{0};  // recorder: frames shown and never shown, never reset
+    double gpu_load_ = 0;                               // the last full second (NoteGpuLoad; render thread)
+    void CheckMailboxFallback() {
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        int64_t vs = 0, vp = 0;
+        if (!swapchain_) return;
+        if (!c.mailbox_fallback || c.present_mode != "mailbox" || !display_timing_ || c.unlocked_fps || HoldWanted()) {
+            fallback_.Reset();
+            return;
+        }
+        // One frame per refresh only. Another rate for a while (a video, the automatic frame rate) changes nothing:
+        // each change remakes the swapchain.
+        if (!g_vsync.Get(&vs, &vp) || std::abs(vp / 1e6 * dsr::FrameRateNow() - 1000.0) > 30.0) return;
+        if (!fallback_.Frame(SteadyNs(), shown_total_, lost_total_, gpu_load_)) return;
+        LOGI(kTag, fallback_.fifo() ? "mailbox_fallback: many frames were never shown and the GPU is full (%.0f%%): fifo for now"
+                                    : "mailbox_fallback: the GPU has room again (%.0f%%): back to mailbox",
+             gpu_load_ * 100.0);
+    }
+    bool WantFifoInstead() const {
+        return WantFifoHold() || (fallback_.fifo() && dsr::GetRuntime().config.present_mode == "mailbox");
+    }
     bool sc_fifo_ = false, sc_mailbox_ = false;  // the swapchain's present mode
-    bool fifo_switched_ = false;                 // made FIFO instead of mailbox (WantFifoHold when it was made)
+    bool fifo_switched_ = false;                 // made FIFO instead of mailbox (WantFifoInstead when it was made)
     std::atomic<bool> fifo_hold_{false};         // frames are held (FIFO and HoldWanted), see UpdatePacingMode
     // Once per frame (render thread): what the swapchain and the frame rate cap make of the pacing.
     void UpdatePacingMode() {
@@ -3932,7 +3961,7 @@ private:
         const std::string& want = dsr::GetRuntime().config.present_mode;
         VkPresentModeKHR m = VK_PRESENT_MODE_FIFO_KHR;
         if (want == "mailbox") {
-            if (!WantFifoHold()) m = VK_PRESENT_MODE_MAILBOX_KHR;
+            if (!WantFifoInstead()) m = VK_PRESENT_MODE_MAILBOX_KHR;
         } else if (want == "immediate") m = VK_PRESENT_MODE_IMMEDIATE_KHR;
         else if (want == "fifo_relaxed") m = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
         else if (want != "fifo") LOGW(kTag, "present_mode '%s' not recognised: using fifo", want.c_str());
@@ -4081,10 +4110,11 @@ private:
         swapchain_dirty_ = false;
         sc_fifo_ = ci.presentMode == VK_PRESENT_MODE_FIFO_KHR;
         sc_mailbox_ = ci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR;
-        const bool switched = sc_fifo_ && WantFifoHold();
+        const bool switched = sc_fifo_ && WantFifoInstead();
         if (switched != fifo_switched_) {
             fifo_switched_ = switched;
-            if (switched) LOGI(kTag, "present mode: fifo while the frame rate is capped at 30 (mailbox otherwise)");
+            if (switched && !WantFifoHold()) LOGI(kTag, "present mode: fifo until the GPU has room for mailbox");
+            else if (switched) LOGI(kTag, "present mode: fifo while the frame rate is capped at 30 (mailbox otherwise)");
             else LOGI(kTag, "present mode: %s", dsr::GetRuntime().config.present_mode.c_str());
         }
         // Synced pacing (display timing, the limiter on the refresh grid) for mailbox, and for FIFO at a 30 cap
@@ -5938,7 +5968,8 @@ private:
             load_end_ = end;
         }
         if (now - load_at_ < std::chrono::seconds(1) || load_end_ <= load_from_) return;
-        dsr::platform::SetGpuLoad(float(double(load_busy_) / double(load_end_ - load_from_)));
+        gpu_load_ = double(load_busy_) / double(load_end_ - load_from_);
+        dsr::platform::SetGpuLoad(float(gpu_load_));
         load_from_ = load_end_;
         load_busy_ = 0;
         load_at_ = now;
