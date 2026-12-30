@@ -30,7 +30,7 @@ import java.util.Locale;
 public final class FpsCounter {
     private FpsCounter() {}
 
-    /** settings.txt fps_counter: 0 off, 1 simple (the label), 2 detailed (the label, GPU load, heat and a frame-time graph). */
+    /** settings.txt fps_counter: 0 off, 1 simple (the label), 2 detailed (the label, temperatures, GPU load and a frame-time graph). */
     static int mode(String v) {
         if ("2".equals(v)) return 2;
         return "1".equals(v) ? 1 : 0;
@@ -60,6 +60,7 @@ public final class FpsCounter {
             if (sStats != null) showStats(now);
             sLastFrames = frames;
             sLastNs = now;
+            fitGraph();
             sHandler.postDelayed(this, 500);
         }
     };
@@ -69,28 +70,49 @@ public final class FpsCounter {
     private static TextView sTemp;
     private static final int GAP_DP = 4, TOP_DP = 4;
 
-    // The detailed counter's second line: battery temperature (sTemp, laid over its left end) · GPU load · heat.
+    // The detailed counter's second line: battery temperature (sTemp, laid over its left end) · CPU and GPU
+    // temperatures · GPU load; heat instead of the two where the phone closes its sensors to apps.
     private static TextView sStats;
     private static float sHeat = Float.NaN;
-    private static long sHeatAskedNs, sHeatNs;
+    private static long sSlowAskedNs, sHeatNs;
+    private static volatile int sCpuTenths, sGpuTenths;  // 0 = not known
+    // Reading the sensors' files can take a while on some phones: not on the UI thread.
+    private static final java.util.concurrent.ExecutorService sReader =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "dsr-temps");
+                t.setDaemon(true);
+                return t;
+            });
 
     /**
-     * GPU load and heat. Heat is Android's thermal headroom: how far the phone's skin sensor is on the last 30 °C
-     * before severe slow-downs (100% = there, 1% = 0.3 °C); Android gives no degrees to apps. Android 11 and up, and
-     * only where the phone reports it.
+     * Heat is Android's thermal headroom: how far the phone's skin sensor is on the last 30 °C before severe
+     * slow-downs (100% = there, 1% = 0.3 °C); Android itself gives no degrees to apps. Android 11 and up, and only
+     * where the phone reports it.
      */
     private static void showStats(long now) {
-        if (Build.VERSION.SDK_INT >= 30 && now - sHeatAskedNs >= 2_000_000_000L) {  // asked more often it answers NaN
-            sHeatAskedNs = now;
-            try {
-                PowerManager pm = (PowerManager) sStats.getContext().getSystemService(android.content.Context.POWER_SERVICE);
-                float h = pm == null ? Float.NaN : pm.getThermalHeadroom(0);
-                if (!Float.isNaN(h) && !Float.isInfinite(h) && h >= 0) {
-                    sHeat = h;
-                    sHeatNs = now;
+        if (now - sSlowAskedNs >= 2_000_000_000L) {  // the headroom answers NaN when asked more often
+            sSlowAskedNs = now;
+            sReader.execute(() -> {
+                int[] v = {0, 0};
+                try {
+                    SettingsMenu.nativeChipTemps(v);
+                } catch (Throwable ignored) {
+                    // not known
                 }
-            } catch (Throwable ignored) {
-                // not on this phone
+                sCpuTenths = v[0];
+                sGpuTenths = v[1];
+            });
+            if (Build.VERSION.SDK_INT >= 30) {
+                try {
+                    PowerManager pm = (PowerManager) sStats.getContext().getSystemService(android.content.Context.POWER_SERVICE);
+                    float h = pm == null ? Float.NaN : pm.getThermalHeadroom(0);
+                    if (!Float.isNaN(h) && !Float.isInfinite(h) && h >= 0) {
+                        sHeat = h;
+                        sHeatNs = now;
+                    }
+                } catch (Throwable ignored) {
+                    // not on this phone
+                }
             }
         }
         int gpu = -1;
@@ -100,9 +122,23 @@ public final class FpsCounter {
             // shown as unknown
         }
         final boolean heat = sHeatNs != 0 && now - sHeatNs < 20_000_000_000L && !Float.isNaN(sHeat);
-        String s = (sTemp != null ? "· " : "") + (gpu < 0 ? "GPU —" : "GPU " + gpu + "%");
-        if (heat) s += String.format(Locale.ROOT, " · Heat %.0f%%", sHeat * 100);
-        sStats.setText(s);
+        sStats.setText((sTemp != null ? "· " : "")
+                + statsLabel(sCpuTenths, sGpuTenths, gpu, heat ? sHeat : Float.NaN, sFahrenheit));
+    }
+
+    /** The second line without the battery. Tenths of °C, 0 = not known; load in percent, -1 = not known. */
+    static String statsLabel(int cpuTenths, int gpuTenths, int gpuLoad, float heat, boolean fahrenheit) {
+        String s = cpuTenths > 0 ? "CPU " + degrees(cpuTenths, fahrenheit) + " · " : "";
+        s += "GPU " + (gpuTenths > 0 ? degrees(gpuTenths, fahrenheit) + " " : "") + (gpuLoad < 0 ? "—" : gpuLoad + "%");
+        if (cpuTenths <= 0 && gpuTenths <= 0 && !Float.isNaN(heat))
+            s += String.format(Locale.ROOT, " · Heat %.0f%%", heat * 100);
+        return s;
+    }
+
+    /** Whole degrees: these change by several from one reading to the next. */
+    private static String degrees(int tenths, boolean fahrenheit) {
+        final double c = tenths / 10.0;
+        return String.format(Locale.ROOT, "%.0f %s", fahrenheit ? c * 9 / 5 + 32 : c, fahrenheit ? "°F" : "°C");
     }
 
     private static final Runnable sTempTick = new Runnable() {
@@ -123,7 +159,8 @@ public final class FpsCounter {
         } catch (Exception ignored) {
             // shown as unknown
         }
-        sTemp.setText(tempLabel(tenths, sFahrenheit));
+        // Next to the CPU and GPU ones it says which it is.
+        sTemp.setText((sStats != null ? "Bat " : "") + tempLabel(tenths, sFahrenheit));
     }
 
     /** `tenths`: tenths of a degree Celsius, as Android reports them (MIN_VALUE = not known). */
@@ -163,6 +200,7 @@ public final class FpsCounter {
         t.setOnClickListener(v -> {
             sFahrenheit = !sFahrenheit;
             showTemp();
+            if (sStats != null) showStats(SystemClock.elapsedRealtimeNanos());
             SettingsMenu.writeSetting("battery_temp_unit", sFahrenheit ? "f" : "c");
         });
         WindowManager.LayoutParams lp = params(decor, dp);
@@ -209,6 +247,7 @@ public final class FpsCounter {
                 sStats.setLayoutParams(sp);
             }
             sideways(sStats, tw > 0 ? 0 : 8, 8, dp);
+            if (sLastNs != 0) fitGraph();  // before that the lines are not filled in
         }
         if (sTemp != null) sideways(sTemp, 8, sStats != null ? 4 : 8, dp);  // before the "·" of the box's line
         if (sTemp != null) sTemp.setBackground(sGraph != null ? null : background(dp));
@@ -223,6 +262,24 @@ public final class FpsCounter {
         }
         move(activity, sRoot, fx, top);
         move(activity, sTemp, tx, ty);
+    }
+
+    /**
+     * The graph, and so the detailed box, is as wide as the longer of the two lines. It grows at once but only shrinks
+     * for a clear difference: numbers gaining and losing a digit would make the box twitch.
+     */
+    private static void fitGraph() {
+        if (sGraph == null || sStats == null) return;
+        final int want = Math.max(lineWidth(sView), lineWidth(sStats) + (sTemp == null ? 0 : sTemp.getWidth()));
+        final ViewGroup.LayoutParams lp = sGraph.getLayoutParams();
+        final float slack = 16 * sGraph.getResources().getDisplayMetrics().density;
+        if (want <= lp.width && want >= lp.width - slack) return;
+        lp.width = want;
+        sGraph.setLayoutParams(lp);
+    }
+
+    private static int lineWidth(TextView t) {
+        return (int) Math.ceil(t.getPaint().measureText(t.getText().toString())) + t.getPaddingLeft() + t.getPaddingRight();
     }
 
     private static void sideways(View v, int leftDp, int rightDp, float dp) {
@@ -301,6 +358,7 @@ public final class FpsCounter {
             if (mode != sWanted || mode == 0) remove(activity);
             sWanted = mode;
             if (mode > 0) add(activity, 0);
+            if (sTemp != null) showTemp();
             place(activity);
         });
     }
@@ -334,7 +392,7 @@ public final class FpsCounter {
             stats.setPadding(Math.round(8 * dp), stats.getPaddingTop(), stats.getPaddingRight(), stats.getPaddingBottom());
             box.addView(stats, new android.widget.LinearLayout.LayoutParams(line));
             graph = new Graph(activity, dp);
-            box.addView(graph, new android.widget.LinearLayout.LayoutParams(Math.round(248 * dp), Math.round(56 * dp)));
+            box.addView(graph, new android.widget.LinearLayout.LayoutParams(Math.round(180 * dp), Math.round(56 * dp)));
             root = box;
         } else {
             t.setBackground(bg);
