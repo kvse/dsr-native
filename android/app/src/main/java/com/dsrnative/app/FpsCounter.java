@@ -1,9 +1,12 @@
 package com.dsrnative.app;
 
 import android.app.Activity;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -18,7 +21,8 @@ import java.util.Locale;
 /**
  * The FPS counter (settings menu, fps_counter): a small label at the top centre of the screen, in its own
  * transparent window that Android's compositor puts over the game. It counts the frames the game presents (native
- * code) and updates twice a second, so the game's rendering does no extra work for it.
+ * code) and updates twice a second, so the game's rendering does no extra work for it. The battery temperature
+ * (battery_temp) is a second label next to it, or alone: a tap on it switches between °C and °F.
  */
 public final class FpsCounter {
     private FpsCounter() {}
@@ -56,6 +60,165 @@ public final class FpsCounter {
         }
     };
 
+    // The battery temperature, in a window of its own: only the reading takes touches, the FPS counter lets them through.
+    private static boolean sBattery, sFahrenheit;
+    private static TextView sTemp;
+    private static final int GAP_DP = 4, TOP_DP = 4;
+
+    private static final Runnable sTempTick = new Runnable() {
+        @Override
+        public void run() {
+            if (sTemp == null) return;
+            showTemp();
+            sHandler.postDelayed(this, 5000);  // Android itself updates it every few seconds at most
+        }
+    };
+
+    private static void showTemp() {
+        int tenths = Integer.MIN_VALUE;
+        try {
+            // The last battery broadcast, kept by Android: no receiver stays registered and no permission is needed.
+            Intent b = sTemp.getContext().registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (b != null) tenths = b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE);
+        } catch (Exception ignored) {
+            // shown as unknown
+        }
+        sTemp.setText(tempLabel(tenths, sFahrenheit));
+    }
+
+    /** `tenths`: tenths of a degree Celsius, as Android reports them (MIN_VALUE = not known). */
+    static String tempLabel(int tenths, boolean fahrenheit) {
+        final String unit = fahrenheit ? "°F" : "°C";
+        if (tenths == Integer.MIN_VALUE) return "— " + unit;
+        final double c = tenths / 10.0;
+        return String.format(Locale.ROOT, "%.1f %s", fahrenheit ? c * 9 / 5 + 32 : c, unit);
+    }
+
+    /** Shows or removes the battery temperature. `unit` is settings.txt battery_temp_unit: "f", else Celsius. */
+    public static void applyBattery(final Activity activity, final boolean on, final String unit) {
+        activity.runOnUiThread(() -> {
+            sBattery = on;
+            sFahrenheit = "f".equalsIgnoreCase(unit);
+            if (!on) {
+                removeTemp(activity);
+                place(activity);
+            } else if (sTemp != null) {
+                showTemp();
+            } else {
+                addTemp(activity, 0);
+            }
+        });
+    }
+
+    private static void addTemp(final Activity activity, final int attempt) {
+        if (sTemp != null || !sBattery) return;
+        final View decor = activity.getWindow().getDecorView();
+        if (decor.getWindowToken() == null) {
+            if (attempt < 50) sHandler.postDelayed(() -> addTemp(activity, attempt + 1), 100);
+            return;
+        }
+        final float dp = activity.getResources().getDisplayMetrics().density;
+        TextView t = label(activity, dp);
+        t.setBackground(background(dp));
+        t.setOnClickListener(v -> {
+            sFahrenheit = !sFahrenheit;
+            showTemp();
+            SettingsMenu.writeSetting("battery_temp_unit", sFahrenheit ? "f" : "c");
+        });
+        WindowManager.LayoutParams lp = params(decor, dp);
+        lp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        try {
+            activity.getWindowManager().addView(t, lp);
+            sTemp = t;
+            t.addOnLayoutChangeListener((v, l, tp, r, b, ol, ot, or, ob) -> {
+                if (r - l != or - ol || b - tp != ob - ot) v.post(() -> place(activity));
+            });
+            sHandler.removeCallbacks(sTempTick);
+            sTempTick.run();
+        } catch (Exception e) {
+            android.util.Log.w("DSRNative", "battery temperature: could not add the overlay", e);
+        }
+    }
+
+    private static void removeTemp(Activity activity) {
+        sHandler.removeCallbacks(sTempTick);
+        if (sTemp == null) return;
+        try {
+            activity.getWindowManager().removeViewImmediate(sTemp);
+        } catch (Exception ignored) {
+            // the window is already gone
+        }
+        sTemp = null;
+    }
+
+    /**
+     * Where the two labels go: side by side in the middle with the simple counter, the temperature under the graph of
+     * the detailed one (its line is long), each alone at the top centre without the other.
+     */
+    private static void place(Activity activity) {
+        final float dp = activity.getResources().getDisplayMetrics().density;
+        final int gap = Math.round(GAP_DP * dp), top = Math.round(TOP_DP * dp);
+        final int fw = sRoot == null ? 0 : sRoot.getWidth(), tw = sTemp == null ? 0 : sTemp.getWidth();
+        int fx = 0, tx = 0, ty = top;
+        if (fw > 0 && tw > 0) {
+            if (sGraph != null) {
+                ty = top + sRoot.getHeight() + gap;
+            } else {
+                fx = -(tw + gap) / 2;
+                tx = (fw + gap) / 2;
+            }
+        }
+        move(activity, sRoot, fx, top);
+        move(activity, sTemp, tx, ty);
+    }
+
+    private static void move(Activity activity, View v, int x, int y) {
+        if (v == null || !(v.getLayoutParams() instanceof WindowManager.LayoutParams)) return;
+        WindowManager.LayoutParams lp = (WindowManager.LayoutParams) v.getLayoutParams();
+        if (lp.x == x && lp.y == y) return;
+        lp.x = x;
+        lp.y = y;
+        try {
+            activity.getWindowManager().updateViewLayout(v, lp);
+        } catch (Exception ignored) {
+            // the window is already gone
+        }
+    }
+
+    private static TextView label(Activity activity, float dp) {
+        TextView t = new TextView(activity);
+        t.setTextSize(12);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setTextColor(0xFFF2E3B6);
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(Math.round(8 * dp), Math.round(2 * dp), Math.round(8 * dp), Math.round(2 * dp));
+        return t;
+    }
+
+    private static GradientDrawable background(float dp) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0x99000000);
+        bg.setCornerRadius(6 * dp);
+        return bg;
+    }
+
+    /** A window over the game that takes neither keys nor touches, at the top centre. */
+    private static WindowManager.LayoutParams params(View decor, float dp) {
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT);
+        lp.token = decor.getWindowToken();
+        // Top centre, between the on-screen - and + buttons (and clear of the game's HUD).
+        lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        lp.y = Math.round(TOP_DP * dp);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        return lp;
+    }
+
     private static final Runnable sGraphTick = new Runnable() {
         @Override
         public void run() {
@@ -71,6 +234,7 @@ public final class FpsCounter {
             if (mode != sWanted || mode == 0) remove(activity);
             sWanted = mode;
             if (mode > 0) add(activity, 0);
+            place(activity);
         });
     }
 
@@ -82,16 +246,9 @@ public final class FpsCounter {
             return;
         }
         final float dp = activity.getResources().getDisplayMetrics().density;
-        TextView t = new TextView(activity);
+        TextView t = label(activity, dp);
         t.setText("— FPS");
-        t.setTextSize(12);
-        t.setTypeface(Typeface.DEFAULT_BOLD);
-        t.setTextColor(0xFFF2E3B6);
-        t.setGravity(Gravity.CENTER);
-        t.setPadding(Math.round(8 * dp), Math.round(2 * dp), Math.round(8 * dp), Math.round(2 * dp));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0x99000000);
-        bg.setCornerRadius(6 * dp);
+        GradientDrawable bg = background(dp);
         View root = t;
         Graph graph = null;
         if (sWanted == 2) {
@@ -107,23 +264,16 @@ public final class FpsCounter {
         } else {
             t.setBackground(bg);
         }
-        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                PixelFormat.TRANSLUCENT);
-        lp.token = decor.getWindowToken();
-        // Top centre, between the on-screen - and + buttons (and clear of the game's HUD).
-        lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        lp.y = Math.round(4 * dp);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
-            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        WindowManager.LayoutParams lp = params(decor, dp);
         try {
             activity.getWindowManager().addView(root, lp);
             sRoot = root;
             sView = t;
             sGraph = graph;
+            // Its size changes with the numbers: the temperature follows.
+            root.addOnLayoutChangeListener((v, l, tp, r, b, ol, ot, or, ob) -> {
+                if (sTemp != null && (r - l != or - ol || b - tp != ob - ot)) v.post(() -> place(activity));
+            });
             sLastNs = 0;
             sHandler.removeCallbacks(sTick);
             sHandler.post(sTick);
@@ -136,6 +286,7 @@ public final class FpsCounter {
 
     /** The activity is going away (the game keeps running): the next activity's configure() adds the counter again. */
     static void activityDestroyed(Activity activity) {
+        removeTemp(activity);
         sHandler.removeCallbacks(sTick);
         sHandler.removeCallbacks(sGraphTick);
         if (sRoot != null) {

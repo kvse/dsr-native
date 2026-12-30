@@ -290,6 +290,21 @@ final class Strings {
                 "상세: 프레임 시간 그래프를 표시합니다. 튀는 부분이 끊김입니다.",
                 "详细：显示帧时间图表。尖峰就是卡顿。",
                 "詳細：顯示畫格時間圖表。尖峰就是卡頓。");
+        put("battemp_t", "Battery temperature", "Température de la batterie", "Akkutemperatur",
+                "Temperatura della batteria", "Temperatura de la batería", "Temperatura da bateria",
+                "Температура батареи", "バッテリー温度", "배터리 온도", "电池温度", "電池溫度");
+        put("battemp_n",
+                "Shows the battery's temperature at the top of the screen. Tap it in game to switch between °C and °F. The CPU and GPU can be hotter.",
+                "Affiche la température de la batterie en haut de l'écran. Touchez-la en jeu pour passer de °C à °F. Le CPU et le GPU peuvent être plus chauds.",
+                "Zeigt die Akkutemperatur oben am Bildschirm. Im Spiel antippen, um zwischen °C und °F zu wechseln. CPU und GPU können heißer sein.",
+                "Mostra la temperatura della batteria in alto sullo schermo. Toccala in gioco per passare da °C a °F. CPU e GPU possono essere più calde.",
+                "Muestra la temperatura de la batería en la parte superior. Tócala en el juego para cambiar entre °C y °F. La CPU y la GPU pueden estar más calientes.",
+                "Mostra a temperatura da bateria no topo da tela. Toque nela durante o jogo para alternar entre °C e °F. A CPU e a GPU podem estar mais quentes.",
+                "Показывает температуру батареи вверху экрана. Нажмите на неё в игре, чтобы переключить °C и °F. Процессор и видеочип могут быть горячее.",
+                "画面上部にバッテリーの温度を表示します。ゲーム中にタップすると °C と °F が切り替わります。CPU や GPU はもっと熱い場合があります。",
+                "화면 위쪽에 배터리 온도를 표시합니다. 게임 중에 누르면 °C와 °F가 바뀝니다. CPU와 GPU는 더 뜨거울 수 있습니다.",
+                "在屏幕顶部显示电池温度。游戏中点按它可切换 °C 和 °F。CPU 和 GPU 可能更热。",
+                "在螢幕頂端顯示電池溫度。遊戲中點按它可切換 °C 和 °F。CPU 和 GPU 可能更熱。");
         put("pacing_t", "Frame pacing");
         put("pacing_n",
                 "Synced times frames to your screen. Classic is the simpler v0.5.0 limiter.");
