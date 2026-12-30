@@ -71,6 +71,7 @@ public final class SettingsMenu {
     /** Frames shown on screen so far (the FPS counter). */
     static native long nativeFrames();
     static native int nativeGpuLoad();  // percent, -1 = not known
+    static native void nativeChipTemps(int[] out);  // {CPU, GPU}, tenths of a degree Celsius, 0 = not known
     static native int nativeFrameGraph(int series, float[] out);  // 0: game frames, 1: on screen (ms, oldest first)
 
     /** 1: the GPU samples BC textures itself, 0: it does not (converted on the CPU), -1: not known yet. */

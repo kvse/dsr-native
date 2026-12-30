@@ -46,6 +46,7 @@
 
 #include "common/crash.h"
 #include "common/log.h"
+#include "common/chip_temps.h"
 #include "common/platform.h"
 #include "common/profiler.h"
 #include "hle/input.h"
@@ -1693,6 +1694,16 @@ jint JNICALL MenuGpuLoad(JNIEnv*, jclass) {
     const float v = dsr::platform::GpuLoad();
     return v < 0 ? -1 : jint(v * 100.0f + 0.5f);
 }
+// FPS counter, detailed: {hottest CPU, hottest GPU sensor} in tenths of a degree Celsius, 0 = not known. Reads files:
+// called on one background thread.
+void JNICALL MenuChipTemps(JNIEnv* env, jclass, jintArray out) {
+    static dsr::platform::ChipTemps temps;
+    if (!out || env->GetArrayLength(out) < 2) return;
+    float cpu = 0, gpu = 0;
+    temps.Read(&cpu, &gpu);
+    const jint v[2] = {jint(cpu * 10 + 0.5f), jint(gpu * 10 + 0.5f)};
+    env->SetIntArrayRegion(out, 0, 2, v);
+}
 // FPS counter, detailed: the newest frame times of a series (0: the game's frames, 1: on screen) into `out`.
 jint JNICALL MenuFrameGraph(JNIEnv* env, jclass, jint series, jfloatArray out) {
     if (!out) return 0;
@@ -1876,6 +1887,7 @@ void StartSettingsMenu(android_app* app, const std::string& base, const dsr::Run
         {const_cast<char*>("nativeScreenOff"), const_cast<char*>("(Z)V"), reinterpret_cast<void*>(&ScreenOff)},
         {const_cast<char*>("nativeFrames"), const_cast<char*>("()J"), reinterpret_cast<void*>(&MenuFrames)},
         {const_cast<char*>("nativeGpuLoad"), const_cast<char*>("()I"), reinterpret_cast<void*>(&MenuGpuLoad)},
+        {const_cast<char*>("nativeChipTemps"), const_cast<char*>("([I)V"), reinterpret_cast<void*>(&MenuChipTemps)},
         {const_cast<char*>("nativeFrameGraph"), const_cast<char*>("(I[F)I"), reinterpret_cast<void*>(&MenuFrameGraph)},
         {const_cast<char*>("nativeGpuHasBc"), const_cast<char*>("()I"), reinterpret_cast<void*>(&MenuGpuHasBc)},
         {const_cast<char*>("nativeBuildId"), const_cast<char*>("()Ljava/lang/String;"), reinterpret_cast<void*>(&MenuBuildId)},
