@@ -5864,6 +5864,30 @@ private:
                      busy * 100.0, ms / 1000.0, submit_ms);
         }
     }
+    // GPU load (platform::SetGpuLoad), about once a second: the time covered by our submissions over the time that
+    // passed, both on the GPU's own clock. Overlapping submissions count once, and a driver whose timestamps run fast
+    // (PowerVR BXM-8-256: 1.9 times, #182) still gives the right share.
+    uint64_t load_from_ = 0, load_end_ = 0, load_busy_ = 0;
+    std::chrono::steady_clock::time_point load_at_{};
+    void NoteGpuLoad(uint64_t begin, uint64_t end) {
+        const auto now = std::chrono::steady_clock::now();
+        // Start over at first, after a pause, or if the GPU's clock went back (it was reset).
+        if (!load_end_ || now - load_at_ > std::chrono::seconds(3) || end < load_from_) {
+            load_from_ = load_end_ = end;
+            load_busy_ = 0;
+            load_at_ = now;
+            return;
+        }
+        if (end > load_end_) {
+            load_busy_ += end - std::max(begin, load_end_);
+            load_end_ = end;
+        }
+        if (now - load_at_ < std::chrono::seconds(1) || load_end_ <= load_from_) return;
+        dsr::platform::SetGpuLoad(float(double(load_busy_) / double(load_end_ - load_from_)));
+        load_from_ = load_end_;
+        load_busy_ = 0;
+        load_at_ = now;
+    }
     void CollectGpuTime(Slot& sl) {
         if (!sl.ts || !sl.ts_written) return;
         sl.ts_written = false;
@@ -5873,6 +5897,7 @@ private:
                                  ? double(t[1] - t[0]) * props_.limits.timestampPeriod / 1e6 : 0.0);
         if (qr == VK_SUCCESS && t[1] > t[0]) {
             const double ms = double(t[1] - t[0]) * props_.limits.timestampPeriod / 1e6;
+            NoteGpuLoad(t[0], t[1]);
             gpu_busy_ms_ += ms;
             split_gpu_ms_ += ms;
             // A list split into several submissions (split_submit): its parts' time goes with its last part, so a

@@ -279,17 +279,17 @@ final class Strings {
         put("fps_simple", "Simple");
         put("fps_detailed", "Detailed");
         put("fpsgraph_n",
-                "Detailed adds a frame time graph. Spikes are stutters.",
-                "Détaillé ajoute un graphique des temps d'image. Les pics sont des saccades.",
-                "Detailliert zeigt ein Diagramm der Frame-Zeiten. Spitzen sind Ruckler.",
-                "Dettagliato aggiunge un grafico dei tempi dei frame. I picchi sono scatti.",
-                "Detallado añade un gráfico de tiempos de fotograma. Los picos son tirones.",
-                "Detalhado adiciona um gráfico do tempo dos quadros. Picos são travadas.",
-                "Подробно добавляет график времени кадров. Пики — это рывки.",
-                "詳細: フレーム時間のグラフを表示します。山はカクつきです。",
-                "상세: 프레임 시간 그래프를 표시합니다. 튀는 부분이 끊김입니다.",
-                "详细：显示帧时间图表。尖峰就是卡顿。",
-                "詳細：顯示畫格時間圖表。尖峰就是卡頓。");
+                "Detailed adds the GPU load, the phone's heat (at 100% it slows down a lot) and a frame time graph. Spikes are stutters.",
+                "Détaillé ajoute la charge du GPU, la chaleur du téléphone (à 100 %, il ralentit beaucoup) et un graphique des temps d'image. Les pics sont des saccades.",
+                "Detailliert zeigt die GPU-Last, die Wärme des Telefons (bei 100 % wird es stark gedrosselt) und ein Diagramm der Frame-Zeiten. Spitzen sind Ruckler.",
+                "Dettagliato aggiunge il carico della GPU, il calore del telefono (al 100% rallenta molto) e un grafico dei tempi dei frame. I picchi sono scatti.",
+                "Detallado añade la carga de la GPU, el calor del teléfono (al 100 % se ralentiza mucho) y un gráfico de tiempos de fotograma. Los picos son tirones.",
+                "Detalhado adiciona a carga da GPU, o calor do celular (em 100% ele fica bem mais lento) e um gráfico do tempo dos quadros. Picos são travadas.",
+                "Подробно добавляет загрузку GPU, нагрев телефона (при 100% он сильно замедляется) и график времени кадров. Пики — это рывки.",
+                "詳細: GPU 使用率、本体の熱 (100% で大きく減速)、フレーム時間のグラフを表示します。山はカクつきです。",
+                "상세: GPU 사용률, 기기 발열(100%에서 크게 느려짐), 프레임 시간 그래프를 표시합니다. 튀는 부분이 끊김입니다.",
+                "详细：显示 GPU 占用、手机发热程度（达到 100% 会大幅降速）和帧时间图表。尖峰就是卡顿。",
+                "詳細：顯示 GPU 使用率、手機發熱程度（達到 100% 會大幅降速）和畫格時間圖表。尖峰就是卡頓。");
         put("battemp_t", "Battery temperature", "Température de la batterie", "Akkutemperatur",
                 "Temperatura della batteria", "Temperatura de la batería", "Temperatura da bateria",
                 "Температура батареи", "バッテリー温度", "배터리 온도", "电池温度", "電池溫度");

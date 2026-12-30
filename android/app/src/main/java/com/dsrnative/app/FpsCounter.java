@@ -10,9 +10,11 @@ import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.TextView;
 
@@ -22,12 +24,13 @@ import java.util.Locale;
  * The FPS counter (settings menu, fps_counter): a small label at the top centre of the screen, in its own
  * transparent window that Android's compositor puts over the game. It counts the frames the game presents (native
  * code) and updates twice a second, so the game's rendering does no extra work for it. The battery temperature
- * (battery_temp) is a second label next to it, or alone: a tap on it switches between °C and °F.
+ * (battery_temp) is a second label next to it, inside the detailed box, or alone: a tap on it switches between °C
+ * and °F.
  */
 public final class FpsCounter {
     private FpsCounter() {}
 
-    /** settings.txt fps_counter: 0 off, 1 simple (the label), 2 detailed (the label and a frame-time graph). */
+    /** settings.txt fps_counter: 0 off, 1 simple (the label), 2 detailed (the label, GPU load, heat and a frame-time graph). */
     static int mode(String v) {
         if ("2".equals(v)) return 2;
         return "1".equals(v) ? 1 : 0;
@@ -54,6 +57,7 @@ public final class FpsCounter {
                 double fps = (frames - sLastFrames) * 1e9 / (now - sLastNs);
                 sView.setText(sGraph != null ? sGraph.label(fps) : String.format(Locale.ROOT, "%.0f FPS", fps));
             }
+            if (sStats != null) showStats(now);
             sLastFrames = frames;
             sLastNs = now;
             sHandler.postDelayed(this, 500);
@@ -64,6 +68,42 @@ public final class FpsCounter {
     private static boolean sBattery, sFahrenheit;
     private static TextView sTemp;
     private static final int GAP_DP = 4, TOP_DP = 4;
+
+    // The detailed counter's second line: battery temperature (sTemp, laid over its left end) · GPU load · heat.
+    private static TextView sStats;
+    private static float sHeat = Float.NaN;
+    private static long sHeatAskedNs, sHeatNs;
+
+    /**
+     * GPU load and heat. Heat is Android's thermal headroom: how far the phone's skin sensor is on the last 30 °C
+     * before severe slow-downs (100% = there, 1% = 0.3 °C); Android gives no degrees to apps. Android 11 and up, and
+     * only where the phone reports it.
+     */
+    private static void showStats(long now) {
+        if (Build.VERSION.SDK_INT >= 30 && now - sHeatAskedNs >= 2_000_000_000L) {  // asked more often it answers NaN
+            sHeatAskedNs = now;
+            try {
+                PowerManager pm = (PowerManager) sStats.getContext().getSystemService(android.content.Context.POWER_SERVICE);
+                float h = pm == null ? Float.NaN : pm.getThermalHeadroom(0);
+                if (!Float.isNaN(h) && !Float.isInfinite(h) && h >= 0) {
+                    sHeat = h;
+                    sHeatNs = now;
+                }
+            } catch (Throwable ignored) {
+                // not on this phone
+            }
+        }
+        int gpu = -1;
+        try {
+            gpu = SettingsMenu.nativeGpuLoad();
+        } catch (Throwable ignored) {
+            // shown as unknown
+        }
+        final boolean heat = sHeatNs != 0 && now - sHeatNs < 20_000_000_000L && !Float.isNaN(sHeat);
+        String s = (sTemp != null ? "· " : "") + (gpu < 0 ? "GPU —" : "GPU " + gpu + "%");
+        if (heat) s += String.format(Locale.ROOT, " · Heat %.0f%%", sHeat * 100);
+        sStats.setText(s);
+    }
 
     private static final Runnable sTempTick = new Runnable() {
         @Override
@@ -130,6 +170,7 @@ public final class FpsCounter {
         try {
             activity.getWindowManager().addView(t, lp);
             sTemp = t;
+            t.setBackground(sGraph != null ? null : background(dp));
             t.addOnLayoutChangeListener((v, l, tp, r, b, ol, ot, or, ob) -> {
                 if (r - l != or - ol || b - tp != ob - ot) v.post(() -> place(activity));
             });
@@ -152,17 +193,29 @@ public final class FpsCounter {
     }
 
     /**
-     * Where the two labels go: side by side in the middle with the simple counter, the temperature under the graph of
-     * the detailed one (its line is long), each alone at the top centre without the other.
+     * Where the two labels go: side by side in the middle with the simple counter, the temperature at the left of the
+     * detailed box's second line, each alone at the top centre without the other. The temperature is always its own
+     * window (it takes taps, the counter does not): the line leaves room for it.
      */
     private static void place(Activity activity) {
         final float dp = activity.getResources().getDisplayMetrics().density;
         final int gap = Math.round(GAP_DP * dp), top = Math.round(TOP_DP * dp);
         final int fw = sRoot == null ? 0 : sRoot.getWidth(), tw = sTemp == null ? 0 : sTemp.getWidth();
         int fx = 0, tx = 0, ty = top;
+        if (sStats != null) {
+            android.widget.LinearLayout.LayoutParams sp = (android.widget.LinearLayout.LayoutParams) sStats.getLayoutParams();
+            if (sp.leftMargin != tw) {
+                sp.leftMargin = tw;
+                sStats.setLayoutParams(sp);
+            }
+            sideways(sStats, tw > 0 ? 0 : 8, 8, dp);
+        }
+        if (sTemp != null) sideways(sTemp, 8, sStats != null ? 4 : 8, dp);  // before the "·" of the box's line
+        if (sTemp != null) sTemp.setBackground(sGraph != null ? null : background(dp));
         if (fw > 0 && tw > 0) {
             if (sGraph != null) {
-                ty = top + sRoot.getHeight() + gap;
+                tx = -(fw - tw) / 2 + sRoot.getPaddingLeft();
+                ty = top + sStats.getTop();
             } else {
                 fx = -(tw + gap) / 2;
                 tx = (fw + gap) / 2;
@@ -170,6 +223,11 @@ public final class FpsCounter {
         }
         move(activity, sRoot, fx, top);
         move(activity, sTemp, tx, ty);
+    }
+
+    private static void sideways(View v, int leftDp, int rightDp, float dp) {
+        final int l = Math.round(leftDp * dp), r = Math.round(rightDp * dp);
+        if (v.getPaddingLeft() != l || v.getPaddingRight() != r) v.setPadding(l, v.getPaddingTop(), r, v.getPaddingBottom());
     }
 
     private static void move(Activity activity, View v, int x, int y) {
@@ -191,6 +249,7 @@ public final class FpsCounter {
         t.setTypeface(Typeface.DEFAULT_BOLD);
         t.setTextColor(0xFFF2E3B6);
         t.setGravity(Gravity.CENTER);
+        t.setSingleLine(true);
         t.setPadding(Math.round(8 * dp), Math.round(2 * dp), Math.round(8 * dp), Math.round(2 * dp));
         return t;
     }
@@ -251,15 +310,23 @@ public final class FpsCounter {
         GradientDrawable bg = background(dp);
         View root = t;
         Graph graph = null;
+        TextView stats = null;
         if (sWanted == 2) {
             android.widget.LinearLayout box = new android.widget.LinearLayout(activity);
             box.setOrientation(android.widget.LinearLayout.VERTICAL);
             box.setGravity(Gravity.CENTER_HORIZONTAL);
             box.setPadding(Math.round(6 * dp), Math.round(2 * dp), Math.round(6 * dp), Math.round(4 * dp));
             box.setBackground(bg);
-            box.addView(t);
+            // Both lines start at the left edge, the first one with room for the longest numbers.
+            final android.widget.LinearLayout.LayoutParams line = new android.widget.LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            line.gravity = Gravity.START;
+            box.addView(t, line);
+            stats = label(activity, dp);
+            stats.setPadding(Math.round(8 * dp), stats.getPaddingTop(), stats.getPaddingRight(), stats.getPaddingBottom());
+            box.addView(stats, new android.widget.LinearLayout.LayoutParams(line));
             graph = new Graph(activity, dp);
-            box.addView(graph, new android.widget.LinearLayout.LayoutParams(Math.round(200 * dp), Math.round(56 * dp)));
+            box.addView(graph, new android.widget.LinearLayout.LayoutParams(Math.round(248 * dp), Math.round(56 * dp)));
             root = box;
         } else {
             t.setBackground(bg);
@@ -270,6 +337,8 @@ public final class FpsCounter {
             sRoot = root;
             sView = t;
             sGraph = graph;
+            sStats = stats;
+            place(activity);
             // Its size changes with the numbers: the temperature follows.
             root.addOnLayoutChangeListener((v, l, tp, r, b, ol, ot, or, ob) -> {
                 if (sTemp != null && (r - l != or - ol || b - tp != ob - ot)) v.post(() -> place(activity));
@@ -299,6 +368,7 @@ public final class FpsCounter {
         sRoot = null;
         sView = null;
         sGraph = null;
+        sStats = null;
     }
 
     private static void remove(Activity activity) {
@@ -313,6 +383,7 @@ public final class FpsCounter {
         sRoot = null;
         sView = null;
         sGraph = null;
+        sStats = null;
     }
 
     /**
