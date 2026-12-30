@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "hle/nvn/reflection_check.h"
 #include "hle/nvn/water.h"
 #define SPV_ENABLE_UTILITY_CODE
 #include "hle/nvn/shader/spirv_builder.h"
@@ -15,8 +16,7 @@
 namespace dsr::hle::nvn::water {
 
 inline bool ReflectionProgram(uint64_t hash) {
-    return hash == 0xa083e92aa5b4c639ULL || hash == 0x3d9395ce1628a935ULL ||
-           hash == 0xb4279ed4401fd029ULL;
+    return ProgramIndex(hash) >= 0;
 }
 
 // Read only the straight-line subset produced by our vertex translator. Follow
@@ -278,8 +278,9 @@ public:
     struct Group { Bounds box; unsigned selector; };
     using Groups = std::vector<Group>;
     static bool GroupVertices(Groups& out, const uint8_t* data, size_t bytes, unsigned stride,
-                              unsigned offset, unsigned width) {
+                              unsigned offset, unsigned width, bool* too_many = nullptr) {
         out.clear();
+        if (too_many) *too_many = false;
         if (!data || stride < 12 || width > 4 || width == 3 || offset > stride - width) return false;
         const unsigned extent = std::max(12u, offset + width);
         if (bytes < extent || (bytes - extent) % stride > stride - extent) return false;
@@ -290,7 +291,11 @@ public:
             selector &= 4095;
             auto it = std::find_if(out.begin(), out.end(), [=](const Group& g) { return g.selector == selector; });
             if (it == out.end()) {
-                if (out.size() >= 16) { out.clear(); return false; }
+                if (out.size() >= 16) {
+                    out.clear();
+                    if (too_many) *too_many = true;
+                    return false;
+                }
                 out.push_back({{}, selector});
                 it = out.end() - 1;
             }

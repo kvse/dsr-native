@@ -2149,9 +2149,12 @@ static void TestWater() {
     }
 }
 
+int RunReflectionCheckTests();  // reflection_check_tests.cpp
+
 int main() {
     TestWater();
     TestReflection();
+    g_failures += RunReflectionCheckTests();
     struct T { const char* name; void (*fn)(); } tests[] = {
         {"area_background", TestAreaBackground},
         {"movie_source", TestMovieSource},

@@ -67,7 +67,14 @@ struct Proof {
         }
         last = frame;
     }
-    bool Ready() const { return consecutive >= 3 && !visible && !pending; }
+    // What keeps this view from being tested or trusted, most lasting reason first.
+    enum Block { Free, Visible, Pending, NewView, Warming };
+    Block Blocked() const {
+        if (visible) return Visible;
+        if (pending) return Pending;
+        return consecutive >= 3 ? Free : consecutive == 2 ? Warming : NewView;
+    }
+    bool Ready() const { return Blocked() == Free; }
     void Result(bool samples) {
         pending = false;
         visible |= samples;

@@ -66,6 +66,7 @@
 #endif
 #include "hle/nvn/etc_encode.h"
 #include "hle/nvn/parallel.h"
+#include "hle/nvn/reflection_check.h"
 #include "hle/nvn/reflection_clip.h"
 #include "runtime/runtime.h"
 #include "hle/nvn/layout.h"
@@ -3584,11 +3585,11 @@ private:
                 if (vkCreateQueryPool(device_, &qi, nullptr, &sl.ts) != VK_SUCCESS) sl.ts = VK_NULL_HANDLE;
             }
             const auto& query_cfg = dsr::GetRuntime().config;
-            if (query_cfg.skip_hidden || (query_cfg.reflection_optimizations & 2)) {
+            if (query_cfg.skip_hidden || ReflectionControls().cull_check) {
                 VkQueryPoolCreateInfo oi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
                 oi.queryType = VK_QUERY_TYPE_OCCLUSION;
                 sl.reset_probe = true;
-                sl.occ_capacity = query_cfg.skip_hidden ? kOccQueries : 1;
+                sl.occ_capacity = query_cfg.skip_hidden ? kOccQueries : kReflectionQueries;
                 oi.queryCount = sl.occ_capacity;
                 if (vkCreateQueryPool(device_, &oi, nullptr, &sl.occ) != VK_SUCCESS) sl.occ = VK_NULL_HANDLE;
             }
@@ -5127,6 +5128,17 @@ private:
             return;
         }
         Begin();
+        if (rendering_ && pass_depth_ && pass_depth_->reflection_watch) {
+            ++reflection_uploads_;
+            if (reflection_upload_logs_ < 24) {
+                ++reflection_upload_logs_;
+                LOGI(kTag, "R2B upload splits the reflection: texture %dx%d format %d, %d levels, %d layers, at %llx, "
+                           "upload %u of this image, %zu bytes, frame %llu, depth image %llu pass=%u segment=%u",
+                     img.width, img.height, img.nvn_format, img.levels, img.layers, (unsigned long long)t.addr,
+                     unsigned(img.upload_gen), needed, (unsigned long long)present_count_,
+                     (unsigned long long)pass_depth_->serial, pass_depth_->depth_pass.count, pass_depth_->depth_pass.segment);
+            }
+        }
         EndRendering();
         if (StreamRemaining() < needed + 1024) Flush();
         std::vector<VkBufferImageCopy> regions;
@@ -5742,9 +5754,9 @@ private:
     }
     // Starts the current slot's command buffer (on the recorder: cmd_ is the recorder's).
     void BeginCommands() {
-        // A single reflection probe can stay reset across submissions with no candidates.
+        // The few reflection queries can stay reset across submissions that used none.
         auto& slot = slots_[slot_];
-        const bool reset_occ = slot.occ_capacity > 1 || slot.reset_probe;
+        const bool reset_occ = slot.occ_capacity > kReflectionQueries || slot.reset_probe;
         slot.reset_probe = false;
         Rec([this, i = slot_, reset_occ](VkCommandBuffer) {
             cmd_ = slots_[i].cmd;
@@ -6963,10 +6975,17 @@ private:
     uint64_t depth_stores_ = 0, depth_unneeded_ = 0, depth_dropped_ = 0, depth_mispredicted_ = 0;
     double depth_dropped_mb_ = 0, depth_unneeded_mb_ = 0;
     static double DepthMb(const Image& img) { return double(img.width) * img.height * 4.0 / (1024.0 * 1024.0); }
-    // Diagnostic build only. The existing two comparison bits still gate each experiment.
-    static constexpr bool kReflectionDiagnostics = true;
+    // The reflection experiments, one switch each (reflection_check.h). Depth stays stored: a texture upload can
+    // split the pass after its depth was judged unused (#782). Culling only checks its predictions, it skips nothing.
+    static constexpr water::DepthMode kReflectionDepth = water::DepthMode::Simulate;
+    static constexpr water::CullMode kReflectionCull = water::CullMode::Verify;
+    static constexpr bool kReflectionExport = true;  // the translated vertex shaders, for replaying offline
+    static water::Controls ReflectionControls() {
+        return water::ControlsFor(dsr::GetRuntime().config.reflection_optimizations, kReflectionDepth, kReflectionCull);
+    }
     unsigned watched_ = 0, candidates_ = 0, dependencies_ = 0, conflicts_ = 0;
     unsigned dependency_logs_ = 0, conflict_logs_ = 0, reflection_copy_logs_ = 0;
+    unsigned reflection_uploads_ = 0, reflection_upload_logs_ = 0;
     void DepthStoreUsed(Image& img, bool needed, const char* use, int caller, int detail = -1, int stage = -1) {
         if (img.reflection_watch) {
             img.reflection_watch = false;
@@ -7024,10 +7043,11 @@ private:
         depth_stores_++;
         if (reflection) ++reflection_stats_.passes;
         const auto& cfg = dsr::GetRuntime().config;
-        const bool targeted = reflection && (cfg.reflection_optimizations & 1);
+        const water::Controls controls = ReflectionControls();
+        const bool targeted = reflection && controls.depth_watch;
         if ((!targeted && !cfg.depth_discard) || capture_active_ || depth.depth_exported)
             return VK_ATTACHMENT_STORE_OP_STORE;
-        if (targeted && kReflectionDiagnostics) {
+        if (targeted && !controls.depth_drop) {
             depth.reflection_watch = true;
             depth.reflection_end = 0;
             depth.reflection_candidate = false;
@@ -7039,7 +7059,7 @@ private:
             if (reflection_depth_disabled_ || depth.levels != 1 || depth.layers != 1 ||
                 !water::DiscardDepth(it->second.unneeded_run, it->second.misses, clear, begin_resumed_))
                 return VK_ATTACHMENT_STORE_OP_STORE;
-            if (kReflectionDiagnostics) {
+            if (!water::DropsDepth(controls, true)) {
                 depth.reflection_candidate = true;
                 ++candidates_;
                 return VK_ATTACHMENT_STORE_OP_STORE;
@@ -7380,11 +7400,11 @@ private:
         }
         s.info = r.info;
         if (r.info.stage == shader::Stage::Vertex && water::ReflectionProgram(code.hash) &&
-            (dsr::GetRuntime().config.reflection_optimizations & 2)) {
+            ReflectionControls().cull_check) {
             auto clip = std::make_shared<water::ClipProgram>();
             std::string report;
-            if (clip->Compile(r.spirv, kReflectionDiagnostics ? &report : nullptr)) s.reflection_clip = clip;
-            if (kReflectionDiagnostics) {
+            if (clip->Compile(r.spirv, kReflectionExport ? &report : nullptr)) s.reflection_clip = clip;
+            if (kReflectionExport) {
                 report += " inputs=" + std::to_string(r.info.input_mask) + " cbuffers=" + std::to_string(r.info.cbuf_mask);
                 ExportReflection(code.hash, r.spirv, report);
             }
@@ -7813,9 +7833,41 @@ private:
     bool reflection_depth_disabled_ = false, reflection_cull_disabled_ = false;
     struct ReflectionStats {
         unsigned passes = 0, drops = 0, draws = 0, large = 0, checked = 0, outside = 0;
-        unsigned probes = 0, empty = 0, visible = 0, culled = 0, unsupported = 0, unstable = 0;
-        uint64_t indices = 0, saved = 0;
+        unsigned culled = 0;
+        uint64_t indices = 0, large_indices = 0, saved = 0;
+        // Large draws never compared with the view, by reason.
+        unsigned state = 0, unverified = 0, build_wait = 0, layout = 0, group_limit = 0, bad_data = 0, no_program = 0,
+                 uniforms = 0;
+        // Why a draw predicted outside could not be skipped yet under the rules for real skipping.
+        unsigned new_mesh = 0, gap = 0, moved = 0, warming = 0, pending = 0, visible = 0, cooldown = 0, no_slot = 0;
+        unsigned would_skip = 0;
+        uint64_t would_save = 0;
+        // Verification samples not made: repeats of a view checked in the last two seconds, over the frame's budget.
+        unsigned repeats = 0, over_budget = 0, lost = 0;
+        unsigned lookups = 0, hits = 0, builds = 0, resets = 0;
+        struct Program {
+            unsigned checked = 0, outside = 0, issued = 0, empty = 0, visible = 0, fresh = 0;
+            unsigned control = 0, control_visible = 0;
+            uint64_t outside_indices = 0;
+        } programs[water::kPrograms];
+        water::CostSample total, test, group;
     } reflection_stats_;
+    // One of the slot's reflection queries. `proof` is set only for the kind that may allow a skip later.
+    struct ReflectionCheck {
+        water::CheckKind kind = water::CheckKind::Control;
+        int program = -1;
+        uint64_t key = 0, proof = 0;
+        int count = 0;
+        uint64_t frame = 0;
+    };
+    static constexpr uint32_t kReflectionQueries = 8;     // per submission
+    static constexpr unsigned kReflectionCostEvery = 16;  // the clock is read for one check in 16 (0 = never)
+    double reflection_clock_ns_ = -1;                     // what reading the clock itself costs
+    unsigned reflection_contradiction_logs_ = 0;
+    uint64_t reflection_report_frame_ = 0;
+    water::Motion reflection_motion_;
+    water::Coverage reflection_coverage_;
+    water::CheckBudget reflection_budget_;
     unsigned water_planes_ = 0, water_edges_ = 0, water_full_ = 0, water_mirrors_ = 0;
 
     bool WaterTarget(Image& out, const Image& src, int w, int h) {
@@ -8638,7 +8690,7 @@ private:
         // the GPU applies the base vertex. Needs u16/u32 indices (or none), a topology Vulkan has, and bound
         // vertex buffers of a reasonable size. Otherwise indices are scanned and rewritten (slow path).
         std::vector<uint32_t> expanded;  // converted index list (slow path)
-        uint64_t reflection_probe = 0;
+        ReflectionCheck reflection_check;  // program < 0: no query wanted
         bool predicted_outside = false;
         const uint64_t geo_resets_before = geo_resets_;
         VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -8723,7 +8775,7 @@ private:
                     if (water.mirror && geo_resets_ == geo_resets_before && geo_buf_ &&
                         index_buf == geo_buf_ && vb_bufs[0] == geo_buf_ &&
                         CullReflection(p, vin, *vs, *fs, clip_inputs, vmin, vmax, isz, vb_offsets[0], index_off,
-                                       reflection_probe, predicted_outside))
+                                       reflection_check, predicted_outside))
                         return;
                 }
                 fast_draws_++;
@@ -8974,19 +9026,15 @@ private:
         for (const VkVertexInputBindingDescription& b : vin.bindings)
             instanced |= b.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
         d.base_instance = instanced ? 0 : uint32_t(p.base_instance);
-        if ((occ_query || reflection_probe) && recording_) {
+        if ((occ_query || reflection_check.program >= 0) && recording_) {
             Slot& osl = slots_[slot_];
             if (osl.occ && osl.occ_used < osl.occ_capacity) {
                 d.occ_pool = osl.occ;
                 d.occ_q = osl.occ_used++;
-                if (reflection_probe) {
+                if (reflection_check.program >= 0) {
                     osl.reset_probe = true;
-                    osl.reflection_probe = reflection_probe;
-                    reflection_probe_frame_ = present_count_;
-                    auto& proof = reflection_proofs_[reflection_probe];
-                    proof.pending = true;
-                    proof.tested = present_count_;
-                    ++reflection_stats_.probes;
+                    osl.reflection_checks.push_back(reflection_check);
+                    NoteReflectionCheck(reflection_check);
                 } else {
                     osl.occ_keys.push_back(occ_key);
                     occ_queried_++;
@@ -9191,7 +9239,10 @@ private:
         }
         if (water.mirror) {
             ++reflection_stats_.draws;
-            if (p.count >= 10000) ++reflection_stats_.large;
+            if (p.count >= 10000) {
+                ++reflection_stats_.large;
+                reflection_stats_.large_indices += uint64_t(p.count) * p.instances;
+            }
             reflection_stats_.indices += uint64_t(p.count) * p.instances;
         }
         if (water.surface) {
@@ -10620,32 +10671,108 @@ private:
     // Only consider the three static reflection vertex programs from Firelink.
     // No decisions from last frame's visibility alone. Check current clip bounds,
     // and require GPU confirmation for the same geometry and projection.
-    std::unordered_map<uint64_t, water::ClipProgram::Groups> reflection_bounds_;
+    struct ReflectionBounds {
+        water::ClipProgram::Groups groups;
+        bool too_many = false;
+    };
+    std::unordered_map<uint64_t, ReflectionBounds> reflection_bounds_;
     std::unordered_map<uint64_t, water::Proof> reflection_proofs_;
     uint64_t reflection_build_frame_ = UINT64_MAX, reflection_probe_frame_ = UINT64_MAX;
 
+    // A check was attached to a draw being recorded.
+    void NoteReflectionCheck(const ReflectionCheck& c) {
+        auto& ps = reflection_stats_.programs[c.program];
+        if (c.kind == water::CheckKind::Control) {
+            ++ps.control;
+            return;
+        }
+        ++ps.issued;
+        if (reflection_coverage_.Mark(c.key, present_count_)) ++ps.fresh;
+        if (c.kind != water::CheckKind::Proof) return;
+        reflection_probe_frame_ = present_count_;
+        auto& proof = reflection_proofs_[c.proof];
+        proof.pending = true;
+        proof.tested = present_count_;
+    }
+    // Samples feed the counters only. Just a Proof check may touch the proofs that allow a skip.
+    void ReflectionResult(const ReflectionCheck& c, bool ready, uint64_t samples) {
+        auto& ps = reflection_stats_.programs[c.program];
+        if (c.kind == water::CheckKind::Proof) {
+            auto it = reflection_proofs_.find(c.proof);
+            if (it != reflection_proofs_.end()) {
+                if (ready) it->second.Result(samples != 0);
+                else reflection_proofs_.erase(it);
+            }
+        }
+        if (!ready) {
+            ++reflection_stats_.lost;
+            return;
+        }
+        if (c.kind == water::CheckKind::Control) {
+            if (samples) ++ps.control_visible;
+            return;
+        }
+        ++(samples ? ps.visible : ps.empty);
+        if (!water::Contradicts(c.kind, samples != 0)) return;
+        // Skipping is off for the session from here on. Checking goes on: more cases help find the cause.
+        reflection_cull_disabled_ = true;
+        if (reflection_contradiction_logs_ < 24) {
+            ++reflection_contradiction_logs_;
+            LOGW(kTag, "water reflection: a draw predicted outside was visible (%llu samples): vs %016llx, %d indices, "
+                       "view %016llx, frame %llu, %s check",
+                 (unsigned long long)samples, (unsigned long long)water::kProgramHash[c.program], c.count,
+                 (unsigned long long)c.key, (unsigned long long)c.frame,
+                 c.kind == water::CheckKind::Proof ? "proof" : "sample");
+        }
+    }
+    static double NsSince(std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t).count();
+    }
     bool CullReflection(const DrawParams& p, const VertexInput& vin, const Shader& vs, const Shader& fs,
                         const water::ClipProgram::Inputs& inputs, int64_t first, int64_t last,
                         uint32_t isz, VkDeviceSize voff, VkDeviceSize ioff,
-                        uint64_t& probe, bool& predicted_outside) {
+                        ReflectionCheck& check, bool& predicted_outside) {
         const auto& cfg = dsr::GetRuntime().config;
-        if (reflection_cull_disabled_ || !(cfg.reflection_optimizations & 2) || cfg.skip_hidden ||
-            !slots_[slot_].occ || p.count < 10000 || p.instances != 1 || p.base_instance ||
+        if (!ReflectionControls().cull_check || cfg.skip_hidden || !slots_[slot_].occ || p.count < 10000) return false;
+        auto& cost = reflection_stats_.total;
+        const bool timed = cost.Next(kReflectionCostEvery);
+        if (!timed) return CheckReflection(p, vin, vs, fs, inputs, first, last, isz, voff, ioff, false, check, predicted_outside);
+        // Building a mesh's groups is timed on its own (rare, and far longer): not part of a normal check.
+        const double built = reflection_stats_.group.ns;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool skip = CheckReflection(p, vin, vs, fs, inputs, first, last, isz, voff, ioff, true, check, predicted_outside);
+        cost.Add(std::max(0.0, NsSince(t0) - (reflection_stats_.group.ns - built)));
+        return skip;
+    }
+    bool CheckReflection(const DrawParams& p, const VertexInput& vin, const Shader& vs, const Shader& fs,
+                         const water::ClipProgram::Inputs& inputs, int64_t first, int64_t last,
+                         uint32_t isz, VkDeviceSize voff, VkDeviceSize ioff, bool timed,
+                         ReflectionCheck& check, bool& predicted_outside) {
+        auto& stats = reflection_stats_;
+        if (p.instances != 1 || p.base_instance ||
             (p.mode != 4 && p.mode != 5) || !st_.depth.depth_test || !st_.depth.depth_write ||
             st_.depth.depth_func != 4 || st_.depth.stencil_test || st_.color.blend_enable ||
             vs.info.texture_mask || vs.info.shadow_mask || vs.info.image_mask || fs.info.image_mask ||
             (vs.info.cbuf_mask & ~((1u << 3) | (1u << kCompilerConstants))) || !(vs.info.cbuf_mask & 8) ||
-            vin.bindings.size() != 1 || vin.attributes.empty() || first < 0 || last < first) return false;
-        const uint64_t shader = st_.program[0]->hash;
-        if (!vs.reflection_clip) {
-            ++reflection_stats_.unsupported;
+            vin.bindings.size() != 1 || vin.attributes.empty() || first < 0 || last < first) {
+            ++stats.state;
             return false;
         }
+        const uint64_t shader = st_.program[0]->hash;
+        const int program = water::ProgramIndex(shader);
+        if (!vs.reflection_clip || program < 0) {
+            ++stats.no_program;
+            return false;
+        }
+        auto& ps = stats.programs[program];
         const auto& attr = vin.attributes[0];
         const auto& b = vin.bindings[0];
         if (b.binding || b.inputRate != VK_VERTEX_INPUT_RATE_VERTEX || (b.stride != 32 && b.stride != 40) ||
             attr.location || attr.binding || attr.offset || attr.format != VK_FORMAT_R32G32B32_SFLOAT ||
-            vin.extent[0] < 12 || vin.extent[0] > b.stride) return false;
+            vin.extent[0] < 12 || vin.extent[0] > b.stride) {
+            ++stats.layout;
+            return false;
+        }
         unsigned offset = 0, width = 0;
         if (vs.reflection_clip->IndexedTransform()) {
             // Location 1.x is an unsigned integer, not a normalized byte or a float.
@@ -10665,7 +10792,7 @@ private:
                 break;
             }
             if (!width || width > vin.extent[0] || offset > vin.extent[0] - width) {
-                ++reflection_stats_.unsupported;
+                ++stats.layout;
                 return false;
             }
         }
@@ -10679,27 +10806,62 @@ private:
         const auto* vb = verified(st_.vertex_buffers[0].address + first * b.stride,
                                   size_t(last - first) * b.stride + vin.extent[0], voff);
         const auto* ib = verified(p.index_address, size_t(p.count) * isz, ioff);
-        if (!vb || !ib || vb->size > (4u << 20)) return false;
+        if (!vb || !ib || vb->size > (4u << 20)) {
+            ++stats.unverified;
+            return false;
+        }
         Key64 k;
         k.Add(vb->hash);
         k.Add(vb->size);
         k.Add(b.stride);
         k.Add(offset);
         k.Add(width);
+        ++stats.lookups;
         auto it = reflection_bounds_.find(k.h);
-        if (it == reflection_bounds_.end()) {
-            if (reflection_build_frame_ == present_count_) return false;
+        if (it != reflection_bounds_.end()) {
+            ++stats.hits;
+        } else {
+            if (reflection_build_frame_ == present_count_) {  // one mesh a frame
+                ++stats.build_wait;
+                return false;
+            }
             reflection_build_frame_ = present_count_;
-            if (reflection_bounds_.size() >= 256) reflection_bounds_.clear();
+            if (reflection_bounds_.size() >= 256) {
+                reflection_bounds_.clear();
+                ++stats.resets;
+            }
             it = reflection_bounds_.try_emplace(k.h).first;
-            water::ClipProgram::GroupVertices(it->second, vb->src, vb->size, b.stride, offset, width);
+            ++stats.builds;
+            const bool time_build = stats.group.Next(kReflectionCostEvery ? 1 : 0);
+            const auto t0 = time_build ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            water::ClipProgram::GroupVertices(it->second.groups, vb->src, vb->size, b.stride, offset, width,
+                                              &it->second.too_many);
+            if (time_build) stats.group.Add(NsSince(t0));
         }
-        ++reflection_stats_.checked;
+        if (it->second.groups.empty()) {
+            ++(it->second.too_many ? stats.group_limit : stats.bad_data);
+            return false;
+        }
+        ++stats.checked;
+        ++ps.checked;
         uint64_t projection = 0;
-        const auto result = vs.reflection_clip->Test(it->second, inputs, projection);
-        if (result == water::ClipProgram::Unsupported) ++reflection_stats_.unsupported;
-        if (result != water::ClipProgram::Outside) return false;
-        ++reflection_stats_.outside;
+        ++stats.test.calls;
+        const auto t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const auto result = vs.reflection_clip->Test(it->second.groups, inputs, projection);
+        if (timed) stats.test.Add(NsSince(t0));
+        if (result == water::ClipProgram::Unsupported) {
+            ++stats.uniforms;
+            return false;
+        }
+        const bool room = slots_[slot_].occ_used < slots_[slot_].occ_capacity;
+        if (result != water::ClipProgram::Outside) {
+            if (!capture_active_ && room && reflection_budget_.Control(present_count_))
+                check = {water::CheckKind::Control, program, 0, 0, p.count, present_count_};
+            return false;
+        }
+        ++stats.outside;
+        ++ps.outside;
+        ps.outside_indices += uint64_t(p.count);
         // Captures always draw and compare against the existing query per draw.
         predicted_outside = true;
         if (capture_active_) return false;
@@ -10712,27 +10874,54 @@ private:
         k.Add(isz);
         k.Add(p.mode);
         k.Add(reflection_source_);
-        k.Add(projection);
         k.Add(vs.module);
+        const uint64_t mesh = k.h;
+        k.Add(projection);
         if (!k.h) return false;
-        if (reflection_proofs_.size() >= 512) reflection_proofs_.clear();
-        auto& proof = reflection_proofs_[k.h];
-        proof.Observe(present_count_);
-        if (!proof.Ready()) {
-            ++reflection_stats_.unstable;
+        const auto change = reflection_motion_.See(mesh, projection, present_count_);
+        if (ReflectionProof(k.h, change, p.count, room, check)) return true;
+        if (check.kind == water::CheckKind::Proof) {
+            check.program = program;
             return false;
         }
+        // Not a proof: a sample for the counters, also while the camera moves.
+        if (!reflection_coverage_.Due(k.h, present_count_)) ++stats.repeats;
+        else if (!room || !reflection_budget_.Outside(present_count_)) ++stats.over_budget;
+        else check = {water::CheckKind::Outside, program, k.h, 0, p.count, present_count_};
+        return false;
+    }
+    // The rules for really skipping: true = skip the draw. May ask for a Proof check of this view.
+    bool ReflectionProof(uint64_t key, water::Motion::Change change, int count, bool room, ReflectionCheck& check) {
+        auto& stats = reflection_stats_;
+        if (reflection_cull_disabled_) {
+            ++stats.visible;
+            return false;
+        }
+        if (reflection_proofs_.size() >= 512) reflection_proofs_.clear();
+        auto& proof = reflection_proofs_[key];
+        proof.Observe(present_count_);
+        switch (proof.Blocked()) {
+        case water::Proof::Visible: ++stats.visible; return false;
+        case water::Proof::Pending: ++stats.pending; return false;
+        case water::Proof::Warming: ++stats.warming; return false;
+        case water::Proof::NewView:
+            ++(change == water::Motion::NewMesh ? stats.new_mesh : change == water::Motion::Gap ? stats.gap : stats.moved);
+            return false;
+        case water::Proof::Free: break;
+        }
         if (proof.CanSkip(present_count_)) {
-            // R3E validation: leave proven draws visible and retain the normal probe cooldown.
-            if (kReflectionDiagnostics) return false;
-            ++reflection_stats_.culled;
-            reflection_stats_.saved += p.count;
+            ++stats.would_skip;
+            stats.would_save += uint64_t(count);
+            if (!ReflectionControls().cull_skip) return false;
+            ++stats.culled;
+            stats.saved += uint64_t(count);
             return true;
         }
-        // Moving projections never issue queries. Limit even steady scenes to
-        // one probe per four frames and revalidate proven draws every two seconds at 60 Hz.
-        if ((reflection_probe_frame_ == UINT64_MAX || present_count_ - reflection_probe_frame_ >= 4) &&
-            !slots_[slot_].occ_used) probe = k.h;
+        // Moving views never get here. Even a still one gets one proof check per four frames, and a proven draw is
+        // checked again every two seconds at 60 Hz.
+        if (reflection_probe_frame_ != UINT64_MAX && present_count_ - reflection_probe_frame_ < 4) ++stats.cooldown;
+        else if (!room) ++stats.no_slot;
+        else check = {water::CheckKind::Proof, -1, key, key, count, present_count_};
         return false;
     }
 
@@ -11302,20 +11491,58 @@ private:
              (unsigned long long)clears_deferred_, (unsigned long long)clears_in_pass_, (unsigned long long)clears_flushed_,
              (unsigned long long)pass_barriers_, (unsigned long long)lrz_touches_, (unsigned long long)shader_depth_draws_);
         if (watched_ || dependencies_) {
-            LOGI(kTag, "R2A STORE simulation (10 s): watched=%u eligible=%u dependencies=%u conflicts=%u",
-                 watched_, candidates_, dependencies_, conflicts_);
-            watched_ = candidates_ = dependencies_ = conflicts_ = 0;
+            LOGI(kTag, "R2A STORE simulation (10 s): watched=%u eligible=%u dependencies=%u conflicts=%u uploads=%u",
+                 watched_, candidates_, dependencies_, conflicts_, reflection_uploads_);
+            watched_ = candidates_ = dependencies_ = conflicts_ = reflection_uploads_ = 0;
         }
         if (reflection_stats_.draws || reflection_stats_.culled) {
             const auto& s = reflection_stats_;
             LOGI(kTag, "water reflection (10 s): %u passes, %u depth stores skipped, %u draws (%u large), "
-                       "%llu indices, %u bounds checked, %u outside, %u probes (%u empty, %u visible), "
-                       "%u culled (%llu indices saved), %u unsupported, %u waiting, R3 veto %d",
-                 s.passes, s.drops, s.draws, s.large, (unsigned long long)s.indices, s.checked, s.outside,
-                 s.probes, s.empty, s.visible, s.culled, (unsigned long long)s.saved, s.unsupported, s.unstable,
-                 int(reflection_cull_disabled_));
+                       "%llu indices (%llu in large draws), %u bounds checked, %u outside, %u culled (%llu indices saved), "
+                       "R3 veto %d",
+                 s.passes, s.drops, s.draws, s.large, (unsigned long long)s.indices, (unsigned long long)s.large_indices,
+                 s.checked, s.outside, s.culled, (unsigned long long)s.saved, int(reflection_cull_disabled_));
+            uint64_t outside_indices = 0;
+            for (int i = 0; i < water::kPrograms; ++i) {
+                const auto& v = s.programs[i];
+                outside_indices += v.outside_indices;
+                if (!v.checked && !v.issued && !v.empty && !v.visible) continue;
+                LOGI(kTag, "R3F vs %016llx (10 s): %u checked, %u outside (%llu indices); GPU checks %u (%u of views not "
+                           "checked before): %u empty, %u visible; control draws %u, %u visible",
+                     (unsigned long long)water::kProgramHash[i], v.checked, v.outside, (unsigned long long)v.outside_indices,
+                     v.issued, v.fresh, v.empty, v.visible, v.control, v.control_visible);
+            }
+            if (s.checked) {
+                LOGI(kTag, "R3F saving (10 s): predicted outside %u draws, %llu indices; allowed by the skip rules %u draws, "
+                           "%llu indices. Held back by: new mesh %u, back after a gap %u, moved %u, warming up %u, "
+                           "result pending %u, seen visible %u, cooldown %u, no query left %u",
+                     s.outside, (unsigned long long)outside_indices, s.would_skip, (unsigned long long)s.would_save,
+                     s.new_mesh, s.gap, s.moved, s.warming, s.pending, s.visible, s.cooldown, s.no_slot);
+                LOGI(kTag, "R3F coverage (10 s): not sampled: %u repeats, %u over budget; %u results lost, %zu views checked "
+                           "this session. Large draws not compared: draw state %u, not in the geometry cache %u, waiting for "
+                           "a build %u, vertex layout %u, over 16 groups %u, bad vertex data %u, no shader trace %u, "
+                           "uniforms %u",
+                     s.repeats, s.over_budget, s.lost, reflection_coverage_.Size(), s.state, s.unverified, s.build_wait,
+                     s.layout, s.group_limit, s.bad_data, s.no_program, s.uniforms);
+                if (reflection_clock_ns_ < 0) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int i = 0; i < 256; ++i) (void)std::chrono::steady_clock::now();
+                    reflection_clock_ns_ = NsSince(t0) / 256;
+                }
+                // Frames of the window: the presents since the last report.
+                const double frames = double(std::max<uint64_t>(1, present_count_ - reflection_report_frame_));
+                auto each = [](const water::CostSample& c) { return c.samples ? c.ns / double(c.samples) / 1000 : 0; };
+                LOGI(kTag, "R3F CPU (10 s, %.0f frames): whole check %.2f us each (%llu timed of %llu), %.1f us a frame; clip "
+                           "test in it %.2f us each (%llu timed of %llu), %.1f us a frame; group builds %u, %.1f us each, "
+                           "%.1f us a frame; bounds cache %u of %u hits, %u resets; reading the clock %.0f ns",
+                     frames, each(s.total), (unsigned long long)s.total.samples, (unsigned long long)s.total.calls,
+                     s.total.TotalNs() / 1000 / frames, each(s.test), (unsigned long long)s.test.samples,
+                     (unsigned long long)s.test.calls, s.test.TotalNs() / 1000 / frames, s.builds, each(s.group),
+                     s.group.TotalNs() / 1000 / frames, s.hits, s.lookups, s.resets, reflection_clock_ns_);
+            }
             reflection_stats_ = {};
         }
+        reflection_report_frame_ = present_count_;
         if (dsr::GetRuntime().config.enhanced_water) {
             LOGI(kTag, "enhanced water: mode %d, planes %u, depth resolves %u, full surfaces %u, larger reflections %u",
                  dsr::GetRuntime().config.enhanced_water, water_planes_, water_edges_, water_full_, water_mirrors_);
@@ -13352,24 +13579,16 @@ private:
     }
     // The results of a finished submission's queries (its fence has signalled): render thread.
     void CollectOcclusion(Slot& sl) {
-        // The reflection-only pool has one query. It is never shared with skip_hidden.
-        if (sl.reflection_probe) {
-            auto it = reflection_proofs_.find(sl.reflection_probe);
-            sl.reflection_probe = 0;
-            sl.occ_used = 0;
-            if (it == reflection_proofs_.end()) return;
-            uint64_t res[2]{};
-            if (!sl.occ || vkGetQueryPoolResults(device_, sl.occ, 0, 1, sizeof res, res, sizeof res,
-                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != VK_SUCCESS || !res[1]) {
-                reflection_proofs_.erase(it);
-                return;
+        // The reflection's own queries: that pool is never shared with skip_hidden.
+        if (!sl.reflection_checks.empty()) {
+            for (size_t i = 0; i < sl.reflection_checks.size(); ++i) {
+                uint64_t res[2]{};
+                const bool ready = sl.occ && vkGetQueryPoolResults(device_, sl.occ, uint32_t(i), 1, sizeof res, res,
+                    sizeof res, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) == VK_SUCCESS && res[1];
+                ReflectionResult(sl.reflection_checks[i], ready, res[0]);
             }
-            it->second.Result(res[0] != 0);
-            if (res[0]) {
-                ++reflection_stats_.visible;
-                reflection_cull_disabled_ = true;
-                LOGW(kTag, "water reflection: GPU saw a predicted off-screen draw, disabling R3 for this session");
-            } else ++reflection_stats_.empty;
+            sl.reflection_checks.clear();
+            sl.occ_used = 0;
             return;
         }
         const uint32_t n = std::min<uint32_t>(sl.occ_used, uint32_t(sl.occ_keys.size()));
@@ -13728,7 +13947,7 @@ private:
         VkQueryPool occ = VK_NULL_HANDLE;  // skip_hidden: occlusion queries of the submission's draws
         bool reset_probe = true;
         uint32_t occ_used = 0, occ_capacity = 0;
-        uint64_t reflection_probe = 0;
+        std::vector<ReflectionCheck> reflection_checks;  // one per query used, never together with skip_hidden
         std::vector<uint64_t> occ_keys;    // the draw key of each query
         bool ts_written = false;
         VkDescriptorPool pool = VK_NULL_HANDLE;
