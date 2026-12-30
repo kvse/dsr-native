@@ -2295,6 +2295,7 @@ static void TestWater() {
 int RunReflectionCheckTests();  // reflection_check_tests.cpp
 int RunSharpUseTests();  // sharp_use_tests.cpp
 int RunDrawLookupTests();  // draw_lookup_tests.cpp
+int RunDriverCostTests();  // driver_cost_tests.cpp
 
 int main() {
     TestWater();
@@ -2357,6 +2358,11 @@ int main() {
         const int failed = RunDrawLookupTests();
         g_failures += failed;
         printf("%-20s %s\n", "draw_lookup", failed ? "FAILED" : "ok");
+    }
+    {
+        const int failed = RunDriverCostTests();
+        g_failures += failed;
+        printf("%-20s %s\n", "driver_cost", failed ? "FAILED" : "ok");
     }
 #if !defined(__aarch64__)
     printf("%-20s skipped (not arm64)\n", "abi_arm64");

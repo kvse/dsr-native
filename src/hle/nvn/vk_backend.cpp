@@ -55,6 +55,8 @@
 #include "common/platform.h"
 #include "hle/nvn/backend.h"
 #include "hle/nvn/draw_bindings.h"
+#include "hle/nvn/driver_cost.h"
+#include "hle/nvn/pass_method.h"
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
 #include "hle/nvn/depth_pass.h"
@@ -200,6 +202,26 @@ void LoadDeviceFunctions(VkDevice device) {
     if (auto f = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name))) name = f;
     DSR_VK_DEVICE_FUNCS(DSR_VK_LOAD)
 #undef DSR_VK_LOAD
+    // The recorder's calls, timed on a few command buffers (driver_cost.h).
+    WrapDriverCall<DriverCall::Pipeline>(vkCmdBindPipeline);
+    WrapDriverCall<DriverCall::BindSets>(vkCmdBindDescriptorSets);
+    WrapDriverCall<DriverCall::Vertex>(vkCmdBindVertexBuffers);
+    WrapDriverCall<DriverCall::Index>(vkCmdBindIndexBuffer);
+    WrapDriverCall<DriverCall::Push>(vkCmdPushConstants);
+    WrapDriverCall<DriverCall::Viewport>(vkCmdSetViewport);
+    WrapDriverCall<DriverCall::Scissor>(vkCmdSetScissor);
+    WrapDriverCall<DriverCall::Blend>(vkCmdSetBlendConstants);
+    WrapDriverCall<DriverCall::StencilRef>(vkCmdSetStencilReference);
+    WrapDriverCall<DriverCall::StencilWrite>(vkCmdSetStencilWriteMask);
+    WrapDriverCall<DriverCall::StencilCompare>(vkCmdSetStencilCompareMask);
+    WrapDriverCall<DriverCall::Bias>(vkCmdSetDepthBias);
+    WrapDriverCall<DriverCall::Draw>(vkCmdDraw);
+    WrapDriverCall<DriverCall::DrawIndexed>(vkCmdDrawIndexed);
+    WrapDriverCall<DriverCall::BeginPassObject>(vkCmdBeginRenderPass);
+    WrapDriverCall<DriverCall::EndPassObject>(vkCmdEndRenderPass);
+    WrapDriverCall<DriverCall::Barrier>(vkCmdPipelineBarrier);
+    WrapDriverCall<DriverCall::Timestamp>(vkCmdWriteTimestamp);
+    WrapDriverCall<DriverCall::End>(vkEndCommandBuffer);
 }
 constexpr VkDeviceSize kStreamSize = 48ull << 20;  // per slot (four slots)
 constexpr VkDeviceSize kMaxUniformRange = 65536;
@@ -3532,15 +3554,24 @@ private:
         // was only written in the top-left part of the screen, the size of the previous depth target (the depth
         // pre-pass and main pass at 1280x720 kept depth only where x < 640 and y < 360 after 640x360 depth passes),
         // so fog, ambient occlusion and lighting were wrong over the rest. Render pass objects fix it (tester).
-        const bool xclipse = props_.vendorID == 0x144D || strstr(props_.deviceName, "Xclipse") != nullptr;
-        if (en13.dynamicRendering && dsr::GetRuntime().config.render_pass_objects)
+        // Qualcomm's own driver: vkCmdBeginRendering took 42 us a pass where Turnip takes 3 (Adreno 740, Thor,
+        // 2026-12-26: 1.9 of the recorder's 4.9 ms a frame).
+        const PassMethod passes = ChoosePasses(en13.dynamicRendering, props_.vendorID, props_.deviceName,
+                                               dsr::GetRuntime().config.render_pass_objects,
+                                               dsr::GetRuntime().config.driver_lean);
+        if (passes == PassMethod::Setting)
             LOGI(kTag, "settings render_pass_objects = 1: render pass objects instead of the driver's dynamic rendering");
-        else if (en13.dynamicRendering && xclipse)
+        else if (passes == PassMethod::Xclipse)
             LOGI(kTag, "Samsung Xclipse: render pass objects instead of the driver's dynamic rendering (depth was "
                        "only written in part of the screen with it)");
-        else if (en13.dynamicRendering) {
+        else if (passes == PassMethod::Qualcomm)
+            LOGI(kTag, "Qualcomm driver: render pass objects instead of the driver's dynamic rendering (its passes cost "
+                       "much more to start; driver_lean = 0 turns this off)");
+        else if (passes == PassMethod::Dynamic) {
             begin_rendering_ = reinterpret_cast<PFN_vkCmdBeginRendering>(vkGetDeviceProcAddr(device_, "vkCmdBeginRendering"));
             end_rendering_ = reinterpret_cast<PFN_vkCmdEndRendering>(vkGetDeviceProcAddr(device_, "vkCmdEndRendering"));
+            WrapDriverCall<DriverCall::BeginPass>(begin_rendering_);
+            WrapDriverCall<DriverCall::EndPass>(end_rendering_);
         }
         if (dsr::GetRuntime().config.bc_astc)
             LOGI(kTag, "settings bc_astc = 1 (experimental): %s", features_.textureCompressionASTC_LDR
@@ -3565,7 +3596,8 @@ private:
             begin_rendering_ = nullptr;
             end_rendering_ = nullptr;
             rp_fallback_ = true;
-            lean_images_ = dsr::GetRuntime().config.gpu_compression;
+            // On Qualcomm's newer drivers only the passes change: images are made as with dynamic rendering.
+            lean_images_ = dsr::GetRuntime().config.gpu_compression && passes != PassMethod::Qualcomm;
             LOGI(kTag, "no dynamic rendering: using render pass objects instead%s",
                  lean_images_ ? "; storage usage only on images written as storage images" : "");
         }
@@ -5771,10 +5803,18 @@ private:
         Rec([this, i = slot_, reset_occ](VkCommandBuffer) {
             cmd_ = slots_[i].cmd;
             InvalidateBoundState();
+            DriverCost& cost = g_driver_cost;
+            cost.BeginBuffer();
+            const int64_t t0 = cost.on ? DriverCost::Now() : 0;
             vkResetCommandBuffer(cmd_, 0);
+            const int64_t t1 = cost.on ? DriverCost::Now() : 0;
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             vkBeginCommandBuffer(cmd_, &bi);
+            if (cost.on) {
+                cost.Add(DriverCall::Reset, t1 - t0);
+                cost.Add(DriverCall::Begin, DriverCost::Now() - t1);
+            }
             if (reset_occ && slots_[i].occ) vkCmdResetQueryPool(cmd_, slots_[i].occ, 0, slots_[i].occ_capacity);
             if (VkQueryPool ts = slots_[i].ts) {
                 vkCmdResetQueryPool(cmd_, ts, 0, 2);
@@ -6025,6 +6065,7 @@ private:
         }
         if (sl.ts) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sl.ts, 1);
         vkEndCommandBuffer(cmd_);
+        g_driver_cost.EndBuffer();
         VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
@@ -9564,6 +9605,8 @@ private:
             desc_reused_++;
         } else {
             bool persistent = false;
+            const bool timed = g_driver_cost.on;
+            const int64_t t0 = timed ? DriverCost::Now() : 0;
             if (persist_pool_ && persistable && !persist_full_) {
                 VkDescriptorSetAllocateInfo pai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
                 pai.descriptorPool = persist_pool_;
@@ -9578,6 +9621,8 @@ private:
                 skipped_desc_++;
                 return;
             }
+            const int64_t t1 = timed ? DriverCost::Now() : 0;
+            if (timed) g_driver_cost.Add(DriverCall::AllocSets, t1 - t0);
             VkWriteDescriptorSet writes[192];  // at most 36 uniform + 144 texture/image bindings
             uint32_t n = 0;
             for (uint32_t i = 0; i < d.n_ubo && n < 192; i++) {
@@ -9601,6 +9646,7 @@ private:
                 w.pImageInfo = &t.info;
             }
             if (n) vkUpdateDescriptorSets(device_, n, writes, 0, nullptr);
+            if (timed) g_driver_cost.Add(DriverCall::WriteSets, DriverCost::Now() - t1);
             desc_cache_.Insert(dk.h, {sets[0], sets[1]});
             if (persistent) persist_cache_.Insert(dk.h, {sets[0], sets[1]});
         }
@@ -11383,6 +11429,14 @@ private:
         LOGI(kTag, "buffer binds saved (last 10 s): %llu vertex, %llu index",
              (unsigned long long)saved_vertex_binds_, (unsigned long long)saved_index_binds_);
         saved_vertex_binds_ = saved_index_binds_ = 0;
+        {
+            // What one pair of clock reads adds to a timed call.
+            const int64_t c0 = DriverCost::Now();
+            for (int i = 0; i < 255; i++) (void)DriverCost::Now();
+            const double clock_ns = double(DriverCost::Now() - c0) / 256.0;
+            LOGI(kTag, "driver calls (last 10 s, driver_lean %d, %s): %s", int(dsr::GetRuntime().config.driver_lean),
+                 rp_fallback_ ? "render pass objects" : "dynamic rendering", g_driver_cost.Take(clock_ns).c_str());
+        }
         if (rec_started_) {
             LOGI(kTag, "recorder thread: busy %.0f ms in the last 10 s; render thread waited %.0f ms for it; %llu batches "
                  "(%llu woke it); %llu extra descriptor pools; %llu draws without descriptor sets",

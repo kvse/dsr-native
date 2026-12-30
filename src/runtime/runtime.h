@@ -182,6 +182,9 @@ struct RuntimeConfig {
     // early_depth = 1 (settings.txt, default): a depth copy a shader needs mid-pass is made at that pass's start when
     // nothing writes depth before the read (no pass split). 0 = copied where needed (splits the pass).
     bool early_depth = true;
+    // driver_lean = 1 (settings.txt, default): on Qualcomm's own driver, render passes start from objects made once
+    // instead of dynamic rendering, which costs much more there (hle/nvn/pass_method.h). 0 = as before.
+    bool driver_lean = true;
     // performance_mode = 1: the engine's own lower-quality options: low-quality effects, 1024x1024 shadow maps instead
     // of 2048x2048 (read at start-up). The menu also sets render_scale 0.75 when it is turned on.
     bool performance_mode = false;
