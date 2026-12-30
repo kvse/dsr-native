@@ -1345,6 +1345,22 @@ final class Strings {
                 "균형은 경계를 부드럽게 하고 높음은 장면 해상도로 수면을 그립니다. 최고는 반사도 개선하지만 GPU 부하가 늘어납니다.",
                 "均衡可平滑边缘，高以场景分辨率渲染水面。极高还会改善反射并增加 GPU 负载。",
                 "平衡可平滑邊緣，高以場景解析度繪製水面。極高還會改善反射並增加 GPU 負載。");
+        put("refl_t", "Water reflections", "Reflets de l'eau", "Wasserspiegelungen", "Riflessi dell'acqua",
+                "Reflejos del agua", "Reflexos da água", "Отражения в воде", "水面の反射", "물 반사", "水面反射", "水面反射");
+        put("refl_half", "Every 2nd frame", "Une image sur 2", "Jedes 2. Bild", "Un frame su 2", "1 de cada 2 cuadros",
+                "1 a cada 2 quadros", "Через кадр", "2フレームに1回", "2프레임마다", "每2帧一次", "每2幀一次");
+        put("refl_n",
+                "Every 2nd frame costs less, but reflections can lag slightly when the camera moves. Off is the fastest.",
+                "Une image sur 2 coûte moins, mais les reflets peuvent être un peu en retard quand la caméra bouge. Désactivé est le plus rapide.",
+                "Jedes 2. Bild kostet weniger, aber Spiegelungen können bei Kamerabewegungen leicht nachhängen. Aus ist am schnellsten.",
+                "Un frame su 2 pesa meno, ma i riflessi possono restare un po' indietro quando la telecamera si muove. No è il più veloce.",
+                "1 de cada 2 cuadros cuesta menos, pero los reflejos pueden ir algo retrasados al mover la cámara. No es lo más rápido.",
+                "1 a cada 2 quadros custa menos, mas os reflexos podem atrasar um pouco quando a câmera se move. Desligado é o mais rápido.",
+                "«Через кадр» снижает нагрузку, но отражения могут слегка отставать при движении камеры. «Выкл» — самый быстрый вариант.",
+                "2フレームに1回は負荷が下がりますが、カメラを動かすと反射が少し遅れることがあります。オフが最も高速です。",
+                "2프레임마다는 부하가 줄지만 카메라를 움직이면 반사가 약간 늦을 수 있습니다. 끄기가 가장 빠릅니다.",
+                "每2帧一次可降低负载，但镜头移动时反射可能略有延迟。关闭最快。",
+                "每2幀一次可降低負載，但鏡頭移動時反射可能略有延遲。關閉最快。");
         put("shq_t",
                 "Shadow quality",
                 "Qualité des ombres",

@@ -124,7 +124,8 @@ endif()
 
 # ---- tests (host only; on arm64 they also exercise the assembly transition code) ----
 if(NOT ANDROID)
-    set(DSR_TEST_SOURCES tests/runtime_tests.cpp tests/reflection_check_tests.cpp)
+    set(DSR_TEST_SOURCES tests/runtime_tests.cpp tests/reflection_check_tests.cpp
+        tests/reflection_refresh_tests.cpp)
     if(DSR_ARM64)
         list(APPEND DSR_TEST_SOURCES tests/guest_test.S)
     endif()
