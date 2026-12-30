@@ -1,5 +1,6 @@
 #include "common/platform.h"
 
+#include <cerrno>
 #include <cmath>
 #include <algorithm>
 #include <atomic>
@@ -465,6 +466,59 @@ std::atomic<uint64_t> g_frames_shown{0};
 }
 void CountFrameShown() { g_frames_shown.fetch_add(1, std::memory_order_relaxed); }
 uint64_t FramesShown() { return g_frames_shown.load(std::memory_order_relaxed); }
+namespace {
+std::atomic<float> g_gpu_load{-1.0f};
+std::atomic<int64_t> g_gpu_load_at{0};
+int64_t SteadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+// The first line of a small file; false with errno set if it cannot be read.
+bool ReadLine(const std::string& path, std::string* out) {
+    char b[96] = {};
+    FILE* f = fopen(path.c_str(), "re");
+    if (!f) return false;
+    const bool ok = fgets(b, sizeof(b), f) != nullptr;
+    const int err = errno;
+    fclose(f);
+    errno = err;
+    b[strcspn(b, "\r\n")] = 0;
+    *out = b;
+    return ok && b[0];
+}
+}  // namespace
+void SetGpuLoad(float share) {
+    g_gpu_load.store(std::clamp(share, 0.0f, 1.0f), std::memory_order_relaxed);
+    g_gpu_load_at.store(SteadyMs(), std::memory_order_relaxed);
+}
+float GpuLoad() {
+    return SteadyMs() - g_gpu_load_at.load(std::memory_order_relaxed) > 3000 ? -1.0f
+                                                                             : g_gpu_load.load(std::memory_order_relaxed);
+}
+std::string ReadableSensors() {
+    std::string out, v, type;
+    int zones = 0, refused = 0;
+    for (int i = 0; i < 150; i++) {
+        const std::string dir = "/sys/class/thermal/thermal_zone" + std::to_string(i) + "/";
+        errno = 0;
+        if (!ReadLine(dir + "temp", &v)) {
+            if (errno == ENOENT) break;
+            if (++refused >= 5 && zones == 0) break;  // closed on this phone: each try is a line in Android's log
+            continue;
+        }
+        zones++;
+        if (!ReadLine(dir + "type", &type)) type = "?";
+        out += " " + type + "=" + v;
+    }
+    std::string head = "thermal zones: " + std::to_string(zones) + " readable, " + std::to_string(refused) + " refused";
+    for (const char* p : {"/sys/class/power_supply/battery/temp", "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage",
+                          "/sys/class/kgsl/kgsl-3d0/temp", "/sys/kernel/gpu/gpu_busy", "/sys/class/hwmon/hwmon0/temp1_input"}) {
+        errno = 0;
+        const bool ok = ReadLine(p, &v);
+        head += std::string("; ") + p + " " + (ok ? "= " + v : errno == ENOENT ? "missing" : "refused");
+    }
+    return head + (out.empty() ? "" : ";" + out);
+}
 
 void SetPaused(bool paused) {
     {

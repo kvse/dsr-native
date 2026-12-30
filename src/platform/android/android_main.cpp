@@ -1694,6 +1694,11 @@ void JNICALL MenuOpen(JNIEnv*, jclass, jboolean open) {
 
 // Frames shown so far, for the FPS counter (SettingsMenu polls it twice a second).
 jlong JNICALL MenuFrames(JNIEnv*, jclass) { return jlong(dsr::platform::FramesShown()); }
+// FPS counter, detailed: GPU load in percent, -1 = not known.
+jint JNICALL MenuGpuLoad(JNIEnv*, jclass) {
+    const float v = dsr::platform::GpuLoad();
+    return v < 0 ? -1 : jint(v * 100.0f + 0.5f);
+}
 // FPS counter, detailed: the newest frame times of a series (0: the game's frames, 1: on screen) into `out`.
 jint JNICALL MenuFrameGraph(JNIEnv* env, jclass, jint series, jfloatArray out) {
     if (!out) return 0;
@@ -1876,6 +1881,7 @@ void StartSettingsMenu(android_app* app, const std::string& base, const dsr::Run
         {const_cast<char*>("nativeMenuOpen"), const_cast<char*>("(Z)V"), reinterpret_cast<void*>(&MenuOpen)},
         {const_cast<char*>("nativeScreenOff"), const_cast<char*>("(Z)V"), reinterpret_cast<void*>(&ScreenOff)},
         {const_cast<char*>("nativeFrames"), const_cast<char*>("()J"), reinterpret_cast<void*>(&MenuFrames)},
+        {const_cast<char*>("nativeGpuLoad"), const_cast<char*>("()I"), reinterpret_cast<void*>(&MenuGpuLoad)},
         {const_cast<char*>("nativeFrameGraph"), const_cast<char*>("(I[F)I"), reinterpret_cast<void*>(&MenuFrameGraph)},
         {const_cast<char*>("nativeGpuHasBc"), const_cast<char*>("()I"), reinterpret_cast<void*>(&MenuGpuHasBc)},
         {const_cast<char*>("nativeBuildId"), const_cast<char*>("()Ljava/lang/String;"), reinterpret_cast<void*>(&MenuBuildId)},
@@ -2046,6 +2052,7 @@ bool g_start_retry = false;  // StartGame wants another try on the next poll tim
 void StartThermalWatch() {
     std::thread([] {
         pthread_setname_np(pthread_self(), "dsr-thermal");
+        LOGI(kTag, "sensors this app may read: %s", dsr::platform::ReadableSensors().c_str());
         void* lib = dlopen("libandroid.so", RTLD_NOW);
         using Acquire = void* (*)();
         using Status = int (*)(void*);

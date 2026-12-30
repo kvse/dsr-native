@@ -98,6 +98,12 @@ void ReleaseInheritedPin();
 // Frames shown on screen so far (counted at each present): read by the FPS counter overlay.
 void CountFrameShown();
 uint64_t FramesShown();
+// GPU load for the detailed FPS counter: the share of the last second (0 to 1) in which the GPU ran our work, from the
+// renderer's timestamps. GpuLoad: -1 = not measured (no timestamps) or older than 3 s (paused).
+void SetGpuLoad(float share);
+float GpuLoad();
+// One line for the log: which of the phone's temperature and GPU load files this app may read (most phones: none).
+std::string ReadableSensors();
 
 void SetPaused(bool paused);
 bool IsPaused();
