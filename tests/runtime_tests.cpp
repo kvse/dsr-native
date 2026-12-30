@@ -2380,6 +2380,7 @@ int RunSharpUseTests();  // sharp_use_tests.cpp
 int RunDrawLookupTests();  // draw_lookup_tests.cpp
 int RunShaderCachePathTests();  // shader_cache_path_tests.cpp
 int RunTouchFaceTests();  // touch_face_tests.cpp
+int RunDriverCostTests();  // driver_cost_tests.cpp
 
 int main() {
     TestWater();
@@ -2454,6 +2455,11 @@ int main() {
         const int failed = RunTouchFaceTests();
         g_failures += failed;
         printf("%-20s %s\n", "touch_face", failed ? "FAILED" : "ok");
+    }
+    {
+        const int failed = RunDriverCostTests();
+        g_failures += failed;
+        printf("%-20s %s\n", "driver_cost", failed ? "FAILED" : "ok");
     }
 #if !defined(__aarch64__)
     printf("%-20s skipped (not arm64)\n", "abi_arm64");
