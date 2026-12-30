@@ -1,0 +1,4 @@
+plugins { id 'com.android.application' }
+android { namespace 'com.dsrnative.app'; compileSdk 34
+  defaultConfig { applicationId 'com.dsrnative.countertest'; minSdk 29; targetSdk 34; versionCode 1; versionName '1' }
+  lint { abortOnError false; checkReleaseBuilds false } }
