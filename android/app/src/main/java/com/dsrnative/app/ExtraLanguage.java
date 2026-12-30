@@ -26,7 +26,7 @@ import java.util.zip.CRC32;
 /**
  * Languages the game does not have (issue #185). The game runs in English and reads these files instead of its English
  * ones (runtime/archive_overlay.h). They are made once on the phone from the player's own game files: the app only
- * brings the translation (assets/languages/&lt;code&gt;.txt) and a font for its letters (Vazirmatn, SIL Open Font License,
+ * brings the translation (assets/languages/&lt;code&gt;.txt) and a font for its letters (Vazirmatn Bold, SIL Open Font License,
  * assets/fonts; Android's own fonts for letters it does not have). A file
  * languages/&lt;code&gt;.txt in the app's folder (Download/DSRNative) is used instead of the app's own translation. Made
  * again when the translation, the game files, Android's fonts (a system update) or this code change.
@@ -36,7 +36,7 @@ final class ExtraLanguage {
 
     private static final String TAG = "dsr";
     /** Raise when LanguagePack or this class change what the files hold. */
-    private static final int VERSION = 3;
+    private static final int VERSION = 4;
     private static final String[] TEXTS = {"/msg/ENGLISH/item.msgbnd.dcx", "/msg/ENGLISH/menu.msgbnd.dcx"};
     /** Each font's letters table and sheets, for handheld and docked (_H) mode. */
     private static final String[] FONTS = {"/font/ENGLISH/DSFont24", "/font/ENGLISH/TalkFont24"};
@@ -126,7 +126,7 @@ final class ExtraLanguage {
 
         AndroidPen(Context context) {
             try {
-                mPaint.setTypeface(Typeface.createFromAsset(context.getAssets(), "fonts/Vazirmatn-Medium.ttf"));
+                mPaint.setTypeface(Typeface.createFromAsset(context.getAssets(), "fonts/Vazirmatn-Bold.ttf"));
             } catch (RuntimeException e) {
                 Log.w(TAG, "language: the app's font did not load, Android's is used", e);
             }
