@@ -75,6 +75,7 @@
 #include "hle/nvn/etc_encode.h"
 #include "hle/nvn/parallel.h"
 #include "hle/nvn/reflection_check.h"
+#include "hle/nvn/reflection_r4.h"
 #include "hle/nvn/reflection_clip.h"
 #include "runtime/runtime.h"
 #include "hle/nvn/layout.h"
@@ -1441,6 +1442,22 @@ public:
     std::string prof_label_[kProfMax];  // label of the interval starting at timestamp i ("": not counted)
     uint64_t prof_draws_[kProfMax] = {};
     uint64_t prof_presented_ = 0;
+    struct R4Profile {
+        bool enabled = false;
+        r4::Mode mode = r4::Mode::Normal;
+        unsigned draws = 0, changed = 0, width = 0, height = 0;
+        uint64_t frame = 0, indices = 0, target = 0;
+        bool mixed = false, sampled = false;
+    } r4_profile_;
+    unsigned r4_step_ = 0;
+    uint64_t r4_next_uv_ = 0;
+    bool R4Enabled() const {
+        const auto& cfg = dsr::GetRuntime().config;
+        return cfg.r4_diagnostics && cfg.reflections == 0 && !capture_active_;
+    }
+    r4::Mode R4Mode() const {
+        return prof_state_ == kProfRecording && r4_profile_.enabled ? r4_profile_.mode : r4::Mode::Normal;
+    }
     bool prof_frame_start_ = false;  // no list since the last Present
     std::chrono::steady_clock::time_point prof_next_{};
     // The biggest draw of each interval (vertices x instances): which shaders an expensive pass runs (#147: one draw
@@ -1488,6 +1505,12 @@ public:
             EndRendering();
             Rec([pool = prof_pool_](VkCommandBuffer cb) { vkCmdResetQueryPool(cb, pool, 0, kProfMax); });
             prof_count_ = 0;
+            r4_profile_ = {};
+            if (R4Enabled()) {
+                r4_profile_.enabled = true;
+                r4_profile_.frame = present_count_;
+                r4_profile_.mode = r4::Step(r4_step_);
+            }
             prof_state_ = kProfRecording;
         }
         if (prof_state_ == kProfRecording) {
@@ -1568,7 +1591,8 @@ public:
                                        : VK_ERROR_UNKNOWN;
         if (r == VK_NOT_READY && presented_ < prof_presented_ + 30) return;
         prof_state_ = kProfIdle;
-        prof_next_ = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        prof_next_ = std::chrono::steady_clock::now() +
+                     std::chrono::milliseconds(r4_profile_.enabled ? 1250 : 10000);
         if (r != VK_SUCCESS) return;
         struct Agg {
             double ms = 0, top_ms = -1;
@@ -1592,6 +1616,33 @@ public:
             }
             total += ms;
             if (prof_label_[i] != "between passes") passes++;
+        }
+        if (r4_profile_.enabled && r4_profile_.draws) {
+            const auto& p = r4_profile_;
+            double mirror = 0, reference = 0;
+            unsigned segments = 0;
+            for (const auto& [label, a] : by) {
+                if (label.rfind("water reflection ", 0) == 0) {
+                    mirror += a.ms;
+                    segments += a.passes;
+                }
+            }
+            auto blur = [&](unsigned divisor, unsigned count) {
+                const auto key = std::to_string(p.width / divisor) + "x" + std::to_string(p.height / divisor) + " fmt 37";
+                auto it = by.find(key);
+                return it != by.end() && it->second.passes == count && it->second.draws == count ? it->second.ms : 0.;
+            };
+            double a = blur(1, 9), b = blur(2, 4);
+            if (a && b) reference = a + b;
+            bool off = p.mode == r4::Mode::Off;
+            bool valid = p.sampled && !p.mixed && prof_count_ < kProfMax && (off ? !segments : segments && mirror > 0) &&
+                         (p.mode == r4::Mode::Normal || p.changed == p.draws);
+            LOGI(kTag, "R4A frame=%llu mode=%s target=%llu base=%ux%u valid=%d draws=%u changed=%u indices=%llu "
+                       "segments=%u reflection_ms=%.4f frame_ms=%.4f blur_ms=%.4f normalized=%.4f",
+                 (unsigned long long)p.frame, r4::Name(p.mode), (unsigned long long)p.target, p.width, p.height,
+                 int(valid), p.draws, p.changed, (unsigned long long)p.indices, segments, mirror, total, reference,
+                 reference ? mirror / reference : -1.);
+            ++r4_step_;  // never get stuck on an unsupported test or advance during menus
         }
         std::vector<std::pair<double, std::string>> v;
         for (auto& [label, a] : by) {
@@ -2278,7 +2329,7 @@ private:
         if (post_set_layout_) vkDestroyDescriptorSetLayout(d, post_set_layout_, nullptr);
         for (auto& [k, sh] : shaders_)
             if (sh.module) vkDestroyShaderModule(d, sh.module, nullptr);
-        for (VkShaderModule m : {post_vs_, post_fsr_vs_, water_shader_.module})
+        for (VkShaderModule m : {post_vs_, post_fsr_vs_, water_shader_.module, r4_flat_.module})
             if (m) vkDestroyShaderModule(d, m, nullptr);
         for (VkShaderModule m : post_fs_)
             if (m) vkDestroyShaderModule(d, m, nullptr);
@@ -3748,13 +3799,23 @@ private:
     }
 
     // ---- streaming buffer: per-list copies of vertex/index/uniform data and upload staging -------------------
+    bool r4_storage_ = true;
+    bool r4_barrier_ = false;
     bool CreateStream() {
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size = kStreamSize + kMaxUniformRange;  // slack: a uniform range may start anywhere in the stream
         bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;  // destination of texture -> buffer readbacks
-        if (vkCreateBuffer(device_, &bi, nullptr, &stream_) != VK_SUCCESS) return false;
+        if (R4Enabled() && features_.fragmentStoresAndAtomics && r4_storage_)
+            bi.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        else r4_storage_ = false;
+        if (vkCreateBuffer(device_, &bi, nullptr, &stream_) != VK_SUCCESS) {
+            if (!r4_storage_) return false;
+            r4_storage_ = false;
+            bi.usage &= ~VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+            if (vkCreateBuffer(device_, &bi, nullptr, &stream_) != VK_SUCCESS) return false;
+        }
         VkMemoryRequirements req;
         vkGetBufferMemoryRequirements(device_, stream_, &req);
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -3900,10 +3961,11 @@ private:
         VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16384},
                                         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16384},
                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024},
-                                        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 16384}};
+                                        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 16384},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8}};
         VkDescriptorPoolCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         ci.maxSets = 4096;
-        ci.poolSizeCount = 4;
+        ci.poolSizeCount = r4_storage_ && dsr::GetRuntime().config.r4_diagnostics ? 5 : 4;
         ci.pPoolSizes = sizes;
         VkDescriptorPool pool = VK_NULL_HANDLE;
         if (vkCreateDescriptorPool(device_, &ci, nullptr, &pool) != VK_SUCCESS) return VK_NULL_HANDLE;
@@ -5578,7 +5640,7 @@ private:
         VkBuffer index_buf = VK_NULL_HANDLE;
         VkDeviceSize index_off = 0;
         VkIndexType index_type = VK_INDEX_TYPE_UINT32;
-        bool indexed = false;
+        bool indexed = false, uv_probe = false;
         uint32_t count = 0, instances = 0, first_vertex = 0, base_instance = 0;
         int32_t vertex_offset = 0;
         uint32_t query = UINT32_MAX;  // occlusion query index (captures)
@@ -6293,6 +6355,17 @@ private:
     // Writes the finished readbacks of a slot to game memory (its fence has signalled).
     void DeliverReadbacks(Slot& sl) {
         const bool lost = Lost();  // the GPU's data cannot be trusted: only the CPU's values are written
+        if (sl.uv.active && !lost) {
+            const auto& u = sl.uv;
+            auto c = r4::Summarize(reinterpret_cast<const uint32_t*>(sl.ptr + u.offset));
+            LOGI(kTag, "R4B frame=%llu target=%llu recorded=%d draws=%u indices=%llu "
+                       "material=%ux%u fragments=%u taps=%u outside01=%u "
+                       "tiles=%u/1024 rect=%u,%u..%u,%u area=%u/1024",
+                 (unsigned long long)u.frame, (unsigned long long)u.target, int(u.recorded), u.draws,
+                 (unsigned long long)u.indices, u.extent.width, u.extent.height,
+                 c.fragments, c.taps, c.outside, c.tiles, c.left, c.top, c.right, c.bottom, c.Rectangle());
+        }
+        sl.uv.active = false;
         for (const Readback& rb : sl.readbacks) {
             if (lost && rb.report < 0) continue;
             if (rb.report >= 0) {
@@ -7147,6 +7220,16 @@ private:
                     end_rendering_(cb);
             });
             rendering_ = false;
+            if (r4_barrier_) {
+                r4_barrier_ = false;
+                Rec([](VkCommandBuffer cb) {
+                    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                         0, 1, &mb, 0, nullptr, 0, nullptr);
+                });
+            }
             pass_breaks_[line]++;
             ended_key_ = rendering_key_;
             ended_line_ = line;
@@ -7563,7 +7646,7 @@ private:
     Shader* GetShader(const ShaderCode& code, const shader::TranslateOptions& opt, bool async = false) {
         const uint32_t parts[7] = {uint32_t(code.hash), uint32_t(code.hash >> 32), opt.int_attrib_mask,
                                    opt.signed_attrib_mask, uint32_t(opt.gl_depth_range),
-                                   uint32_t(opt.alpha_func) | (opt.debug_outputs ? 0x100u : 0u) |
+                                   uint32_t(opt.alpha_func) | (opt.debug_outputs ? 0x100u : 0u) | (opt.reflection_uv ? 0x200u : 0u) |
                                        (uint32_t(opt.depth_test_func) << 12),  // the depth test variant is its own shader
                                    opt.manual_filter_mask};
         Key64 fk;
@@ -7582,7 +7665,7 @@ private:
         }
         Shader& s = shaders_[key];
         memcpy(s.disk_key.w, parts, sizeof(parts));
-        s.cacheable = !opt.debug_outputs;
+        s.cacheable = !opt.debug_outputs && !opt.reflection_uv;
         shader::TranslateResult r;
         if (s.cacheable && shader::DiskCache().Find(s.disk_key, &r)) {
             shaders_from_disk_++;
@@ -7713,8 +7796,8 @@ private:
     bool DynamicUniforms(const shader::ShaderInfo& info) const {
         return uint32_t(__builtin_popcount(info.cbuf_mask)) <= props_.limits.maxDescriptorSetUniformBuffersDynamic / 2;
     }
-    VkDescriptorSetLayout SetLayout(VkShaderStageFlags stage, const shader::ShaderInfo& info) {
-        const uint32_t stage_key = uint32_t(stage) | (DynamicUniforms(info) ? 0x80000000u : 0);
+    VkDescriptorSetLayout SetLayout(VkShaderStageFlags stage, const shader::ShaderInfo& info, bool uv = false) {
+        const uint32_t stage_key = uint32_t(stage) | (uv ? 0x40000000u : 0) | (DynamicUniforms(info) ? 0x80000000u : 0);
         const uint64_t fast_key = (uint64_t(info.cbuf_mask) << 40) ^ (uint64_t(info.texture_mask) << 20) ^
                                   (uint64_t(info.shadow_mask) * 0x9E3779B97F4A7C15ull) ^ (uint64_t(info.image_mask) << 58) ^
                                   uint64_t(stage_key);
@@ -7737,6 +7820,7 @@ private:
         }
         for (uint32_t i = 0; i < 8; i++)
             if (info.image_mask >> i & 1) b.push_back({96 + i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, stage, nullptr});
+        if (uv) b.push_back({r4::Binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stage, nullptr});
         VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         ci.bindingCount = uint32_t(b.size());
         ci.pBindings = b.data();
@@ -8140,6 +8224,8 @@ private:
     struct WaterFrame {
         uint64_t address = 0, plane = 0, reduced = 0, surface = 0, reflection = 0;
         int w = 0, h = 0;
+        unsigned mirror_draws = 0;
+        uint64_t mirror_indices = 0;
         bool before = false, full = false;
     } water_;
     struct WaterDraw {
@@ -8148,8 +8234,30 @@ private:
         Image* sample = nullptr;
         uint64_t surface = 0;
         bool full = false, resolve = false, composite = false, mirror = false, skip = false;
+        uint64_t material_source = 0;
     };
-    Shader water_shader_;
+    Shader water_shader_, r4_flat_;
+    // Constant colour variant for a diagnostic frame. Reuse the normal layout, vertex
+    // shader, draws and attachments. Replacing the FS also removes discard/texture work.
+    bool R4FlatShader() {
+        if (r4_flat_.ok) return true;
+        spv::Builder b;
+        b.Capability(SpvCapabilityShader);
+        auto fn = b.NewId(), label = b.NewId(), vec = b.TypeVector(b.TypeFloat(), 4);
+        auto out = b.Variable(b.TypePointer(SpvStorageClassOutput, vec), SpvStorageClassOutput);
+        b.Decorate(out, SpvDecorationLocation, {0});
+        b.EntryPoint(SpvExecutionModelFragment, fn, "main", {out});
+        b.ExecutionMode(fn, SpvExecutionModeOriginUpperLeft);
+        auto zero = b.ConstFloat(0), one = b.ConstFloat(1);
+        b.Op(SpvOpStore, {out, b.ConstComposite(vec, {zero, zero, zero, one})});
+        b.Op(SpvOpReturn, {});
+        auto words = b.Finish(fn, label);
+        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        ci.pCode = words.data();
+        ci.codeSize = words.size() * sizeof(uint32_t);
+        r4_flat_.ok = vkCreateShaderModule(device_, &ci, nullptr, &r4_flat_.module) == VK_SUCCESS;
+        return r4_flat_.ok;
+    }
     Image water_before_, water_surface_, water_reflection_, water_z_;
     uint64_t reflection_source_ = 0;
     unsigned reflections_blank_ = 0, reflection_draws_skipped_ = 0;  // settings `reflections` 2
@@ -8282,7 +8390,16 @@ private:
             d.mirror = true;
             // Into an image of our own: larger (Ultra), or empty (settings `reflections` 2: nothing is drawn, the
             // water shows the colour the game clears its reflection to).
-            const bool off = dsr::GetRuntime().config.reflections == 2;
+            if (prof_state_ == kProfRecording && r4_profile_.enabled) {
+                auto& q = r4_profile_;
+                if (q.draws && q.target != c->serial) q.mixed = true;
+                q.target = c->serial;
+                q.width = c->width;
+                q.height = c->height;
+                ++q.draws;
+                q.indices += uint64_t(p.count) * p.instances;
+            }
+            const bool off = dsr::GetRuntime().config.reflections == 2 || R4Mode() == r4::Mode::Off;
             if (!plan.reflections && !off) return;
             if (!f.reflection) {
                 const int w = plan.reflections ? f.w / 2 : c->width, h = plan.reflections ? f.h / 2 : c->height;
@@ -8332,6 +8449,9 @@ private:
             !st_.depth.depth_write && !st_.depth.stencil_test && !(st_.color.blend_enable & 1)) {
             d.surface = c->serial;
             reflection_source_ = input->serial;
+            d.material_source = input->serial;
+            if (prof_state_ == kProfRecording && r4_profile_.enabled && input->serial == r4_profile_.target)
+                r4_profile_.sampled = true;
             if (f.reflection == input->serial && water_reflection_.written) d.sample = &water_reflection_;
             if (plan.full && WaterTarget(water_surface_, *c, f.w, f.h)) {
                 d.original = {uint32_t(c->width), uint32_t(c->height)};
@@ -8800,6 +8920,7 @@ private:
         const int water_mode = dsr::GetRuntime().config.enhanced_water;
         if (!sharp_src && !debug_fx) PrepareWater(water_mode, p, colors, depth, fs, shader_depth_test, water);
         if (water.skip) {
+            if (R4Mode() == r4::Mode::Off) ++r4_profile_.changed;
             ++reflection_draws_skipped_;
             reflection_indices_skipped_ += uint64_t(p.count) * p.instances;
             drawn_++;  // keeps the phase timing's one in 8 draws even
@@ -9373,8 +9494,46 @@ private:
         if ((dsr::GetRuntime().config.hole_test & 1) && st_.program[1] &&
             (st_.program[1]->hash == 0x6f634579337b2b69ull || st_.program[1]->hash == 0x3fc1b1baa8114318ull))
             st_.depth.depth_test = false;
-        VkPipeline pipeline = GetPipeline(vs, fs, vin, topology, color_formats, depth ? depth->nvn_format : 0,
-                                          depth_format, layout);
+        const auto experiment = water.mirror ? R4Mode() : r4::Mode::Normal;
+        Shader* test = nullptr;
+        if (experiment == r4::Mode::Flat && fs->module && !fs->info.writes_depth && !fs->info.image_mask &&
+            !shader_depth_test && R4FlatShader()) test = &r4_flat_;
+        // UV feedback runs on separate, unprofiled frames. No GPU wait or synchronous readback.
+        // Try the extra pipeline first, falling back to the original while it compiles.
+        VkDeviceSize uv_offset = VK_WHOLE_SIZE;
+        VkPipelineLayout trial_layout = layout;
+        VkDescriptorSetLayout uv_set = VK_NULL_HANDLE;
+        const auto alignment = std::max<VkDeviceSize>(4, props_.limits.minStorageBufferOffsetAlignment);
+        if (water.material_source && R4Enabled() && prof_state_ != kProfRecording &&
+            present_count_ >= r4_next_uv_ && !slots_[slot_].uv.active) {
+            r4_next_uv_ = present_count_ + 120;
+            if (r4_storage_ && depth && !shader_depth_test && !fs->info.writes_depth && !fs->info.image_mask &&
+                !manual_filter && !debug_fx && !(dsr::GetRuntime().config.hole_test) &&
+                StreamRemaining() >= alignment + r4::Bytes) {
+                auto opt = fopt;
+                opt.reflection_uv = true;
+                Shader* uv = GetShader(*st_.program[1], opt);
+                if (uv->ok) {
+                    uv_set = SetLayout(VK_SHADER_STAGE_FRAGMENT_BIT, uv->info, true);
+                    if (uv_set) trial_layout = PipelineLayout(vsl, uv_set);
+                    if (uv_set && trial_layout) test = uv;
+                }
+            }
+            if (!test) LOGI(kTag, "R4B unavailable: storage=%d shaderDepth=%d manual=%x depth=%d",
+                            int(r4_storage_), int(shader_depth_test), manual_filter, int(depth != nullptr));
+        }
+        VkPipeline pipeline = test ? GetPipeline(vs, test, vin, topology, color_formats, depth ? depth->nvn_format : 0,
+                                                 depth_format, trial_layout) : VK_NULL_HANDLE;
+        // Never omit the real draw while a diagnostic pipeline is compiling or unavailable.
+        if (pipeline && uv_set) {
+            fsl = uv_set;
+            layout = trial_layout;
+            uv_offset = StreamAlloc(r4::Bytes, alignment);  // space checked above; must not flush
+            memset(stream_ptr_ + uv_offset, 0, r4::Bytes);
+            ubo_writes.push_back({1, r4::Binding, {stream_, uv_offset, r4::Bytes}, false, 0});
+        } else if (pipeline) ++r4_profile_.changed;
+        else pipeline = GetPipeline(vs, fs, vin, topology, color_formats, depth ? depth->nvn_format : 0,
+                                    depth_format, layout);
         st_.depth.depth_test = saved_depth_test;
         st_.color.blend_enable = saved_blend_enable;
         st_.channel.mask = saved_mask;
@@ -9476,6 +9635,12 @@ private:
             const int b = std::min(int(extent.height), int(std::ceil(float(sc.offset.y + int(sc.extent.height)) * ky)));
             sc.offset = {std::max(0, l), std::max(0, t)};
             sc.extent = {uint32_t(std::max(0, r - sc.offset.x)), uint32_t(std::max(0, b - sc.offset.y))};
+        }
+        if (experiment == r4::Mode::Quarter || experiment == r4::Mode::Pixel) {
+            auto& sc = d.dyn.sc;
+            r4::Narrow(experiment, extent.width, sc.offset.x, sc.extent.width);
+            r4::Narrow(experiment, extent.height, sc.offset.y, sc.extent.height);
+            ++r4_profile_.changed;
         }
         d.push[0] = st_.alpha_ref;
         d.indexed = use_indices;
@@ -9627,6 +9792,12 @@ private:
         VbBind vb[16];
         for (const VkVertexInputBindingDescription& b : vin.bindings)
             vb[d.n_vb++] = {b.binding, vb_bufs[b.binding], vb_offsets[b.binding]};
+        if (uv_offset != VK_WHOLE_SIZE) {
+            slots_[slot_].uv = {true, false, uv_offset, present_count_, water.material_source, extent,
+                                water_.mirror_draws, water_.mirror_indices};
+            d.uv_probe = true;
+            r4_barrier_ = true;
+        }
         QueueDraw(d, vb, tex_writes, ubo_writes);
         // `hole_test` 8 (square holes): every draw into a reduced-size target gets a render pass of its own.
         if ((dsr::GetRuntime().config.hole_test & 8) && extent.width <= 640) EndRendering();
@@ -9704,6 +9875,8 @@ private:
             }
         }
         if (water.mirror) {
+            ++water_.mirror_draws;
+            water_.mirror_indices += uint64_t(p.count) * p.instances;
             ++reflection_stats_.draws;
             if (p.count >= 10000) {
                 ++reflection_stats_.large;
@@ -9872,7 +10045,8 @@ private:
                 w.dstSet = sets[u.set];
                 w.dstBinding = u.binding;
                 w.descriptorCount = 1;
-                w.descriptorType = u.dynamic ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                w.descriptorType = u.binding == r4::Binding ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER :
+                                   u.dynamic ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
                 w.pBufferInfo = &u.info;
             }
             for (uint32_t i = 0; i < d.n_tex && n < 192; i++) {
@@ -9925,6 +10099,7 @@ private:
         } else {
             vkCmdDraw(cb, d.count, d.instances, d.first_vertex, d.base_instance);
         }
+        if (d.uv_probe) slots_[rec_slot_].uv.recorded = true;
         if (d.query != UINT32_MAX) vkCmdEndQuery(cb, query_pool_, d.query);
         if (d.occ_pool) vkCmdEndQuery(cb, d.occ_pool, d.occ_q);
     }
@@ -14489,6 +14664,14 @@ private:
         VkFence fence = VK_NULL_HANDLE;
         bool pending = false;
         std::vector<Readback> readbacks;
+        struct {
+            bool active = false, recorded = false;
+            VkDeviceSize offset = 0;
+            uint64_t frame = 0, target = 0;
+            VkExtent2D extent{};
+            unsigned draws = 0;
+            uint64_t indices = 0;
+        } uv;
         VkQueryPool ts = VK_NULL_HANDLE;  // GPU time of the submission (start, end)
         VkQueryPool occ = VK_NULL_HANDLE;  // skip_hidden: occlusion queries of the submission's draws
         bool reset_probe = true;

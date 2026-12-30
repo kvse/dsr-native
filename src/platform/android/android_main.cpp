@@ -962,6 +962,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "fxaa")) cfg->fxaa = std::clamp(v, 0, 2);
             else if (!strcmp(key, "fsr")) cfg->fsr = v != 0;
             else if (!strcmp(key, "fsr_half")) cfg->fsr_half = v != 0;
+            else if (!strcmp(key, "r4_diagnostics")) cfg->r4_diagnostics = v == 1;
             else if (!strcmp(key, "reflection_optimizations")) cfg->reflection_optimizations = std::clamp(v, 0, 3);
             else if (!strcmp(key, "reflections")) cfg->reflections = v == 2 ? 2 : 0;
             else if (!strcmp(key, "enhanced_water")) cfg->enhanced_water = std::clamp(v, 0, 3);
@@ -1112,6 +1113,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
     LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, depth_discard %d, pvr_safe %d, perf_hints %d, pipeline_preload %d",
          cfg->cpu_scaling, cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu), int(cfg->depth_discard),
          int(cfg->pvr_safe), int(cfg->perf_hints), int(cfg->pipeline_preload));
+    if (cfg->r4_diagnostics) LOGI(kTag, "R4 diagnostics enabled: single-frame reflection tests change the picture");
     LOGI(kTag, "settings: early_depth %d, enhanced_water %d, reflection_optimizations %d, reflections %d, texture_memo %d, driver_lean %d, early_depth_multi %d",
          int(cfg->early_depth), cfg->enhanced_water, cfg->reflection_optimizations, cfg->reflections,
          int(cfg->texture_memo), int(cfg->driver_lean), int(cfg->early_depth_multi));

@@ -44,6 +44,7 @@ struct TranslateOptions {
     uint32_t manual_filter_mask = 0;
     bool debug_outputs = false;
     uint32_t debug_slot = 2;
+    bool reflection_uv = false;  // transient diagnostic variant, never stored on disk
 };                                    // block offset 0 (fragment stage)
 
 struct ShaderInfo {

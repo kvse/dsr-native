@@ -10,6 +10,7 @@
 // research); semantics notes are inline.
 
 #include "hle/nvn/shader/translator.h"
+#include "hle/nvn/reflection_r4.h"
 
 #include <algorithm>
 #include <cstring>
@@ -219,6 +220,11 @@ public:
         b_.EntryPoint(model, main_, "main", interface_);
         if (stage_ == Stage::Fragment) {
             b_.ExecutionMode(main_, SpvExecutionModeOriginUpperLeft);
+            if (opt_.reflection_uv) {
+                if (!uv_samples_ || info_.writes_depth || info_.image_mask || opt_.depth_test_func)
+                    return Fail(r, "R4 unsupported material");
+                b_.ExecutionMode(main_, SpvExecutionModeEarlyFragmentTests);
+            }
             if (info_.writes_depth) b_.ExecutionMode(main_, SpvExecutionModeDepthReplacing);
         }
         r.spirv = b_.Finish(main_, first_label_);
@@ -585,6 +591,45 @@ private:
         return b_.ConstUint(0);
     }
 
+    // R4B uses a separate, transient variant on a read-only depth-tested material.
+    // SPIR-V 1.0 storage buffer. Count actual sample centers before sampler addressing;
+    // out-of-range UVs are kept separate rather than guessed from a clamp or wrap mode.
+    Id uv_stats_ = 0;
+    unsigned uv_samples_ = 0;
+    void CountUV(Id index) {
+        if (!uv_stats_) {
+            Id array = b_.TypeArray(t_u32_, r4::Words);
+            b_.Decorate(array, SpvDecorationArrayStride, {4});
+            Id type = b_.TypeStruct({array});
+            b_.Decorate(type, SpvDecorationBufferBlock);
+            b_.MemberDecorate(type, 0, SpvDecorationOffset, {0});
+            uv_stats_ = b_.Variable(b_.TypePointer(SpvStorageClassUniform, type), SpvStorageClassUniform);
+            b_.Decorate(uv_stats_, SpvDecorationDescriptorSet, {DescriptorSet()});
+            b_.Decorate(uv_stats_, SpvDecorationBinding, {r4::Binding});
+        }
+        Id ptr = b_.OpResult(SpvOpAccessChain, b_.TypePointer(SpvStorageClassUniform, t_u32_),
+                             {uv_stats_, b_.ConstUint(0), index});
+        b_.OpResult(SpvOpAtomicIAdd, t_u32_, {ptr, b_.ConstUint(SpvScopeDevice), b_.ConstUint(0), b_.ConstUint(1)});
+    }
+    void SampleUV(Id uv) {
+        Id valid = b_.ConstBool(true), xy[2];
+        for (unsigned i = 0; i < 2; ++i) {
+            Id v = b_.OpResult(SpvOpCompositeExtract, t_f32_, {uv, i});
+            Id lo = b_.OpResult(SpvOpFOrdGreaterThanEqual, t_bool_, {v, b_.ConstFloat(0)});
+            Id hi = b_.OpResult(SpvOpFOrdLessThanEqual, t_bool_, {v, b_.ConstFloat(1)});
+            Id ok = b_.OpResult(SpvOpLogicalAnd, t_bool_, {lo, hi});
+            valid = b_.OpResult(SpvOpLogicalAnd, t_bool_, {valid, ok});
+            Id safe = b_.OpResult(SpvOpSelect, t_f32_, {ok, v, b_.ConstFloat(0)});
+            Id scaled = b_.OpResult(SpvOpFMul, t_f32_, {safe, b_.ConstFloat(float(r4::Grid))});
+            Id bin = b_.OpResult(SpvOpConvertFToU, t_u32_, {scaled});
+            xy[i] = b_.Glsl(t_u32_, G::kUMin, {bin, b_.ConstUint(r4::Grid - 1)});
+        }
+        Id row = b_.OpResult(SpvOpIMul, t_u32_, {xy[1], b_.ConstUint(r4::Grid)});
+        Id cell = b_.OpResult(SpvOpIAdd, t_u32_, {row, xy[0]});
+        CountUV(b_.OpResult(SpvOpSelect, t_u32_, {valid, cell, b_.ConstUint(r4::Outside)}));
+        ++uv_samples_;
+    }
+
     // ---- exit ---------------------------------------------------------------------------------------------
     void EmitExit() {
         if (stage_ == Stage::Fragment) {
@@ -615,6 +660,14 @@ private:
                 b_.Op(SpvOpKill, {});
                 b_.Label(cont);
                 info_.uses_discard = true;
+            }
+            if (opt_.reflection_uv) {
+                Id fc = BuiltinVar(&frag_coord_, SpvStorageClassInput, t_v4f_, SpvBuiltInFragCoord, "gl_FragCoord");
+                Id pos = b_.OpResult(SpvOpLoad, t_v4f_, {fc});
+                Id x = b_.OpResult(SpvOpCompositeExtract, t_f32_, {pos, 0});
+                Id col = b_.OpResult(SpvOpConvertFToU, t_u32_, {x});
+                Id shard = b_.OpResult(SpvOpBitwiseAnd, t_u32_, {col, b_.ConstUint(255)});
+                CountUV(b_.OpResult(SpvOpIAdd, t_u32_, {shard, b_.ConstUint(r4::Fragments)}));
             }
             uint32_t reg = 0;
             if (opt_.debug_outputs && (omap & 0xF)) {
@@ -916,6 +969,10 @@ private:
         SpvOp op = dc ? (implicit ? SpvOpImageSampleDrefImplicitLod : SpvOpImageSampleDrefExplicitLod)
                       : (implicit ? SpvOpImageSampleImplicitLod : SpvOpImageSampleExplicitLod);
         Id result = b_.OpResult(op, dc ? t_f32_ : t_v4f_, args);
+        if (opt_.reflection_uv && slot == 0) {
+            if (dc || array || dim != TexDim::D2 || offset_operand_mask) Error("R4 unsupported UV form");
+            else SampleUV(coords);
+        }
         if (opt_.debug_outputs && slot == opt_.debug_slot && stage_ == Stage::Fragment) {
             if (!debug_tex_) debug_tex_ = b_.LocalVariable(b_.TypePointer(SpvStorageClassFunction, t_f32_), b_.ConstFloat(-2.0f));
             b_.Op(SpvOpStore, {debug_tex_, dc ? result : b_.OpResult(SpvOpCompositeExtract, t_f32_, {result, 0u})});
@@ -958,6 +1015,7 @@ private:
         if (dim == TexDim::Cube) return Error("texel fetch from a cube map");
         if (known_[meta].kind != Known::TexSlot) return Error("texture handle not from the binding table");
         const uint32_t slot = known_[meta].value;
+        if (opt_.reflection_uv && !slot) return Error("R4 unsupported texel fetch");
         Id var = TextureVar(slot, false, dim, array);
         std::vector<Id> c;
         Id layer = array ? BitcastI(GetU(coord++)) : 0;
@@ -991,6 +1049,7 @@ private:
         if (known_[meta].kind != Known::TexSlot) return Error("texture handle not from the binding table");
         const uint32_t slot = known_[meta].value;
         meta++;
+        if (opt_.reflection_uv && !slot) return Error("R4 unsupported gather");
         Id var = TextureVar(slot, dc, dim, array);
         std::vector<Id> c;
         Id layer = array ? b_.OpResult(SpvOpConvertUToF, t_f32_, {GetU(coord++)}) : 0;

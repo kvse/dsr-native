@@ -16,6 +16,7 @@
 
 #include "arch/arch.h"
 #include "hle/nvn/reflection_clip.h"
+#include "hle/nvn/reflection_r4.h"
 #include "hle/movie_source.h"
 #include "hle/nvn/async_draw_guard.h"
 #include "hle/nvn.h"
@@ -543,6 +544,16 @@ static void TestShaderTranslator() {
     };
     CHECK(m.ok && count_op(m.spirv, 88 /* OpImageSampleExplicitLod */) == 4 && count_op(m.spirv, 103 /* QuerySizeLod */) == 1);
     CHECK(f.ok && count_op(f.spirv, 88) == 0);
+    TranslateOptions uv;
+    uv.reflection_uv = true;
+    auto sampled = Translate(fs.data(), fs.size(), uv);
+    CHECK(sampled.ok && sampled.info.texture_mask == f.info.texture_mask);
+    CHECK(count_op(sampled.spirv, SpvOpAtomicIAdd) == 2);
+    CHECK(count_op(sampled.spirv, SpvOpExecutionMode) == 2);
+    CHECK(count_op(f.spirv, SpvOpAtomicIAdd) == 0);
+    CHECK(Translate(fs.data(), fs.size(), TranslateOptions{}).spirv == f.spirv);
+    uv.manual_filter_mask = 1;
+    CHECK(!Translate(fs.data(), fs.size(), uv).ok);
 
     // A texture handle that does not come from the binding table is reported, not guessed.
     auto bad = MakeShader(5, 0xF, {Ipa(4, 0x80, 0, 255), TexB(0, 4, 4, 2, 0xF), kExit});
@@ -2301,6 +2312,34 @@ static void TestDrawBindings() {
     CHECK(state.buffers[15] == 0);
 }
 
+static void TestR4() {
+    using namespace dsr::hle::nvn::r4;
+    CHECK(Step(0) == Mode::Normal && Step(8) == Mode::Normal && Step(7) == Mode::Off);
+    for (unsigned i = 0; i < 8; i += 2) CHECK(Step(i) == Mode::Normal);
+    int32_t origin = 20;
+    uint32_t width = 100;
+    Narrow(Mode::Quarter, 320, origin, width);
+    CHECK(origin == 80 && width == 40);
+    Narrow(Mode::Pixel, 320, origin, width);
+    CHECK(width == 0);
+    origin = 0;
+    width = 242;
+    Narrow(Mode::Pixel, 242, origin, width);
+    CHECK(origin == 120 && width == 1);
+    uint32_t counts[Words]{};
+    CHECK(Summarize(counts).Rectangle() == 0);
+    counts[0] = 8;
+    counts[Grid + 2] = 4;
+    counts[Outside] = 3;
+    counts[Fragments] = 9;
+    counts[Words - 1] = 2;
+    auto c = Summarize(counts);
+    CHECK(c.tiles == 2 && c.Rectangle() == 6 && c.right == 3 && c.bottom == 2);
+    CHECK(c.fragments == 11 && c.outside == 3 && c.taps == 15);
+    counts[Outside - 1] = 1;
+    CHECK(Summarize(counts).Rectangle() == Grid * Grid);
+}
+
 static void TestReflection() {
     using namespace dsr::hle::nvn::water;
     CHECK(!DiscardDepth(59, 0, true, false));
@@ -2469,6 +2508,7 @@ int RunEarlyDepthTests();  // early_depth_tests.cpp
 
 int main() {
     TestWater();
+    TestR4();
     TestReflection();
     g_failures += RunReflectionCheckTests();
     struct T { const char* name; void (*fn)(); } tests[] = {
