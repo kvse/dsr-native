@@ -72,6 +72,7 @@
 #include "hle/nvn/layout.h"
 #include "hle/nvn/hud_layout.h"
 #include "hle/nvn/shader_cache_path.h"
+#include "hle/nvn/gpu_queue_time.h"
 #include "hle/nvn/sharp_use.h"
 #include "hle/nvn/lookup_memo.h"
 #include "hle/nvn/geo_timing.h"
@@ -1930,6 +1931,7 @@ public:
         sl.ts_written = sl.ts != VK_NULL_HANDLE;
         sl.draws = drawn_ - slot_draw_mark_;
         slot_draw_mark_ = drawn_;
+        sl.t_unfinished = sl.t_done = 0;
         sl.pending = true;
         sl.submits_queued++;
         sl.seq = ++submit_seq_;
@@ -5965,6 +5967,35 @@ private:
         load_busy_ = 0;
         load_at_ = now;
     }
+    // How long the GPU's queue had work by our own clock (gpu_queue_time.h), logged next to the driver's own GPU time;
+    // with the profile only. The render thread looks at the oldest unfinished submissions at every pass end and wait.
+    // No other thread may: a fence is not reset while another thread asks for it.
+    GpuQueueTime queue_time_;
+    static double QueueClockMs() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    // True if the submission was still running just now.
+    bool LookAtSubmission(Slot& sl) {
+        if (sl.t_done > 0) return false;
+        const bool done = vkGetFenceStatus(device_, sl.fence) == VK_SUCCESS;
+        (done ? sl.t_done : sl.t_unfinished) = QueueClockMs();
+        return !done;
+    }
+    void PollQueueTime() {
+        if (!dsr::GetRuntime().config.profile || Lost()) return;
+        for (int k = 1; k <= kSlots; k++) {  // oldest first
+            Slot& sl = slots_[(slot_ + k) % kSlots];
+            if (!sl.pending) continue;
+            if (sl.submits_done.load(std::memory_order_acquire) != sl.submits_queued || LookAtSubmission(sl)) return;
+        }
+    }
+    // The submission has finished; `waited`: the CPU waited for exactly this one until now.
+    void NoteSubmissionDone(Slot& sl, bool waited) {
+        if (!dsr::GetRuntime().config.profile || Lost()) return;
+        if (sl.t_done <= 0) sl.t_done = QueueClockMs();
+        if (waited) sl.t_unfinished = sl.t_done;
+        queue_time_.Add({sl.t_before, sl.t_after, sl.t_unfinished, sl.t_done});
+    }
     void CollectGpuTime(Slot& sl) {
         if (!sl.ts || !sl.ts_written) return;
         sl.ts_written = false;
@@ -6004,6 +6035,7 @@ private:
         sl.ts_written = sl.ts != VK_NULL_HANDLE;
         sl.draws = drawn_ - slot_draw_mark_;
         slot_draw_mark_ = drawn_;
+        sl.t_unfinished = sl.t_done = 0;
         sl.pending = true;
         sl.submits_queued++;
         sl.seq = ++submit_seq_;
@@ -6044,7 +6076,9 @@ private:
             si.pSignalSemaphores = &signal;
         }
         const auto ts = std::chrono::steady_clock::now();
+        sl.t_before = QueueClockMs();
         VkResult r = vkQueueSubmit(queue_, 1, &si, sl.fence);
+        sl.t_after = QueueClockMs();
         t_submit_.Add(ts);
         split_submit_ns_.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                        std::chrono::steady_clock::now() - ts).count()), std::memory_order_relaxed);
@@ -6187,7 +6221,9 @@ private:
         if (sl.pending) {
             WaitSubmitted(sl);
             MsTimer wait_timer(wait_ms_);
+            const bool running = dsr::GetRuntime().config.profile && !Lost() && LookAtSubmission(sl);
             WaitSlotFence(sl);
+            NoteSubmissionDone(sl, running);
             DeliverReadbacks(sl);
             CollectGpuTime(sl);
             CollectOcclusion(sl);
@@ -6206,7 +6242,10 @@ private:
     void WaitGpuIdle() {
         Drain();
         MsTimer wait_timer(wait_ms_);
+        PollQueueTime();
         if (!Lost()) NoteLost(vkQueueWaitIdle(queue_), "vkQueueWaitIdle");
+        for (int k = 1; k <= kSlots; k++)  // oldest first
+            if (Slot& sl = slots_[(slot_ + k) % kSlots]; sl.pending) NoteSubmissionDone(sl, false);
         for (Slot& sl : slots_)
             if (sl.pending) {
                 DeliverReadbacks(sl);
@@ -6930,6 +6969,7 @@ private:
                     end_rendering_(cb);
             });
             rendering_ = false;
+            PollQueueTime();
             pass_breaks_[line]++;
             ended_key_ = rendering_key_;
             ended_line_ = line;
@@ -11587,6 +11627,10 @@ private:
              gpu_busy_ms_, list_counter_ > stat_lists_ ? gpu_busy_ms_ / double(list_counter_ - stat_lists_) : 0.0,
              (unsigned long long)prehash_used_, (unsigned long long)(prehash_used_ + prehash_inline_),
              fence_retries_ ? ("; GPU fence waits repeated: " + std::to_string(fence_retries_)).c_str() : "");
+        if (const GpuQueueTime::Result q = queue_time_.Take(); q.count)
+            LOGI(kTag, "GPU queue by our own clock (last 10 s): had work for %.0f to %.0f ms; %llu submissions, %.1f ms "
+                 "each from submit to seen done; the driver's timestamps say %.0f ms",
+                 q.at_least, q.at_most, (unsigned long long)q.count, q.latency, gpu_busy_ms_);
         fence_retries_ = 0;
         gpu_busy_ms_ = 0;
         stat_lists_ = list_counter_;
@@ -14166,6 +14210,8 @@ private:
         uint32_t marker = 0;                        // the value its last submission writes to progress_buf_ (recorder)
         bool partial = false;                       // a list's earlier part (split_submit): GPU time counted with the rest
         uint64_t seq = 0;                           // submit_seq_ of its last submission
+        double t_before = 0, t_after = 0;           // around its vkQueueSubmit (recorder; read once submits_done is up)
+        double t_unfinished = 0, t_done = 0;        // last seen unfinished, first seen done (render thread; 0: not yet)
         std::atomic<uint64_t> submits_done{0};      // recorder, after vkQueueSubmit
         size_t extra_used = 0;
         VkBuffer stream = VK_NULL_HANDLE;
