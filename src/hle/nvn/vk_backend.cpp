@@ -30,6 +30,7 @@
 #include <atomic>
 #include <chrono>
 #include <cctype>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -134,6 +135,17 @@ bool IsTurnipDriver(const std::string& name, const std::string& lib) {
     for (char& c : n) c = char(std::tolower(static_cast<unsigned char>(c)));
     return n.find("turnip") != std::string::npos || n.find("freedreno") != std::string::npos;
 }
+// Test build (#63): PanVK (FristOneRR) can print to the logcat how busy the GPU is, by its own profiler. It reads its
+// options from the environment when it starts. Not set over a value that is there already.
+void LogPanVkGpuTime(const std::string& name, const std::string& lib) {
+    std::string n = name + " " + lib;
+    for (char& c : n) c = char(std::tolower(static_cast<unsigned char>(c)));
+    if (n.find("panvk") == std::string::npos && n.find("panfrost") == std::string::npos) return;
+    setenv("FRR_LOG", "1", 0);
+    setenv("FRR_GPUPROF", "1", 0);
+    LOGI(kTag, "PanVK: its log and GPU profiler are on (FRR_LOG=%s FRR_GPUPROF=%s), see the logcat", getenv("FRR_LOG"),
+         getenv("FRR_GPUPROF"));
+}
 bool AdrenoDevice(std::string* what) {
     char v[PROP_VALUE_MAX] = "";
     __system_property_get("ro.hardware.vulkan", v);
@@ -162,6 +174,7 @@ bool LoadVulkanLibrary() {
         }
     }
     if (!cfg.gpu_driver_lib.empty() && !g_system_driver_only) {
+        if (cfg.profile) LogPanVkGpuTime(cfg.gpu_driver, cfg.gpu_driver_lib);
         lib = adrenotools_open_libvulkan(RTLD_NOW | RTLD_LOCAL, ADRENOTOOLS_DRIVER_CUSTOM, nullptr,
                                          (cfg.native_lib_dir + "/").c_str(), cfg.gpu_driver_dir.c_str(),
                                          cfg.gpu_driver_lib.c_str(), nullptr, nullptr);
