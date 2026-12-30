@@ -60,6 +60,7 @@
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
 #include "hle/nvn/depth_pass.h"
+#include "hle/nvn/depth_split.h"
 #include "hle/nvn/bc_decode.h"
 #include "hle/nvn/astc_encode.h"
 #include "hle/nvn/postfx_spv.h"
@@ -645,6 +646,10 @@ struct Image {
     // pending); store_dropped: that pass did not store it (predicted unneeded).
     uint64_t store_key = 0;
     DepthPass depth_pass;
+    // Depth split log (depth_split.h): writes to this depth image; at the start of its pass; at its last copy, and
+    // which image that copy is. Counted only.
+    uint64_t depth_writes = 0, depth_pass_writes = 0, depth_copy_writes = 0, depth_copy_serial = 0;
+    bool depth_pass_cleared = false;
     bool store_dropped = false, reflection_drop = false;
     // State follows the image across command lists and parked image reuse.
     bool reflection_watch = false, reflection_candidate = false;
@@ -902,6 +907,7 @@ public:
                     // New depth without a draw: the copies made for shaders (DepthSnapshot, SampledCopy) are old.
                     if (IsDepthFormat(dst->nvn_format)) {
                         depth_gen_++;
+                        dst->depth_writes++;
                         dst->attach_gen++;
                     }
                     break;
@@ -1854,6 +1860,8 @@ public:
         hud_menu_seen_ = false;
         marker_follow_ = 99;
         present_count_++;
+        split_stats_.EndFrame(frame_has_water_);
+        frame_has_water_ = false;
         water_ = {};
         frame_world_draws_ = 0;
         if (frame3d_w_ && (frame3d_w_ != frame3d_logged_w_ || frame3d_h_ != frame3d_logged_h_) && frame3d_logs_ < 100) {
@@ -6517,6 +6525,7 @@ private:
         // (left pending it ended the open world pass at the next draw sampling the map). From PR #47.
         if (dsr::GetRuntime().config.shadow_quality == 0 && shadow_maps_.count(ShadowMapKey(*img))) return;
         depth_gen_++;
+        img->depth_writes++;
         VkImageAspectFlags a = 0;
         if (c.depth_mask && HasDepth(img->nvn_format)) a |= VK_IMAGE_ASPECT_DEPTH_BIT;
         if (c.stencil_mask && HasStencil(img->nvn_format)) a |= VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -7185,6 +7194,11 @@ private:
         // targets: split (its tiles stored, then loaded again). Counted by what ended it.
         begin_resumed_ = !rendering_ && key == ended_key_ && ended_line_;
         if (begin_resumed_) resumed_passes_[ended_line_]++;
+        split_stats_.PassStarted(begin_resumed_);
+        if (depth) {
+            depth->depth_pass_writes = depth->depth_writes;
+            depth->depth_pass_cleared = depth->clear_pending || !depth->written;
+        }
         EndRendering();
         ended_line_ = 0;
         // Work done between passes (and the copies / clears recorded since the last pass started) is its own
@@ -7644,6 +7658,17 @@ private:
         auto& gen = snapshot_gen_[snap_ref.addr];
         EarlyDepth* ed = nullptr;
         if (auto e = early_depth_.find(depth.serial); e != early_depth_.end()) ed = &e->second;
+        // Before the state below changes: what the log says if this read splits the pass.
+        const uint32_t pass_number = depth.depth_pass.Count(present_count_);
+        SplitFacts facts;
+        facts.copied = snap->written && depth.depth_copy_serial == snap->serial;
+        facts.copy_writes = depth.depth_copy_writes;
+        facts.pass_writes = depth.depth_pass_writes;
+        facts.writes = depth.depth_writes;
+        facts.cleared = depth.depth_pass_cleared;
+        facts.remembered = ed && present_count_ <= ed->frame + 120;
+        facts.resting = ed && present_count_ < ed->off_until;
+        facts.other_pass = ed && ed->ord + 1 != pass_number;
         if (ed && ed->armed) {
             ed->armed = false;
             if (gen == depth_gen_ + 1) {  // nothing wrote depth since the copy at the pass start: it is current
@@ -7680,9 +7705,14 @@ private:
                 depth_snapshot_splits_--;  // not split: last frame's copy read
                 return snap;
             }
+            if (InOpenPass(&depth))
+                split_stats_.Split(ClassifySplit(facts), depth.width, depth.height,
+                                   st_.program[1] ? st_.program[1]->hash : 0, pass_number);
             EndRendering();
             CopyImage(depth, CopyRegion{}, *snap, CopyRegion{}, 0);
             snap->written = true;
+            depth.depth_copy_writes = depth.depth_writes;
+            depth.depth_copy_serial = snap->serial;
             gen = depth_gen_ + 1;
             Transition(depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         }
@@ -7738,6 +7768,8 @@ private:
         bool armed = false;
     };
     std::unordered_map<uint64_t, EarlyDepth> early_depth_;  // depth image serial ->
+    SplitStats split_stats_;  // why passes were split for a depth copy (log only)
+    bool frame_has_water_ = false;
     uint64_t present_count_ = 0;  // frames presented (early depth copies: what was needed lately)
     uint64_t early_depth_copies_ = 0, early_depth_hits_ = 0, depth_snapshot_splits_ = 0;
     void EarlyDepthCopy(Image* depth) {
@@ -7756,6 +7788,8 @@ private:
         CopyImage(*depth, CopyRegion{}, snap, CopyRegion{}, 0);
         snap.written = true;
         snapshot_gen_[e.snap] = depth_gen_ + 1;
+        depth->depth_copy_writes = depth->depth_writes;
+        depth->depth_copy_serial = snap.serial;
         Transition(*depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         Transition(snap, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         e.armed = true;
@@ -7774,6 +7808,8 @@ private:
             CopyImage(depth, CopyRegion{}, snap, CopyRegion{}, 0);
             snap.written = true;
             snapshot_gen_[l.snap] = depth_gen_ + 1;
+            depth.depth_copy_writes = depth.depth_writes;
+            depth.depth_copy_serial = snap.serial;
             if (back == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) Transition(depth, back);
             Transition(snap, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             late_depth_copies_++;
@@ -9506,7 +9542,12 @@ private:
             pass_fs_addr_ = st_.program[1]->address;
         }
         if (st_.program[0]) pass_vs_addr_ = st_.program[0]->address;
-        if (depth && st_.depth.depth_test && st_.depth.depth_write) depth_gen_++;
+        if (depth && st_.depth.depth_test && st_.depth.depth_write) {
+            depth_gen_++;
+            depth->depth_writes++;
+        }
+        // The game's water surface (PrepareWater's `plane`), also with enhanced_water off.
+        if (st_.program[0] && st_.program[0]->hash == 0x4c6718d0693d2a7fULL && p.count == 4) frame_has_water_ = true;
         if (drawn_ == 1) LOGI(kTag, "first draw recorded");
     }
 
@@ -11812,6 +11853,11 @@ private:
                  (unsigned long long)depth_snapshot_splits_, (unsigned long long)early_depth_copies_,
                  (unsigned long long)early_depth_hits_, dsr::GetRuntime().config.early_depth ? "" : " (early_depth off)");
         depth_snapshot_splits_ = early_depth_copies_ = early_depth_hits_ = 0;
+        if (!split_stats_.Empty()) {
+            LOGI(kTag, "depth splits (last 10 s): %s", split_stats_.Report().c_str());
+            LOGI(kTag, "depth splits by place: %s", split_stats_.Places().c_str());
+        }
+        split_stats_.Reset();
         if (early_depth_.size() > 256) early_depth_.clear();
         if (clears_early_ || clears_breaking_)
             LOGI(kTag, "separate clears: %llu done early at a pass boundary, %llu still ended an open pass",
