@@ -4248,8 +4248,9 @@ public final class SettingsMenu {
         for (int i = 0; i < Strings.CODES.length; i++) {
             final String code = Strings.CODES[i];
             final TextView row = chip(Strings.NAMES[i], false);
-            row.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-            row.setTextDirection(View.TEXT_DIRECTION_LTR);  // a right-to-left name starts on the left like the others
+            // LEFT, not START: START puts a right-to-left name on the right (setTextDirection does nothing in an app
+            // without supportsRtl).
+            row.setGravity(Gravity.CENTER_VERTICAL | Gravity.LEFT);
             row.setSelected(i == curIndex);
             row.setOnClickListener(v -> {
                 if (row.isSelected()) return;
@@ -4757,8 +4758,8 @@ public final class SettingsMenu {
         if (mStyle == STYLE_SIDEBAR) {  // an outlined button in the primary colour (filled when chosen)
             TextView c = new TextView(mC) {
                 @Override
-                public void setGravity(int g) {  // left-aligned, like Android list buttons
-                    super.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+                public void setGravity(int g) {  // left-aligned, like Android list buttons (right-to-left names too)
+                    super.setGravity(Gravity.CENTER_VERTICAL | Gravity.LEFT);
                 }
             };
             c.setText(label);
