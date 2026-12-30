@@ -23,6 +23,7 @@
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
 #include "hle/nvn/pvr_tuning.h"
+#include "hle/nvn/upscaler.h"
 #include <deque>
 #include "hle/nvn/depth_pass.h"
 #include "platform/android/pause_state.h"
@@ -1286,6 +1287,21 @@ static void TestDepthPass() {
     CHECK(parked.Begin(100, 42, true) == (100ull << 16) + 1);
 }
 
+static void TestUpscaler() {
+    using namespace dsr::hle::nvn;
+    // settings.txt fsr: 1 meant FSR 1 before SGSR came, and any other number turned it on too.
+    CHECK(UpscalerFromSetting(0) == Upscaler::Off);
+    CHECK(UpscalerFromSetting(1) == Upscaler::Fsr1);
+    CHECK(UpscalerFromSetting(2) == Upscaler::Sgsr);
+    CHECK(UpscalerFromSetting(3) == Upscaler::Fsr1 && UpscalerFromSetting(-1) == Upscaler::Fsr1);
+    CHECK(!strcmp(UpscalerName(Upscaler::Off), "off") && !strcmp(UpscalerName(Upscaler::Fsr1), "FSR 1") &&
+          !strcmp(UpscalerName(Upscaler::Sgsr), "SGSR"));
+    // SGSR's constants: one source texel, the source's size, one output pixel.
+    const auto c = SgsrConstants(768, 432, 1280, 720);
+    CHECK(c[0] == 1.0f / 768 && c[1] == 1.0f / 432 && c[2] == 768 && c[3] == 432);
+    CHECK(c[4] == 1.0f / 1280 && c[5] == 1.0f / 720);
+}
+
 static void TestPvrTuning() {
     using namespace dsr::hle::nvn;
     struct Job { bool blocking = false; };
@@ -2396,6 +2412,7 @@ int main() {
         {"mailbox_predictive", TestMailboxPredictive},
         {"android_pause_reasons", TestAndroidPauseReasons},
         {"pvr_tuning", TestPvrTuning},
+        {"upscaler", TestUpscaler},
         {"geometry_spill", TestGeometrySpill},
         {"depth_pass", TestDepthPass},
         {"hud_markers", TestHudMarkers},

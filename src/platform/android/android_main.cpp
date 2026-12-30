@@ -52,6 +52,7 @@
 #include "hle/input.h"
 #include "hle/os/os.h"
 #include "hle/nvn/backend.h"
+#include "hle/nvn/upscaler.h"
 #include "hle/nvn/hud_layout.h"
 #include "hle/video.h"
 #include "runtime/area.h"
@@ -962,7 +963,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "late_depth")) cfg->late_depth = v != 0;
             else if (!strcmp(key, "sharp_hud")) cfg->sharp_hud = v != 0;
             else if (!strcmp(key, "fxaa")) cfg->fxaa = std::clamp(v, 0, 2);
-            else if (!strcmp(key, "fsr")) cfg->fsr = v != 0;
+            else if (!strcmp(key, "fsr")) cfg->upscaler = int(dsr::hle::nvn::UpscalerFromSetting(v));
             else if (!strcmp(key, "fsr_half")) cfg->fsr_half = v != 0;
             else if (!strcmp(key, "fsr_optimized")) cfg->fsr_optimized = v != 0;
             else if (!strcmp(key, "reflection_optimizations")) cfg->reflection_optimizations = std::clamp(v, 0, 3);
@@ -1107,7 +1108,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
     // The newer graphics settings (one line, so a report shows what was tried).
     LOGI(kTag, "settings: sharp_hud %d, fsr %d (half %d), fxaa %d, shadow_quality %d, anisotropy %d, skip_hidden %d, skip_prepass %d, "
          "bc_astc %d, bc1_astc %d, astc_block %d, mali_bc %d, bc3_etc2 %d, tex_cache_mb %d, geo_cache_mb %d, geo_watch %d, performance_mode %d, late_depth %d, docked %d",
-         int(cfg->sharp_hud), int(cfg->fsr), int(cfg->fsr_half), cfg->fxaa, cfg->shadow_quality, cfg->anisotropy, cfg->skip_hidden,
+         int(cfg->sharp_hud), cfg->upscaler, int(cfg->fsr_half), cfg->fxaa, cfg->shadow_quality, cfg->anisotropy, cfg->skip_hidden,
          int(cfg->skip_prepass), int(cfg->bc_astc), int(cfg->bc1_astc), cfg->astc_block, cfg->mali_bc, int(cfg->bc3_etc2), cfg->tex_cache_mb, cfg->geo_cache_mb, int(cfg->geo_watch),
          int(cfg->performance_mode), int(cfg->late_depth), int(cfg->docked));
     LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, depth_discard %d, pvr_safe %d, perf_hints %d, pipeline_preload %d",

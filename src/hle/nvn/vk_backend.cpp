@@ -58,6 +58,7 @@
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
 #include "hle/nvn/pvr_tuning.h"
+#include "hle/nvn/upscaler.h"
 #include "hle/nvn/depth_pass.h"
 #include "hle/nvn/bc_decode.h"
 #include "hle/nvn/astc_encode.h"
@@ -12812,17 +12813,17 @@ private:
             LOGI(kTag, "aspect ratio: HUD and menus drawn in a centred %dx%d box of the %dx%d frame", hud_box_w_,
                  hud_box_h_, fw, fh);
         }
-        // FXAA and FSR 1 work on the image the HUD is drawn into (the 3D picture filtered into it). FSR 1 enlarges, so
-        // it makes that image screen-sized like sharp_hud; FXAA alone keeps it at the game's size (a Mali G68 log:
+        // FXAA and the upscalers work on the image the HUD is drawn into (the 3D picture filtered into it). The
+        // upscalers enlarge, so they make that image screen-sized like sharp_hud; FXAA alone keeps it at the game's size (a Mali G68 log:
         // FXAA at 720p, then enlarged to 1080p with the HUD drawn there, ~13 ms a frame more than without FXAA).
-        if (const dsr::RuntimeConfig& rc = dsr::GetRuntime().config; rc.sharp_hud || rc.fxaa || rc.fsr) {
+        if (const dsr::RuntimeConfig& rc = dsr::GetRuntime().config; rc.sharp_hud || rc.fxaa || rc.upscaler) {
             const int rw = fw, rh = fh;
-            const bool postfx = rc.fxaa || rc.fsr;
+            const bool postfx = rc.fxaa || rc.upscaler;
             // Performance mode caps the screen-sized image at 720 lines: at 1080 the enlarge, FSR/FXAA and the HUD
             // draws cost a slow GPU about what a 0.75 render scale saves (a Mali G68 log: 1922x1080, ~28 ms frames).
             const int cap_h = rc.performance_mode ? 720 : 1080;
             const int target_h =
-                (rc.sharp_hud || rc.fsr)
+                (rc.sharp_hud || rc.upscaler)
                     ? std::max(std::min(rc.screen_height > 0 ? rc.screen_height : 1080, cap_h), postfx ? rh : 0)
                     : rh;
             if (rc.performance_mode && target_h <= 720)
@@ -12836,7 +12837,7 @@ private:
                 sharp_w_ = std::min(4096, int(std::lround(double(target_h) * rw / rh)) & ~1);
                 sharp_full_h_ = sharp_h_;  // adaptive_output steps down from here
                 sharp_full_w_ = sharp_w_;
-                if (sharp_w_ == rw && sharp_h_ == rh && !rc.fsr && !rc.adaptive_output) {
+                if (sharp_w_ == rw && sharp_h_ == rh && !rc.upscaler && !rc.adaptive_output) {
                     // FXAA alone at the game's own size: no second image at all. FXAA runs in place on the game's
                     // frame when its HUD starts (or at presentation), every draw stays in the game's images. A second
                     // image split the frame: effects drawn after a 2D effect taken for the HUD went into one copy
@@ -12846,9 +12847,9 @@ private:
                     LOGI(kTag, "FXAA %s in place on the game's %dx%d frame, before its HUD",
                          rc.fxaa >= 2 ? "quality" : "fast", rw, rh);
                 } else {
-                    LOGI(kTag, "sharp_hud: the game renders at %dx%d, its HUD, menus and text are drawn at %dx%d%s%s",
+                    LOGI(kTag, "sharp_hud: the game renders at %dx%d, its HUD, menus and text are drawn at %dx%d%s%s%s",
                          rw, rh, sharp_w_, sharp_h_, rc.fxaa ? (rc.fxaa >= 2 ? ", FXAA quality" : ", FXAA fast") : "",
-                         rc.fsr ? ", FSR 1" : "");
+                         rc.upscaler ? ", " : "", rc.upscaler ? UpscalerName(Upscaler(rc.upscaler)) : "");
                 }
             } else {
                 LOGI(kTag, "sharp_hud: off, the render size (%dx%d) is already as sharp as the screen allows (%d lines)", rw,
@@ -13312,13 +13313,13 @@ private:
         return true;
     }
 
-    // ---- post-processing of the enlarged 3D picture: FXAA 3.11 and FSR 1 (from pull request #47 by fernanfez00) ---
+    // ---- post-processing of the enlarged 3D picture: FXAA 3.11, FSR 1 (from pull request #47 by fernanfez00), SGSR ---
     // When the 3D picture is enlarged into a sharp image (SharpEnlarge), FXAA (settings fxaa: 1 fast, 2 quality) runs
-    // on it at the render size first, and FSR 1 (settings fsr: EASU edge-adaptive upscaling, then RCAS sharpening)
-    // replaces the bilinear blit. Fragment passes over a full-screen triangle in render pass objects (every driver has
-    // them): no compute, no storage images. FXAA's SPIR-V is checked in (postfx_spv.h); FSR's is compiled from
+    // on it at the render size first, and an upscaler (settings fsr) replaces the bilinear blit: FSR 1 (EASU
+    // edge-adaptive upscaling, then RCAS sharpening) or Qualcomm's SGSR (both in one pass). Fragment passes over a full-screen
+    // triangle in render pass objects (every driver has them): no compute, no storage images. FXAA's SPIR-V is checked in (postfx_spv.h); the upscalers' is compiled from
     // src/hle/nvn/shaders at build time (DSR_HAVE_FSR1; without glslc the build leaves FSR out).
-    enum PostKind { kPostFxaaFast, kPostFxaaQuality, kPostEasu, kPostRcas, kPostKinds };
+    enum PostKind { kPostFxaaFast, kPostFxaaQuality, kPostEasu, kPostRcas, kPostSgsr, kPostKinds };
     struct PostPipe {
         VkPipeline pipe = VK_NULL_HANDLE;
         VkRenderPass rp = VK_NULL_HANDLE;
@@ -13338,7 +13339,7 @@ private:
     VkPipelineLayout post_layout_ = VK_NULL_HANDLE;
     VkSampler post_sampler_ = VK_NULL_HANDLE;
     std::vector<PostPipe> post_pipes_;
-    bool post_ready_ = false, post_failed_ = false, fsr_ready_ = false;
+    bool post_ready_ = false, post_failed_ = false, fsr_ready_ = false, sgsr_ready_ = false;
     Image post_fxaa_img_;  // FXAA's output at the game's render size
     Image post_fsr_tmp_;   // EASU's output (RCAS reads it)
     uint64_t post_frames_ = 0;
@@ -13389,10 +13390,18 @@ private:
                                     : (half ? easu(kFsr1EasuSpv) : easu(kFsr1EasuFullSpv))) &&
                          (half ? module(kFsr1RcasSpv, sizeof kFsr1RcasSpv, &post_fs_[kPostRcas])
                                : module(kFsr1RcasFullSpv, sizeof kFsr1RcasFullSpv, &post_fs_[kPostRcas]));
-            if (fsr_ready_ && dsr::GetRuntime().config.fsr)
+            const Upscaler up = Upscaler(dsr::GetRuntime().config.upscaler);
+            if (fsr_ready_ && up == Upscaler::Fsr1)
                 LOGI(kTag, "FSR 1 shaders: %s, EASU %s (fsr_optimized %d)",
                      half ? "half precision (fsr_half 1)" : "full precision (fsr_half 0)",
                      optimized ? "optimized" : "original", int(optimized));
+            if (up == Upscaler::Sgsr) {
+                sgsr_ready_ = post_fsr_vs_ &&
+                              (half ? module(kSgsr1Spv, sizeof kSgsr1Spv, &post_fs_[kPostSgsr])
+                                    : module(kSgsr1FullSpv, sizeof kSgsr1FullSpv, &post_fs_[kPostSgsr]));
+                if (sgsr_ready_)
+                    LOGI(kTag, "SGSR shader: %s", half ? "half precision (fsr_half 1)" : "full precision (fsr_half 0)");
+            }
         }
 #endif
         VkDescriptorSetLayoutBinding bind{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -13462,7 +13471,7 @@ private:
         VkPipelineShaderStageCreateInfo stages[2]{};
         stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-        stages[0].module = kind == kPostEasu || kind == kPostRcas ? post_fsr_vs_ : post_vs_;
+        stages[0].module = kind == kPostEasu || kind == kPostRcas || kind == kPostSgsr ? post_fsr_vs_ : post_vs_;
         stages[0].pName = "main";
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
         stages[1].module = post_fs_[kind];
@@ -13604,7 +13613,7 @@ private:
         memcpy(j.push, push, push_words * 4);
         // GPU time by pass: FXAA / FSR get an interval of their own (they run mid-frame, where the HUD starts).
         static const char* const kPostNames[kPostKinds] = {"post: FXAA fast", "post: FXAA quality", "post: FSR 1 EASU",
-                                                           "post: FSR 1 RCAS"};
+                                                           "post: FSR 1 RCAS", "post: SGSR"};
         char plabel[96];
         snprintf(plabel, sizeof(plabel), "%s %dx%d", kPostNames[kind], dst.width, dst.height);
         ProfStamp(plabel);
@@ -13616,16 +13625,17 @@ private:
         dst.attach_unsynced = true;
         return true;
     }
-    // FXAA / FSR 1 for the 3D picture `src` enlarged into the sharp image `dst`; false: not done (the plain blit).
+    // FXAA / FSR 1 / SGSR for the 3D picture `src` enlarged into the sharp image `dst`; false: not done (the plain blit).
     bool PostEnlarge(Image& src, Image& dst) {
         const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
-        if (!c.fxaa && !c.fsr) return false;
+        const Upscaler up = Upscaler(c.upscaler);
+        if (!c.fxaa && up == Upscaler::Off) return false;
         if (!PostFxUsable(src) || !PostFxUsable(dst)) {
             LogOnce("postfx_fmt", "post-processing: the frame (format %d) cannot be filtered here: plain blit", src.nvn_format);
             return false;
         }
         // FXAA alone into an image of the picture's own size: straight into it, one pass (no FXAA image then a blit).
-        if (c.fxaa && !c.fsr && dst.width == src.width && dst.height == src.height) {
+        if (c.fxaa && up == Upscaler::Off && dst.width == src.width && dst.height == src.height) {
             const uint32_t push[1] = {PostPerceptual(src.vk_format) ? 1u : 0u};
             if (PostPass(c.fxaa >= 2 ? kPostFxaaQuality : kPostFxaaFast, src, dst, push, 1)) {
                 if (post_frames_++ == 0)
@@ -13640,7 +13650,7 @@ private:
             if (PostPass(c.fxaa >= 2 ? kPostFxaaQuality : kPostFxaaFast, src, post_fxaa_img_, push, 1)) in = &post_fxaa_img_;
         }
         bool done = false;
-        if (c.fsr && fsr_ready_ && PostEnsureImage(post_fsr_tmp_, dst, dst.width, dst.height)) {
+        if (up == Upscaler::Fsr1 && fsr_ready_ && PostEnsureImage(post_fsr_tmp_, dst, dst.width, dst.height)) {
             // AMD's ffxFsrPopulateEasuConstants with the whole image as input; RCAS at 70% sharpness (PR #47's default).
             const float iw = float(in->width), ih = float(in->height), ow = float(dst.width), oh = float(dst.height);
             const uint32_t easu[16] = {FloatBits(iw / ow), FloatBits(ih / oh), FloatBits(0.5f * iw / ow - 0.5f),
@@ -13651,14 +13661,21 @@ private:
             const float stops = 2.0f * (1.0f - 0.70f);  // 0 stops = the sharpest
             const uint32_t rcas[4] = {FloatBits(std::exp2(-stops)), 0, 0, 0};
             done = PostPass(kPostEasu, *in, post_fsr_tmp_, easu, 16) && PostPass(kPostRcas, post_fsr_tmp_, dst, rcas, 4);
-        } else if (c.fsr && !fsr_ready_) {
-            LogOnce("fsr_missing", "fsr: FSR 1 is not available (not in this build, or its shaders failed): plain blit");
+        } else if (up == Upscaler::Sgsr && sgsr_ready_) {
+            const auto k = SgsrConstants(in->width, in->height, dst.width, dst.height);
+            uint32_t push[8];
+            static_assert(sizeof push == sizeof k);
+            memcpy(push, k.data(), sizeof push);
+            done = PostPass(kPostSgsr, *in, dst, push, 8);  // straight into the sharp image
+        } else if (up != Upscaler::Off && !(up == Upscaler::Fsr1 ? fsr_ready_ : sgsr_ready_)) {
+            LogOnce("fsr_missing", "fsr: %s is not available (not in this build, or its shaders failed): plain blit",
+                    UpscalerName(up));
         }
         if (!done && in == &src) return false;  // nothing applied: the caller's blit
         if (!done) SharpBlit(*in, dst);         // FXAA only: its result enlarged by the blit
         if (post_frames_++ == 0)
-            LOGI(kTag, "post-processing active: %s%s, %dx%d -> %dx%d", in != &src ? (c.fxaa >= 2 ? "FXAA quality" : "FXAA fast") : "",
-                 done ? (in != &src ? " + FSR 1" : "FSR 1") : " + blit", src.width, src.height, dst.width, dst.height);
+            LOGI(kTag, "post-processing active: %s%s%s, %dx%d -> %dx%d", in != &src ? (c.fxaa >= 2 ? "FXAA quality" : "FXAA fast") : "",
+                 in != &src ? " + " : "", done ? UpscalerName(up) : "blit", src.width, src.height, dst.width, dst.height);
         return true;
     }
     void SharpBlit(Image& from, Image& to) {

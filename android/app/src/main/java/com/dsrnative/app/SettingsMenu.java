@@ -2277,6 +2277,9 @@ public final class SettingsMenu {
         section(Strings.t("sec_quality"));
         // Settings with several levels first, then the on / off ones together.
         renderScale();  // performance mode sets 75%; it can be moved freely afterwards
+        // settings.txt fsr: 1 was the FSR 1 switch before SGSR came (src/hle/nvn/upscaler.h).
+        choice("fsr", Strings.t("upscaler_t"), Strings.t("upscaler_n") + " " + Strings.t("changes_next"),
+                new String[] {"0", "1", "2"}, new String[] {Strings.t("off"), "FSR 1", "SGSR"}, "0");
         choice("fxaa", Strings.t("fxaa_t"), Strings.t("fxaa_n") + " " + Strings.t("changes_next"), new String[] {"0", "1", "2"},
                 new String[] {Strings.t("off"), Strings.t("fxaa_fast"), Strings.t("fxaa_quality")}, "0");
         choice("shadow_quality", Strings.t("shq_t"), Strings.t("shq_n") + " " + Strings.t("changes_next"),
@@ -2292,7 +2295,6 @@ public final class SettingsMenu {
                 new String[] {Strings.t("aniso_game"), Strings.t("off"), "2x", "4x", "8x", "16x"}, "-1");
         toggle("performance_mode", Strings.t("perf_t"), Strings.t("perf_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
-        toggle("fsr", Strings.t("fsr_t"), Strings.t("fsr_n") + " " + Strings.t("changes_next"), "1", "0", "0");
         toggle("sharp_hud", Strings.t("sharp_t"), Strings.t("sharp_n") + " " + Strings.t("changes_next"), "1", "0", "0");
         toggle("lighter_post_fx", Strings.t("post_t"), Strings.t("post_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");

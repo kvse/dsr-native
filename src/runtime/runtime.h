@@ -88,11 +88,11 @@ struct RuntimeConfig {
     // 1080 lines) instead of the render size (vk_backend.cpp, SharpStart).
     bool sharp_hud = false;
     // Post-processing of the enlarged 3D picture (from pull request #47; turns the sharp-HUD image on by itself):
-    // fxaa 0 = off, 1 = FXAA 3.11 fast (for Mali), 2 = quality; fsr = FSR 1 upscaling (EASU + RCAS sharpening) instead
-    // of the bilinear enlargement.
+    // fxaa 0 = off, 1 = FXAA 3.11 fast (for Mali), 2 = quality; upscaler (settings.txt fsr) instead of the
+    // bilinear enlargement: 0 = off, 1 = FSR 1 (EASU + RCAS sharpening), 2 = SGSR (one pass). See hle/nvn/upscaler.h.
     int fxaa = 0;
-    bool fsr = false;
-    // fsr_half: FSR 1 in half precision (colours and weights at 16 bits, positions at 32: up to twice as fast on
+    int upscaler = 0;
+    // fsr_half: FSR 1 and SGSR in half precision (colours and weights at 16 bits, positions at 32: up to twice as fast on
     // Mali and Adreno); 0 = the full-precision shaders.
     bool fsr_half = true;
     // fsr_optimized: EASU with texel fetches and shared tap offsets, either precision; 0 = the original gathers.
