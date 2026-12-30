@@ -1245,6 +1245,7 @@ public:
         }
     }
 
+    bool Idle() override { return PollQueueTime(); }
     void SetFrameSize(int w, int h) override {
         if (w != game_w_ || h != game_h_) SetupFrameSize(w, h);
     }
@@ -5968,7 +5969,8 @@ private:
         load_at_ = now;
     }
     // How long the GPU's queue had work by our own clock (gpu_queue_time.h), logged next to the driver's own GPU time;
-    // with the profile only. The render thread looks at the oldest unfinished submissions at every pass end and wait.
+    // with the profile only. The render thread looks at the oldest unfinished submissions at every pass end and wait,
+    // and every half millisecond while it has nothing to do (Idle).
     // No other thread may: a fence is not reset while another thread asks for it.
     GpuQueueTime queue_time_;
     static double QueueClockMs() {
@@ -5981,13 +5983,16 @@ private:
         (done ? sl.t_done : sl.t_unfinished) = QueueClockMs();
         return !done;
     }
-    void PollQueueTime() {
-        if (!dsr::GetRuntime().config.profile || Lost()) return;
+    // True while a submission is unfinished.
+    bool PollQueueTime() {
+        if (!dsr::GetRuntime().config.profile || Lost()) return false;
         for (int k = 1; k <= kSlots; k++) {  // oldest first
             Slot& sl = slots_[(slot_ + k) % kSlots];
             if (!sl.pending) continue;
-            if (sl.submits_done.load(std::memory_order_acquire) != sl.submits_queued || LookAtSubmission(sl)) return;
+            if (sl.submits_done.load(std::memory_order_acquire) != sl.submits_queued || LookAtSubmission(sl))
+                return true;
         }
+        return false;
     }
     // The submission has finished; `waited`: the CPU waited for exactly this one until now.
     void NoteSubmissionDone(Slot& sl, bool waited) {
@@ -14284,6 +14289,7 @@ public:
     void RequestCapture(int delay_s) override { cur_.load(std::memory_order_acquire)->RequestCapture(delay_s); }
     void MarkTextureDirty(uint64_t addr) override { cur_.load(std::memory_order_acquire)->MarkTextureDirty(addr); }
     void SetFrameSize(int w, int h) override { Current()->SetFrameSize(w, h); }
+    bool Idle() override { return cur_.load(std::memory_order_relaxed)->Idle(); }  // no recovery here: between two tasks
     void SetTextureFrame(uint64_t addr, std::shared_ptr<const std::vector<uint8_t>> rgba, int w, int h) override {
         cur_.load(std::memory_order_acquire)->SetTextureFrame(addr, std::move(rgba), w, h);
     }
