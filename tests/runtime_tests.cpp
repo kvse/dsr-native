@@ -2132,6 +2132,8 @@ static void TestDrawBindings() {
     CHECK(state.buffers[15] == 0);
 }
 
+int RunSharpUseTests();  // sharp_use_tests.cpp
+
 int main() {
     struct T { const char* name; void (*fn)(); } tests[] = {
         {"area_background", TestAreaBackground},
@@ -2180,6 +2182,11 @@ int main() {
         int before = g_failures;
         t.fn();
         printf("%-20s %s\n", t.name, g_failures == before ? "ok" : "FAILED");
+    }
+    {
+        const int failed = RunSharpUseTests();
+        g_failures += failed;
+        printf("%-20s %s\n", "sharp_use", failed ? "FAILED" : "ok");
     }
 #if !defined(__aarch64__)
     printf("%-20s skipped (not arm64)\n", "abi_arm64");
