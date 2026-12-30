@@ -60,6 +60,7 @@ public final class FpsCounter {
             if (sStats != null) showStats(now);
             sLastFrames = frames;
             sLastNs = now;
+            fitGraph();
             sHandler.postDelayed(this, 500);
         }
     };
@@ -246,6 +247,7 @@ public final class FpsCounter {
                 sStats.setLayoutParams(sp);
             }
             sideways(sStats, tw > 0 ? 0 : 8, 8, dp);
+            if (sLastNs != 0) fitGraph();  // before that the lines are not filled in
         }
         if (sTemp != null) sideways(sTemp, 8, sStats != null ? 4 : 8, dp);  // before the "·" of the box's line
         if (sTemp != null) sTemp.setBackground(sGraph != null ? null : background(dp));
@@ -260,6 +262,24 @@ public final class FpsCounter {
         }
         move(activity, sRoot, fx, top);
         move(activity, sTemp, tx, ty);
+    }
+
+    /**
+     * The graph, and so the detailed box, is as wide as the longer of the two lines. It grows at once but only shrinks
+     * for a clear difference: numbers gaining and losing a digit would make the box twitch.
+     */
+    private static void fitGraph() {
+        if (sGraph == null || sStats == null) return;
+        final int want = Math.max(lineWidth(sView), lineWidth(sStats) + (sTemp == null ? 0 : sTemp.getWidth()));
+        final ViewGroup.LayoutParams lp = sGraph.getLayoutParams();
+        final float slack = 16 * sGraph.getResources().getDisplayMetrics().density;
+        if (want <= lp.width && want >= lp.width - slack) return;
+        lp.width = want;
+        sGraph.setLayoutParams(lp);
+    }
+
+    private static int lineWidth(TextView t) {
+        return (int) Math.ceil(t.getPaint().measureText(t.getText().toString())) + t.getPaddingLeft() + t.getPaddingRight();
     }
 
     private static void sideways(View v, int leftDp, int rightDp, float dp) {
@@ -372,7 +392,7 @@ public final class FpsCounter {
             stats.setPadding(Math.round(8 * dp), stats.getPaddingTop(), stats.getPaddingRight(), stats.getPaddingBottom());
             box.addView(stats, new android.widget.LinearLayout.LayoutParams(line));
             graph = new Graph(activity, dp);
-            box.addView(graph, new android.widget.LinearLayout.LayoutParams(Math.round(248 * dp), Math.round(56 * dp)));
+            box.addView(graph, new android.widget.LinearLayout.LayoutParams(Math.round(180 * dp), Math.round(56 * dp)));
             root = box;
         } else {
             t.setBackground(bg);
