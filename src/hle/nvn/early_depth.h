@@ -11,7 +11,9 @@ namespace dsr::hle::nvn {
 class EarlyDepthPlaces {
 public:
     static constexpr uint32_t kPlaces = 4;
-    static constexpr uint32_t kNeededLately = 120;  // frames without need after which a place is left alone
+    // Frames without need after which a place is left alone. Each one costs a copy nobody reads, learning the place
+    // again costs one split: 240-407 unread copies per 10 s with 120 frames and several places (Thor, #798).
+    static constexpr uint32_t kKeepOne = 120, kKeepSeveral = 10;
     static constexpr uint32_t kMissesToRest = 120;  // copies in a row that depth writes made useless
     static constexpr uint32_t kRestFrames = 1800;   // then none for ~30-60 s
 
@@ -19,7 +21,7 @@ public:
         uint32_t ord = 0;  // which of the image's passes in the frame, from 0
         uint64_t snap = 0, snap_serial = 0;  // the copy's image
         uint64_t frame = 0, off_until = 0;   // last needed; resting until
-        uint32_t miss_run = 0;
+        uint32_t miss_run = 0, keep = kKeepOne;
         bool armed = false;  // copied before the pass, not read yet
         bool used = false;
     };
@@ -30,7 +32,7 @@ public:
     // The place to copy for before pass `ord`, if any.
     Place* Due(uint32_t ord, uint64_t now) {
         Place* p = Find(ord);
-        return p && now >= p->off_until && now <= p->frame + kNeededLately ? p : nullptr;
+        return p && now >= p->off_until && now <= p->frame + p->keep ? p : nullptr;
     }
     void Arm(Place& p) {
         for (Place& o : places_) o.armed = false;
@@ -70,6 +72,7 @@ public:
             }
         }
         p->used = true;
+        p->keep = several ? kKeepSeveral : kKeepOne;
         p->ord = ord;
         p->snap = snap;
         p->snap_serial = snap_serial;
@@ -78,7 +81,7 @@ public:
     State Describe(uint32_t ord, uint64_t now) const {
         State s;
         for (const Place& p : places_) {
-            if (!p.used || now > p.frame + kNeededLately) continue;
+            if (!p.used || now > p.frame + p.keep) continue;
             s.remembered = true;
             if (p.ord == ord) return {true, now < p.off_until, false};
             s.other_pass = true;

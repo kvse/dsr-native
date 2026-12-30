@@ -70,9 +70,17 @@ void TestNoLongerNeeded() {
     Game g{{}, true};
     g.Frame({1, 3});
     for (int i = 0; i < 500; i++) g.Frame({1});  // pass 3 stops reading depth
-    CHECK(g.copies == 500 + int(EarlyDepthPlaces::kNeededLately));
+    CHECK(g.copies == 500 + 10);  // ten copies nobody read, then none
     CHECK(g.Frame({1, 3}) == 1);  // learned again
     CHECK(g.Frame({1, 3}) == 0);
+    // Missing for a few frames only: kept.
+    for (int i = 0; i < 9; i++) g.Frame({1});
+    CHECK(g.Frame({1, 3}) == 0);
+    // With one place it stays as it was: 120 frames.
+    Game old{{}, false};
+    old.Frame({3});
+    for (int i = 0; i < 500; i++) old.Frame({});
+    CHECK(old.copies == 120);
 }
 
 void TestWrittenInPass() {
@@ -114,19 +122,20 @@ void TestArmed() {
     p.Learn(1, 0x10, 2, 100, true, true);
     p.Learn(3, 0x10, 2, 100, true, true);
     // Copied before pass 1, not read there, copied again before pass 3: the read is that one's alone.
-    p.Arm(*p.Due(1, 200));
-    p.Arm(*p.Due(3, 200));
+    p.Arm(*p.Due(1, 110));
+    p.Arm(*p.Due(3, 110));
     CHECK(p.Read(true, 200));
     CHECK(!p.Read(true, 200));  // a second read of the same copy settles nothing
-    CHECK(!p.Due(1, 230) && p.Due(3, 230));
+    CHECK(!p.Due(1, 201) && p.Due(3, 201));
     // Only misses in a row count: one good copy starts them over.
     for (uint32_t i = 0; i < 3 * EarlyDepthPlaces::kMissesToRest; i++) {
-        const uint64_t now = 230 + i;
+        const uint64_t now = 201 + i;
         auto* t = p.Due(3, now);
         CHECK(t);
         if (!t) return;
         p.Arm(*t);
         p.Read(i % 100 == 0, now);
+        t->frame = now;
     }
 }
 
@@ -136,7 +145,7 @@ void TestDescribe() {
     p.Learn(1, 0x10, 2, 5, true, true);
     CHECK(p.Describe(1, 5).remembered && !p.Describe(1, 5).other_pass);
     CHECK(p.Describe(4, 5).remembered && p.Describe(4, 5).other_pass);
-    CHECK(!p.Describe(1, 6 + EarlyDepthPlaces::kNeededLately).remembered);
+    CHECK(!p.Describe(1, 6 + EarlyDepthPlaces::kKeepSeveral).remembered);
 }
 
 void TestLimits() {
@@ -150,7 +159,7 @@ void TestLimits() {
     // Learned again: the same place, with its new copy image.
     p.Learn(9, 0x20, 3, 112, true, true);
     auto* n = p.Due(9, 112);
-    CHECK(n && n->snap == 0x20 && n->snap_serial == 3 && p.Due(1, 112));
+    CHECK(n && n->snap == 0x20 && n->snap_serial == 3 && p.Due(1, 111));
 }
 }  // namespace
 
