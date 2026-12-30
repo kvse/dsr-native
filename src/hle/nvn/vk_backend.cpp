@@ -68,7 +68,6 @@
 #include "hle/nvn/parallel.h"
 #include "hle/nvn/reflection_check.h"
 #include "hle/nvn/reflection_clip.h"
-#include "hle/nvn/reflection_refresh.h"
 #include "runtime/runtime.h"
 #include "hle/nvn/layout.h"
 #include "hle/nvn/hud_layout.h"
@@ -7820,7 +7819,6 @@ private:
         uint64_t address = 0, plane = 0, reduced = 0, surface = 0, reflection = 0;
         int w = 0, h = 0;
         bool before = false, full = false;
-        bool skip_mirror = false;  // settings `reflections`: this frame's reflection is not drawn
     } water_;
     struct WaterDraw {
         VkExtent2D original{};
@@ -7832,8 +7830,7 @@ private:
     Shader water_shader_;
     Image water_before_, water_surface_, water_reflection_, water_z_;
     uint64_t reflection_source_ = 0;
-    water::Refresh reflection_refresh_;
-    unsigned reflections_drawn_ = 0, reflections_reused_ = 0, reflections_blank_ = 0, reflection_draws_skipped_ = 0;
+    unsigned reflections_blank_ = 0, reflection_draws_skipped_ = 0;  // settings `reflections` 2
     uint64_t reflection_indices_skipped_ = 0;
     bool reflection_depth_disabled_ = false, reflection_cull_disabled_ = false;
     struct ReflectionStats {
@@ -7961,10 +7958,10 @@ private:
         if (!f.reduced && reflection_source_ && c->serial == reflection_source_ && z &&
             c->width * 4 == f.w && c->height * 4 == f.h && z->width == c->width && z->height == c->height) {
             d.mirror = true;
-            // Into an image of our own: larger (Ultra), or one that still holds the reflection in the next frame
-            // (the game uses its target for other effects later in the frame).
-            const water::Reflections setting = water::ReflectionsFor(dsr::GetRuntime().config.reflections);
-            if (!plan.reflections && setting == water::Reflections::Original) return;
+            // Into an image of our own: larger (Ultra), or empty (settings `reflections` 2: nothing is drawn, the
+            // water shows the colour the game clears its reflection to).
+            const bool off = dsr::GetRuntime().config.reflections == 2;
+            if (!plan.reflections && !off) return;
             if (!f.reflection) {
                 const int w = plan.reflections ? f.w / 2 : c->width, h = plan.reflections ? f.h / 2 : c->height;
                 if (!WaterTarget(water_reflection_, *c, w, h) || !WaterTarget(water_z_, *z, w, h)) return;
@@ -7977,32 +7974,21 @@ private:
                 };
                 VkClearValue black{}, far{};
                 far.depthStencil = {1.0f, 0};
-                switch (reflection_refresh_.Begin(setting, present_count_, c->serial, water_reflection_.written)) {
-                case water::Refresh::Draw:
+                if (!off) {
                     start(water_reflection_, *c, black);
                     start(water_z_, *z, far);
-                    f.skip_mirror = false;
-                    ++reflections_drawn_;
-                    break;
-                case water::Refresh::Reuse:
-                    f.skip_mirror = true;
-                    ++reflections_reused_;
-                    break;
-                case water::Refresh::Blank: {
+                } else {
                     // Cleared once, and again only when the game's clear colour changes.
                     const VkClearValue v = c->clear_aspect ? c->clear_value : black;
                     if (!water_reflection_.written ||
                         memcmp(&v.color, &water_reflection_.clear_value.color, sizeof(v.color)))
                         start(water_reflection_, *c, black);
                     water_reflection_.written = true;
-                    f.skip_mirror = true;
                     ++reflections_blank_;
-                    break;
-                }
                 }
                 f.reflection = c->serial;
             }
-            if (f.skip_mirror) {
+            if (off) {
                 d.skip = true;
                 return;
             }
@@ -11583,12 +11569,10 @@ private:
             reflection_stats_ = {};
         }
         reflection_report_frame_ = present_count_;
-        if (reflections_drawn_ + reflections_reused_ + reflections_blank_) {
-            LOGI(kTag, "reflections: setting %d (10 s): %u drawn, %u reused from the frame before, %u left out; %u draws and "
-                 "%llu indices not drawn",
-                 dsr::GetRuntime().config.reflections, reflections_drawn_, reflections_reused_, reflections_blank_,
+        if (reflections_blank_) {
+            LOGI(kTag, "reflections off (10 s): %u left out; %u draws and %llu indices not drawn", reflections_blank_,
                  reflection_draws_skipped_, (unsigned long long)reflection_indices_skipped_);
-            reflections_drawn_ = reflections_reused_ = reflections_blank_ = reflection_draws_skipped_ = 0;
+            reflections_blank_ = reflection_draws_skipped_ = 0;
             reflection_indices_skipped_ = 0;
         }
         if (dsr::GetRuntime().config.enhanced_water) {

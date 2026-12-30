@@ -2280,8 +2280,7 @@ public final class SettingsMenu {
                 new String[] {"0", "1", "2", "3"},
                 new String[] {Strings.t("water_orig"), Strings.t("water_bal"), Strings.t("water_high"), Strings.t("water_ultra")}, "1");
         choice("reflections", Strings.t("refl_t"), Strings.t("refl_n") + " " + Strings.t("changes_next"),
-                new String[] {"0", "1", "2"},
-                new String[] {Strings.t("water_orig"), Strings.t("refl_half"), Strings.t("off")}, "0");
+                new String[] {"0", "2"}, new String[] {Strings.t("water_orig"), Strings.t("off")}, "0");
         choice("anisotropy", Strings.t("aniso_t"), Strings.t("aniso_n") + " " + Strings.t("changes_next"),
                 new String[] {"-1", "0", "2", "4", "8", "16"},
                 new String[] {Strings.t("aniso_game"), Strings.t("off"), "2x", "4x", "8x", "16x"}, "-1");
