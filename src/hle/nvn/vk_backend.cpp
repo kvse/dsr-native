@@ -8640,6 +8640,7 @@ private:
         // the GPU applies the base vertex. Needs u16/u32 indices (or none), a topology Vulkan has, and bound
         // vertex buffers of a reasonable size. Otherwise indices are scanned and rewritten (slow path).
         std::vector<uint32_t> expanded;  // converted index list (slow path)
+        const uint64_t geo_resets_before = geo_resets_;
         VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         bool use_indices = false, fast = false;
         VkIndexType index_type = VK_INDEX_TYPE_UINT32;
