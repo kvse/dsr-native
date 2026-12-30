@@ -58,6 +58,7 @@
 #include "hle/nvn/pass_method.h"
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/mailbox_fallback.h"
+#include "hle/nvn/mailbox_handover.h"
 #include "hle/nvn/geometry_spill.h"
 #include "hle/nvn/pvr_tuning.h"
 #include "hle/nvn/upscaler.h"
@@ -1999,6 +2000,10 @@ public:
                 return rec_queued_.load(std::memory_order_acquire) == 0 && !rec_busy_.load(std::memory_order_acquire);
             }, 3000);
         }
+        // The frames still waiting to be handed over: now.
+        handover_now_.store(true);
+        handover_cv_.notify_all();
+        idle &= wait_for([&] { return handover_waiting_.load() == 0; }, 2000);
         if (copy_started_) {
             EmitPendingCopies();
             idle &= wait_for([&] { return copy_batches_done_.load(std::memory_order_acquire) >= copy_batches_queued_; },
@@ -2029,7 +2034,8 @@ public:
         quit_.store(true, std::memory_order_release);
         for (auto [mu, cv] : {std::pair{&rec_mutex_, &rec_cv_}, std::pair{&compile_mutex_, &compile_cv_},
                               std::pair{&bg_mutex_, &bg_cv_}, std::pair{&prehash_mutex_, &prehash_cv_},
-                              std::pair{&copy_mutex_, &copy_cv_}, std::pair{&geo_check_mutex_, &geo_check_cv_}}) {
+                              std::pair{&copy_mutex_, &copy_cv_}, std::pair{&geo_check_mutex_, &geo_check_cv_},
+                              std::pair{&handover_mutex_, &handover_cv_}}) {
             std::lock_guard<std::mutex> wlk(*mu);
             cv->notify_all();
         }
@@ -2188,8 +2194,12 @@ private:
             if (smp) vkDestroySampler(d, smp, nullptr);
         if (post_sampler_) vkDestroySampler(d, post_sampler_, nullptr);
         if (pipeline_cache_) vkDestroyPipelineCache(d, pipeline_cache_, nullptr);
-        for (VkSemaphore sem : {acquire_sem_, render_sem_})
+        for (VkSemaphore sem : acquire_sems_)
             if (sem) vkDestroySemaphore(d, sem, nullptr);
+        for (VkSemaphore sem : render_sems_)
+            if (sem) vkDestroySemaphore(d, sem, nullptr);
+        for (VkFence f : handover_fences_)
+            if (f) vkDestroyFence(d, f, nullptr);
         if (pool_) vkDestroyCommandPool(d, pool_, nullptr);  // and its command buffers
         vkDestroyDevice(d, nullptr);
         device_ = VK_NULL_HANDLE;
@@ -2310,7 +2320,10 @@ private:
         return true;
     }
     void PresentCheckRead() {
-        vkQueueWaitIdle(queue_);  // twice per run
+        {
+            std::lock_guard<std::mutex> qlk(queue_mutex_);
+            vkQueueWaitIdle(queue_);  // twice per run
+        }
         void* mapped = nullptr;
         if (vkMapMemory(device_, pcheck_mem_, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) return;
         const uint8_t* p = static_cast<const uint8_t*>(mapped);
@@ -2571,6 +2584,26 @@ private:
     // Nothing is held here: holding frames on this thread stalled the game behind them (it then waited at its
     // presents, input already read: a refresh of added latency). Each frame's distance from that middle goes to the
     // frame limiter (ReportPresentSlack), which moves its phase.
+    // mailbox_handover (see QueueHandover).
+    std::mutex queue_mutex_;  // queue_ and swapchain_ calls: the recorder, and the thread handing frames over
+    static constexpr int kHandoverMost = 2;
+    struct Submitted {
+        uint32_t idx = 0;  // the swapchain image
+        PresentJob job;
+        int64_t submit = 0;
+        VkFence fence = VK_NULL_HANDLE;
+    };
+    std::mutex handover_mutex_;
+    std::condition_variable handover_cv_;
+    std::deque<Submitted> handover_queue_;
+    std::atomic<int> handover_waiting_{0};    // in the queue or about to be handed over
+    std::atomic<bool> handover_now_{false};   // do not wait: hand over
+    std::atomic<bool> handover_on_{false};    // UpdatePacingMode (render thread)
+    int handover_room_ = 0;                   // how many may wait (set with the swapchain, the recorder idle)
+    bool handover_started_ = false;
+    VkFence handover_fences_[6] = {};
+    uint64_t handover_seq_ = 0;               // recorder
+    std::atomic<uint64_t> handover_n_{0}, handover_us_{0}, handover_done_{0}, handover_forced_{0};
     std::atomic<bool> mailbox_{false};  // synced pacing is on (mailbox, or FIFO at a 30 cap): UpdatePacingMode
     int64_t mailbox_shown_ = 0;   // the refresh the previous frame was expected on (steady_clock ns)
     double gpu_est_ms_ = 0;       // GPU time of a frame's submission: rises at once, falls slowly
@@ -2705,7 +2738,7 @@ private:
     // were dropped (375 of 600 shown in 10 s, every game frame on time). The margin is what decides drops; it is
     // measured, the same on every phone, and needs no estimate.
     uint64_t last_fed_id_ = 0, last_fed_ns_ = 0;
-    int64_t display_fed_at_ = 0;
+    std::atomic<int64_t> display_fed_at_{0};
     // A frame shown a refresh before the one it was paced for. In mailbox mode a frame is shown at the first refresh
     // after it is ready, and a frame a few ms lighter than usual (GPU time 8.5 instead of 12 ms) could be ready
     // before the refresh ahead of its own: the frame before it was replaced (never shown) and the next refresh
@@ -3179,9 +3212,14 @@ private:
             if (prof) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pj.prof_pool, pj.prof_first + 1);
         };
         uint32_t idx = 0;
-        const auto ta = std::chrono::steady_clock::now();
-        VkResult r = vkAcquireNextImageKHR(device_, swapchain_, 1000000000ull, acquire_sem_, VK_NULL_HANDLE, &idx);
-        t_acquire_.Add(ta);
+        HandoverRoom(handover_on_ ? handover_room_ : 0);
+        VkResult r;
+        {
+            std::lock_guard<std::mutex> qlk(queue_mutex_);
+            const auto ta = std::chrono::steady_clock::now();
+            r = vkAcquireNextImageKHR(device_, swapchain_, 1000000000ull, acquire_sems_[i], VK_NULL_HANDLE, &idx);
+            t_acquire_.Add(ta);
+        }
         NoteLost(r, "vkAcquireNextImageKHR");
         if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
             if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) {
@@ -3241,25 +3279,34 @@ private:
         if (!TouchDraw(idx, sc, sc_layout)) CmdImageBarrier(cmd_, sc, sc_layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         prof_end();
         MailboxHold();
-        SubmitSlot(i, acquire_sem_, render_sem_);
-        {
-            FrameRec& fr = frame_recs_[(present_id_ + 1) % kFrameRecs];  // the ID this present gets below
-            fr = {};
-            fr.id = present_id_ + 1;
-            fr.seq = pj.seq;
-            fr.frame_start = pj.frame_start;
-            fr.game_present = pj.game_present;
-            fr.render_present = pj.render_present;
-            fr.submit = SteadyNs();
-        }
+        SubmitSlot(i, acquire_sems_[i], render_sems_[idx]);
+        Submitted f;
+        f.idx = idx;
+        f.job = pj;
+        f.submit = SteadyNs();
         if (check) PresentCheckRead();
+        if (handover_on_) QueueHandover(f);
+        else HandOver(f);  // none waits: HandoverRoom(0) above
+    }
+    // Hands a submitted frame to Android: on the recorder, or with mailbox_handover on a thread of its own.
+    void HandOver(const Submitted& f) {
+        std::lock_guard<std::mutex> qlk(queue_mutex_);  // the queue, the swapchain and the display timing
+        const PresentJob& pj = f.job;
+        ++present_id_;
+        FrameRec& fr = frame_recs_[present_id_ % kFrameRecs];
+        fr = {};
+        fr.id = present_id_;
+        fr.seq = pj.seq;
+        fr.frame_start = pj.frame_start;
+        fr.game_present = pj.game_present;
+        fr.render_present = pj.render_present;
+        fr.submit = f.submit;
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1;
-        pi.pWaitSemaphores = &render_sem_;
+        pi.pWaitSemaphores = &render_sems_[f.idx];
         pi.swapchainCount = 1;
         pi.pSwapchains = &swapchain_;
-        pi.pImageIndices = &idx;
-        ++present_id_;
+        pi.pImageIndices = &f.idx;
         VkPresentTimeGOOGLE ptime{present_id_, PinnedPresentTime(present_id_, pj.frame_slot)};
         VkPresentTimesInfoGOOGLE ptimes{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
         if (display_timing_) {
@@ -3268,7 +3315,7 @@ private:
             pi.pNext = &ptimes;
         }
         const auto tp = std::chrono::steady_clock::now();
-        r = vkQueuePresentKHR(queue_, &pi);
+        const VkResult r = vkQueuePresentKHR(queue_, &pi);
         t_present_.Add(tp);
         CollectDisplayTiming();
         NoteLost(r, "vkQueuePresentKHR");
@@ -3278,6 +3325,91 @@ private:
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true)) LOGW(kTag, "vkQueuePresentKHR failed: %d", r);
         }
+    }
+
+    // ---- mailbox_handover: submitted frames wait here until Android should have them (mailbox_handover.h) ----
+    // Recorder: the frame's fence (an empty submission behind it), then to the thread below.
+    void QueueHandover(Submitted& f) {
+        f.fence = handover_fences_[handover_seq_++ % std::size(handover_fences_)];
+        // Six fences, at most two frames waiting and one just handed over: this one's last use is long finished.
+        VkResult r = vkWaitForFences(device_, 1, &f.fence, VK_TRUE, 100'000'000);
+        if (r == VK_SUCCESS) r = vkResetFences(device_, 1, &f.fence);
+        if (r == VK_SUCCESS) {
+            std::lock_guard<std::mutex> qlk(queue_mutex_);
+            r = vkQueueSubmit(queue_, 0, nullptr, f.fence);
+            NoteLost(r, "vkQueueSubmit");
+        }
+        if (r != VK_SUCCESS) f.fence = VK_NULL_HANDLE;  // handed over at once
+        {
+            std::lock_guard<std::mutex> lk(handover_mutex_);
+            handover_queue_.push_back(f);
+            handover_waiting_++;
+        }
+        handover_cv_.notify_all();
+    }
+    // Waits until at most `most` frames wait, handing over the oldest ones at once (recorder; render thread once the
+    // recorder is idle).
+    void HandoverRoom(int most) {
+        if (handover_waiting_.load() <= most) return;
+        std::unique_lock<std::mutex> lk(handover_mutex_);
+        handover_now_.store(true);
+        handover_cv_.notify_all();
+        handover_cv_.wait(lk, [&] { return handover_waiting_.load() <= most || quit_.load(); });
+        handover_now_.store(false);
+    }
+    void FlushHandover() { HandoverRoom(0); }
+    void StartHandover() {
+        if (handover_started_) return;
+        handover_started_ = true;
+        std::thread([this] {
+            pthread_setname_np(pthread_self(), "dsr-handover");
+            profiler::RegisterCurrentThread("dsr-handover");
+            if (dsr::GetRuntime().config.fast_cores) dsr::platform::PreferFastCores("handover thread");
+            VkFence prev = VK_NULL_HANDLE;
+            for (;;) {
+                Submitted f;
+                {
+                    std::unique_lock<std::mutex> lk(handover_mutex_);
+                    handover_cv_.wait(lk, [&] { return !handover_queue_.empty() || quit_.load(); });
+                    if (handover_queue_.empty()) return;  // Abandon
+                    f = handover_queue_.front();
+                    handover_queue_.pop_front();
+                }
+                WaitToHandOver(prev, f);
+                HandOver(f);
+                prev = f.fence;
+                {
+                    std::lock_guard<std::mutex> lk(handover_mutex_);
+                    handover_waiting_--;
+                }
+                handover_cv_.notify_all();
+            }
+        }).detach();
+        LOGI(kTag, "mailbox_handover: frames are handed to the screen once it has taken the one before");
+    }
+    void WaitToHandOver(VkFence prev, const Submitted& f) {
+        const int64_t give_up = f.submit + 100'000'000;  // a GPU this far behind: as without the setting
+        auto forced = [&] { return handover_now_.load() || Lost() || SteadyNs() >= give_up; };
+        // Until `at` or the fence. In short steps: HandoverRoom may want the frame gone.
+        auto wait = [&](VkFence fence, int64_t at) {
+            for (;;) {
+                const int64_t left = at - SteadyNs();
+                const VkResult r = vkWaitForFences(device_, 1, &fence, VK_TRUE,
+                                                   uint64_t(std::clamp<int64_t>(left, 0, 3'000'000)));
+                if (r != VK_TIMEOUT) return true;
+                if (left <= 0 || forced()) return false;
+            }
+        };
+        bool done = false;
+        if (prev && f.fence && !forced() && wait(prev, give_up)) {
+            int64_t vs = 0, vp = 0;
+            if (!g_vsync.Get(&vs, &vp)) vp = 0;
+            done = wait(f.fence, HandOverAt(SteadyNs(), vs, vp));
+        }
+        if (done) handover_done_++;
+        else if (forced()) handover_forced_++;
+        handover_n_++;
+        handover_us_ += uint64_t(std::max<int64_t>(0, SteadyNs() - f.submit) / 1000);
     }
 
     // ======================================================================================================
@@ -3598,8 +3730,10 @@ private:
         }
         UseSlot(0);
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-        vkCreateSemaphore(device_, &sci, nullptr, &acquire_sem_);
-        vkCreateSemaphore(device_, &sci, nullptr, &render_sem_);
+        for (VkSemaphore& sem : acquire_sems_) vkCreateSemaphore(device_, &sci, nullptr, &sem);
+        VkFenceCreateInfo hfi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        hfi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        for (VkFence& f : handover_fences_) vkCreateFence(device_, &hfi, nullptr, &f);
         dsr::spv::g_safe_spirv = dsr::GetRuntime().config.pvr_safe;
         pvr_safe_ = dsr::spv::g_safe_spirv;
         OpenShaderCache();
@@ -3857,6 +3991,8 @@ private:
     // swapchain
     // ======================================================================================================
     void DestroySwapchain(bool and_surface) {
+        Drain();
+        FlushHandover();
         if (device_) vkDeviceWaitIdle(device_);
         last_shown_ns_ = 0;
         last_fed_id_ = 0;
@@ -3866,6 +4002,9 @@ private:
         if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
         swapchain_ = VK_NULL_HANDLE;
         sc_images_.clear();
+        for (VkSemaphore sem : render_sems_)
+            if (sem) vkDestroySemaphore(device_, sem, nullptr);
+        render_sems_.clear();
         if (and_surface && surface_) {
             vkDestroySurfaceKHR(instance_, surface_, nullptr);
             surface_ = VK_NULL_HANDLE;
@@ -3949,6 +4088,13 @@ private:
         const bool synced = (sc_mailbox_ || hold) && dsr::GetRuntime().config.mailbox_pacing;
         if (synced) g_vsync.Start();
         mailbox_ = synced;
+        const bool late = sc_mailbox_ && handover_room_ > 0 && dsr::GetRuntime().config.mailbox_handover &&
+                          !dsr::GetRuntime().config.unlocked_fps;
+        if (late) {
+            g_vsync.Start();
+            StartHandover();
+        }
+        handover_on_ = late;
         if (hold != fifo_hold_) {
             fifo_hold_ = hold;
             pin_reset_req_ = true;  // done on the recorder (PinnedPresentTime), which uses that state
@@ -4013,6 +4159,7 @@ private:
         }
         if (swapchain_ && !swapchain_dirty_) return true;
         Drain();  // the recorder acquires and presents with the swapchain
+        FlushHandover();
         if (swapchain_) vkQueueWaitIdle(queue_);
 
         VkSurfaceCapabilitiesKHR caps;
@@ -4063,7 +4210,11 @@ private:
                 alpha = a;
                 break;
             }
+        const VkPresentModeKHR mode = ChoosePresentMode();
         uint32_t count = std::max(caps.minImageCount, 3u);
+        // Two more for frames waiting to be handed over (see HandOver). In mailbox they add no delay.
+        if (mode == VK_PRESENT_MODE_MAILBOX_KHR && dsr::GetRuntime().config.mailbox_handover)
+            count = std::max(count, caps.minImageCount + 2);
         if (caps.maxImageCount) count = std::min(count, caps.maxImageCount);
 
         VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
@@ -4080,7 +4231,7 @@ private:
         ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
         ci.preTransform = transform;
         ci.compositeAlpha = alpha;
-        ci.presentMode = ChoosePresentMode();
+        ci.presentMode = mode;
         ci.clipped = VK_TRUE;
         // Mali (issues #139, #153: Huawei P30 Lite, Mali-G51, driver 18.0): destroying a swapchain retired by
         // handing it to vkCreateSwapchainKHR as oldSwapchain crashed in the driver (null + 0x98 in
@@ -4127,6 +4278,14 @@ private:
         vkGetSwapchainImagesKHR(device_, swapchain_, &ni, nullptr);
         sc_images_.resize(ni);
         vkGetSwapchainImagesKHR(device_, swapchain_, &ni, sc_images_.data());
+        VkSemaphoreCreateInfo rsi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        render_sems_.assign(ni, VK_NULL_HANDLE);
+        for (VkSemaphore& sem : render_sems_) vkCreateSemaphore(device_, &rsi, nullptr, &sem);
+        // With so many waiting, an acquire still never waits for one of them (Vulkan: images - minImageCount).
+        handover_room_ = std::clamp(int(ni) - int(caps.minImageCount), 0, kHandoverMost);
+        if (sc_mailbox_ && dsr::GetRuntime().config.mailbox_handover && swapchains_created_ < 8)
+            LOGI(kTag, "mailbox_handover: up to %d frames wait for the screen (%u images, %u needed)", handover_room_, ni,
+                 caps.minImageCount);
         if (++swapchains_created_ <= 8)
             LOGI(kTag, "swapchain %ux%u (window %ux%u, game frame %dx%d), format %d, %u images", extent.width, extent.height,
                  window_extent.width, window_extent.height, frame_w_, frame_h_, fmt.format, ni);
@@ -6062,6 +6221,7 @@ private:
             si.signalSemaphoreCount = 1;
             si.pSignalSemaphores = &signal;
         }
+        std::lock_guard<std::mutex> qlk(queue_mutex_);
         const auto ts = std::chrono::steady_clock::now();
         VkResult r = vkQueueSubmit(queue_, 1, &si, sl.fence);
         t_submit_.Add(ts);
@@ -6225,7 +6385,10 @@ private:
     void WaitGpuIdle() {
         Drain();
         MsTimer wait_timer(wait_ms_);
-        if (!Lost()) NoteLost(vkQueueWaitIdle(queue_), "vkQueueWaitIdle");
+        if (!Lost()) {
+            std::lock_guard<std::mutex> qlk(queue_mutex_);
+            NoteLost(vkQueueWaitIdle(queue_), "vkQueueWaitIdle");
+        }
         for (Slot& sl : slots_)
             if (sl.pending) {
                 DeliverReadbacks(sl);
@@ -10974,6 +11137,7 @@ private:
         }
         last_report_ = now;
         Drain();  // the recorder's counters below
+        std::unique_lock<std::mutex> qlk(queue_mutex_);  // and those of the frames handed over
         LOGI(kTag, "buffer binds saved (last 10 s): %llu vertex, %llu index",
              (unsigned long long)saved_vertex_binds_, (unsigned long long)saved_index_binds_);
         saved_vertex_binds_ = saved_index_binds_ = 0;
@@ -10997,6 +11161,14 @@ private:
                      (unsigned long long)ph, ph ? phu / 1e3 / double(ph) : 0.0, (unsigned long long)pd,
                      (unsigned long long)pr);
                 LOGI(kTag, "%s", dsr::TakeLimiterReport().c_str());
+            }
+            if (const uint64_t hn = handover_n_.exchange(0)) {
+                LOGI(kTag, "mailbox handover (last 10 s): %llu frames, %.1f ms after their submission on average: %llu once "
+                     "the screen had the one before, %llu when finished, %llu early to make room",
+                     (unsigned long long)hn, handover_us_.exchange(0) / 1e3 / double(hn),
+                     (unsigned long long)(hn - std::min(hn, handover_done_.load() + handover_forced_.load())),
+                     (unsigned long long)handover_done_.load(), (unsigned long long)handover_forced_.load());
+                handover_done_ = handover_forced_ = 0;
             }
             if (display_timing_) {
                 const uint64_t sn = shown_n_.exchange(0), sl = shown_long_.exchange(0), sm = shown_max_us_.exchange(0),
@@ -11048,6 +11220,7 @@ private:
             rec_batches_ = 0;
             rec_wakes_ = 0;
         }
+        qlk.unlock();
         std::string skipped;
         for (auto& [reason, n] : skipped_) skipped += " | " + std::to_string(n) + " " + reason;
         LOGI(kTag, "draws: %llu drawn, %zu pipelines, %d shaders, %d uploads, %d flushes, %llu split submissions (last 10 s)%s",
@@ -11456,7 +11629,9 @@ private:
     VkQueue queue_ = VK_NULL_HANDLE;
     VkCommandPool pool_ = VK_NULL_HANDLE;
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;  // recorder: the command buffer being recorded
-    VkSemaphore acquire_sem_ = VK_NULL_HANDLE, render_sem_ = VK_NULL_HANDLE;
+    // By swapchain image: free again once the image is acquired again (a frame may wait to be handed over while the
+    // next is submitted, see HandOver).
+    std::vector<VkSemaphore> render_sems_;
     PFN_vkCmdBeginRendering begin_rendering_ = nullptr;
     PFN_vkCmdEndRendering end_rendering_ = nullptr;
     bool rp_fallback_ = false;  // no dynamic rendering: VkRenderPass + VkFramebuffer per pass
@@ -12604,7 +12779,10 @@ private:
             return false;
         }
         if (touch_img_ || touch_stage_) {
-            vkQueueWaitIdle(queue_);  // earlier frames may still sample the old atlas
+            {
+                std::lock_guard<std::mutex> qlk(queue_mutex_);
+                vkQueueWaitIdle(queue_);  // earlier frames may still sample the old atlas
+            }
             TouchReleaseAtlas();
         }
         const VkDeviceSize bytes = VkDeviceSize(w) * VkDeviceSize(h) * 4;
@@ -13726,6 +13904,7 @@ private:
     // record while the previous frame is still on the GPU (with two, it waited for the frame just submitted).
     static constexpr int kSlots = 4;
     Slot slots_[kSlots];
+    VkSemaphore acquire_sems_[kSlots] = {};  // by slot: its fence was waited for before it is used again
     int slot_ = 0;      // render thread: the slot being filled
     int rec_slot_ = 0;  // recorder: the slot whose descriptor pools it allocates from
     // Hashed fronts of the caches above (no allocation per lookup).

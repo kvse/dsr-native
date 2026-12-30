@@ -2243,6 +2243,7 @@ int RunShaderCachePathTests();  // shader_cache_path_tests.cpp
 int RunTouchFaceTests();  // touch_face_tests.cpp
 int RunPassMethodTests();  // pass_method_tests.cpp
 int RunMailboxFallbackTests();  // mailbox_fallback_tests.cpp
+int RunMailboxHandoverTests();  // mailbox_handover_tests.cpp
 
 int main() {
     TestWater();
@@ -2325,6 +2326,11 @@ int main() {
         const int failed = RunMailboxFallbackTests();
         g_failures += failed;
         printf("%-20s %s\n", "mailbox_fallback", failed ? "FAILED" : "ok");
+    }
+    {
+        const int failed = RunMailboxHandoverTests();
+        g_failures += failed;
+        printf("%-20s %s\n", "mailbox_handover", failed ? "FAILED" : "ok");
     }
 #if !defined(__aarch64__)
     printf("%-20s skipped (not arm64)\n", "abi_arm64");
