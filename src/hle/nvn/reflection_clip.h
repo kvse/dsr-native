@@ -23,13 +23,16 @@ inline bool ReflectionProgram(uint64_t hash) {
 // scalar register stores and bitcasts back from gl_Position.x/y/w. Unrelated
 // varying calculations need not be understood. No reliance on debug names.
 class ClipProgram {
-    enum Kind { Unknown, Literal, Input, Uniform, Neg, Add, Sub, Mul, Fma };
+    // Address-only intermediates must never become float operands.
+    enum Kind { Unknown, Selector, Low16, Scaled, HighOnly, Address, Shifted, Row, Lane, Vector,
+                Literal, Input, Uniform, Indexed, Neg, Add, Sub, Mul, Fma };
     struct Node {
         Kind kind = Unknown;
         uint32_t a = 0, b = 0, c = 0;
     };
     static constexpr unsigned Limit = 128;
     std::vector<Node> ops_;
+    bool indexed_ = false;
     std::array<unsigned, 3> roots_{};
     struct Range { double lo, hi; };
 
@@ -37,11 +40,13 @@ public:
     struct Buffer { const uint8_t* data; size_t size; };
     struct Inputs { Buffer c1{}, c3{}; };
     enum Result { Unsupported, Keep, Outside };
+    bool IndexedTransform() const { return indexed_; }
     size_t Size() const { return ops_.empty() ? 0 : ops_.size() - 1; }
     std::string UniformOffsets() const {
         std::string offsets;
         for (const auto& op : ops_)
-            if (op.kind == Uniform)
+            if (op.kind == Indexed) offsets += " c3+48*i+" + std::to_string(op.b);
+            else if (op.kind == Uniform)
                 offsets += " c" + std::to_string(op.a) + "+" + std::to_string(op.b);
         return offsets;
     }
@@ -65,6 +70,7 @@ public:
             return false;
         };
         ops_.clear();
+        indexed_ = false;
         if (words.size() < 5 || words[0] != SpvMagicNumber || words[3] < 2 || words[3] > 65536) return fail("header");
         const unsigned bound = words[3];
         struct Id {
@@ -124,6 +130,7 @@ public:
                 if (result && typed) definition[w[2]] = at;
             }
             Node node;
+            auto operand = [&](unsigned i) { return nodes[val(i)]; };
             switch (op) {
             case SpvOpConstant:
                 if (n == 4) node = {Literal, w[3]};
@@ -140,6 +147,12 @@ public:
                 } else if (ids[w[3]].storage == SpvStorageClassInput && ids[w[3]].location == 0 &&
                            n == 5 && literal(4) < 4) {
                     node = {Input, literal(4)};
+                } else if (ids[w[3]].storage == SpvStorageClassInput && ids[w[3]].location == 1 &&
+                           n == 5 && literal(4) == 0) {
+                    node = {Selector, at};
+                } else if (ids[w[3]].storage == SpvStorageClassUniform && ids[w[3]].binding == 3 &&
+                           n == 6 && literal(4) == 0 && operand(5).kind == Row) {
+                    node = {Vector, operand(5).a};
                 } else if (ids[w[3]].storage == SpvStorageClassUniform && n == 7 &&
                            literal(4) == 0 && literal(5) < 4096 && literal(6) < 4) {
                     const auto binding = ids[w[3]].binding;
@@ -148,6 +161,42 @@ public:
                 }
                 break;
             case SpvOpBitcast: case SpvOpLoad: case SpvOpCopyObject: dst.value = val(3); break;
+            // CbufDynamic masks byte addresses to 16 bits. Recognize only the
+            // translated 48-byte palette stride, retaining offsets modulo 64 KiB.
+            case SpvOpBitFieldUExtract:
+                if (n == 6 && operand(3).kind == Selector && literal(4) == 0 && literal(5) == 16)
+                    node = {Low16};
+                break;
+            case SpvOpIMul:
+                if (n == 5 && operand(3).kind == Low16 && literal(4) == 48) node = {Scaled};
+                break;
+            case SpvOpShiftLeftLogical:
+                if (n == 5 && literal(4) == 16) node = {HighOnly};
+                break;
+            case SpvOpIAdd:
+                if (n == 5) {
+                    const Node a = operand(3), b = operand(4);
+                    if ((a.kind == Scaled || a.kind == Address) && b.kind == Literal)
+                        node = {Address, (a.a + b.a) & 65535u};
+                    else if (a.kind == HighOnly && b.kind == Address) node = b;
+                }
+                break;
+            case SpvOpShiftRightLogical:
+                if (n == 5 && operand(3).kind == Address && (literal(4) == 4 || literal(4) == 2))
+                    node = {Shifted, operand(3).a, literal(4)};
+                break;
+            case SpvOpBitwiseAnd:
+                if (n == 5 && operand(3).kind == Shifted) {
+                    const Node a = operand(3);
+                    if (a.b == 4 && literal(4) == 4095) node = {Row, a.a};
+                    if (a.b == 2 && literal(4) == 3) node = {Lane, a.a};
+                }
+                break;
+            case SpvOpVectorExtractDynamic:
+                if (n == 5 && operand(3).kind == Vector && operand(4).kind == Lane &&
+                    operand(3).a == operand(4).a && !(operand(3).a & 3))
+                    node = {Indexed, 3, operand(3).a};
+                break;
             case SpvOpFNegate: node = {Neg, val(3)}; break;
             case SpvOpFAdd: node = {Add, val(3), val(4)}; break;
             case SpvOpFSub: node = {Sub, val(3), val(4)}; break;
@@ -178,6 +227,11 @@ public:
             }
             if (index[i]) return index[i];
             Node x = nodes[i];
+            if (x.kind != Unknown && x.kind < Literal) {
+                if (x.kind == Selector) at = x.a;
+                reason = x.kind == Selector ? "location=1 used as float" : "address used as float";
+                return 0;
+            }
             if (x.kind == Unknown) {
                 at = x.a;
                 reason = "unresolved dependency";
@@ -206,6 +260,7 @@ public:
         }
         if (!roots_[0] || !roots_[1] || !roots_[2]) return false;
         ops_.swap(live);
+        indexed_ = std::any_of(ops_.begin(), ops_.end(), [](const Node& n) { return n.kind == Indexed; });
         return true;
     }
 
@@ -214,19 +269,75 @@ public:
     // arithmetic result for float rounding and possible denormal flushing.
     Result Test(const Bounds& box, const Inputs& buffers, uint64_t& fingerprint) const {
         if (ops_.empty() || !box.valid) return Unsupported;
-        Range values[Limit];
+        if (IndexedTransform()) return Unsupported;
         fingerprint = 1469598103934665603ull;
+        const int mask = Planes(box, 0, buffers, fingerprint);
+        return mask < 0 ? Unsupported : mask ? Outside : Keep;
+    }
+
+    struct Group { Bounds box; unsigned selector; };
+    using Groups = std::vector<Group>;
+    static bool GroupVertices(Groups& out, const uint8_t* data, size_t bytes, unsigned stride,
+                              unsigned offset, unsigned width) {
+        out.clear();
+        if (!data || stride < 12 || width > 4 || width == 3 || offset > stride - width) return false;
+        const unsigned extent = std::max(12u, offset + width);
+        if (bytes < extent || (bytes - extent) % stride > stride - extent) return false;
+        for (size_t i = 0; i <= bytes - extent; i += stride) {
+            uint32_t selector = 0;
+            if (width) std::memcpy(&selector, data + i + offset, width);
+            // A 48-byte stride repeats after 4096 entries under the 16-bit mask.
+            selector &= 4095;
+            auto it = std::find_if(out.begin(), out.end(), [=](const Group& g) { return g.selector == selector; });
+            if (it == out.end()) {
+                if (out.size() >= 16) { out.clear(); return false; }
+                out.push_back({{}, selector});
+                it = out.end() - 1;
+            }
+            Bounds& box = it->box;
+            float v[3];
+            std::memcpy(v, data + i, sizeof v);
+            for (unsigned j = 0; j < 3; ++j) {
+                if (!std::isfinite(v[j])) { out.clear(); return false; }
+                if (!box.valid || v[j] < box.lo[j]) box.lo[j] = v[j];
+                if (!box.valid || v[j] > box.hi[j]) box.hi[j] = v[j];
+            }
+            box.valid = true;
+        }
+        return !out.empty();
+    }
+
+    Result Test(const Groups& groups, const Inputs& buffers, uint64_t& fingerprint) const {
+        if (ops_.empty() || groups.empty()) return Unsupported;
+        fingerprint = 1469598103934665603ull;
+        int common = 15;
+        for (const auto& group : groups) {
+            if (!group.box.valid) return Unsupported;
+            fingerprint = (fingerprint ^ group.selector) * 1099511628211ull;
+            int mask = Planes(group.box, group.selector, buffers, fingerprint);
+            if (mask < 0) return Unsupported;
+            common &= mask;
+            // A triangle can span groups on opposite sides of the viewport.
+            if (!common) return Keep;
+        }
+        return Outside;
+    }
+
+private:
+    int Planes(const Bounds& box, unsigned selector, const Inputs& buffers, uint64_t& fingerprint) const {
+        Range values[Limit];
         for (size_t i = 1; i < ops_.size(); ++i) {
             const auto& x = ops_[i];
             Range r;
             if (x.kind == Input) {
                 r = x.a == 3 ? Range{1,1} : Range{box.lo[x.a], box.hi[x.a]};
-            } else if (x.kind == Literal || x.kind == Uniform) {
+            } else if (x.kind == Literal || x.kind == Uniform || x.kind == Indexed) {
                 uint32_t bits = x.a;
-                if (x.kind == Uniform) {
+                if (x.kind == Uniform || x.kind == Indexed) {
                     const Buffer& buf = x.a == 1 ? buffers.c1 : buffers.c3;
-                    if (!buf.data || buf.size < x.b + 4) return Unsupported;
-                    std::memcpy(&bits, buf.data + x.b, 4);
+                    const unsigned offset = x.kind == Indexed ? (selector * 48 + x.b) & 65535u : x.b;
+                    if (!buf.data || buf.size < offset + 4) return -1;
+                    std::memcpy(&bits, buf.data + offset, 4);
                     fingerprint = (fingerprint ^ bits) * 1099511628211ull;
                 }
                 float f;
@@ -250,16 +361,18 @@ public:
                 }
             }
             const double magnitude = std::max(std::abs(r.lo), std::abs(r.hi));
-            if (!std::isfinite(r.lo) || !std::isfinite(r.hi) || magnitude > 1e15) return Unsupported;
+            if (!std::isfinite(r.lo) || !std::isfinite(r.hi) || magnitude > 1e15) return -1;
             const double pad = magnitude * 1e-6 + 1e-36;
             values[i] = {r.lo-pad, r.hi+pad};
         }
         const double limit = 1.1 * std::max(0.0, values[roots_[2]].hi) + 0.1;
+        int mask = 0;
         for (unsigned j : {0u, 1u}) {
             const auto a = values[roots_[j]];
-            if (a.lo > limit || a.hi < -limit) return Outside;
+            if (a.lo > limit) mask |= 1 << (2*j);
+            if (a.hi < -limit) mask |= 2 << (2*j);
         }
-        return Keep;
+        return mask;
     }
 };
 

@@ -10620,7 +10620,7 @@ private:
     // Only consider the three static reflection vertex programs from Firelink.
     // No decisions from last frame's visibility alone. Check current clip bounds,
     // and require GPU confirmation for the same geometry and projection.
-    std::unordered_map<uint64_t, water::Bounds> reflection_bounds_;
+    std::unordered_map<uint64_t, water::ClipProgram::Groups> reflection_bounds_;
     std::unordered_map<uint64_t, water::Proof> reflection_proofs_;
     uint64_t reflection_build_frame_ = UINT64_MAX, reflection_probe_frame_ = UINT64_MAX;
 
@@ -10629,7 +10629,7 @@ private:
                         uint32_t isz, VkDeviceSize voff, VkDeviceSize ioff,
                         uint64_t& probe, bool& predicted_outside) {
         const auto& cfg = dsr::GetRuntime().config;
-        if (kReflectionDiagnostics || reflection_cull_disabled_ || !(cfg.reflection_optimizations & 2) || cfg.skip_hidden ||
+        if (reflection_cull_disabled_ || !(cfg.reflection_optimizations & 2) || cfg.skip_hidden ||
             !slots_[slot_].occ || p.count < 10000 || p.instances != 1 || p.base_instance ||
             (p.mode != 4 && p.mode != 5) || !st_.depth.depth_test || !st_.depth.depth_write ||
             st_.depth.depth_func != 4 || st_.depth.stencil_test || st_.color.blend_enable ||
@@ -10646,6 +10646,29 @@ private:
         if (b.binding || b.inputRate != VK_VERTEX_INPUT_RATE_VERTEX || (b.stride != 32 && b.stride != 40) ||
             attr.location || attr.binding || attr.offset || attr.format != VK_FORMAT_R32G32B32_SFLOAT ||
             vin.extent[0] < 12 || vin.extent[0] > b.stride) return false;
+        unsigned offset = 0, width = 0;
+        if (vs.reflection_clip->IndexedTransform()) {
+            // Location 1.x is an unsigned integer, not a normalized byte or a float.
+            for (const auto& a : vin.attributes) {
+                if (a.location != 1) continue;
+                if (a.binding != 0) break;
+                offset = a.offset;
+                switch (a.format) {
+                case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT:
+                case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_R8G8B8A8_UINT: width = 1; break;
+                case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16_UINT:
+                case VK_FORMAT_R16G16B16_UINT: case VK_FORMAT_R16G16B16A16_UINT: width = 2; break;
+                case VK_FORMAT_R32_UINT: case VK_FORMAT_R32G32_UINT:
+                case VK_FORMAT_R32G32B32_UINT: case VK_FORMAT_R32G32B32A32_UINT: width = 4; break;
+                default: break;
+                }
+                break;
+            }
+            if (!width || width > vin.extent[0] || offset > vin.extent[0] - width) {
+                ++reflection_stats_.unsupported;
+                return false;
+            }
+        }
         // Look up only ranges already verified for this draw by GeoCached.
         auto verified = [&](uint64_t addr, size_t size, VkDeviceSize off) -> const GeoEntry* {
             const auto* e = geo_.Find(GeoKey(addr, size));
@@ -10661,13 +10684,15 @@ private:
         k.Add(vb->hash);
         k.Add(vb->size);
         k.Add(b.stride);
+        k.Add(offset);
+        k.Add(width);
         auto it = reflection_bounds_.find(k.h);
         if (it == reflection_bounds_.end()) {
             if (reflection_build_frame_ == present_count_) return false;
             reflection_build_frame_ = present_count_;
             if (reflection_bounds_.size() >= 256) reflection_bounds_.clear();
             it = reflection_bounds_.try_emplace(k.h).first;
-            it->second.Build(vb->src, vb->size, b.stride);
+            water::ClipProgram::GroupVertices(it->second, vb->src, vb->size, b.stride, offset, width);
         }
         ++reflection_stats_.checked;
         uint64_t projection = 0;
@@ -10698,6 +10723,8 @@ private:
             return false;
         }
         if (proof.CanSkip(present_count_)) {
+            // R3E validation: leave proven draws visible and retain the normal probe cooldown.
+            if (kReflectionDiagnostics) return false;
             ++reflection_stats_.culled;
             reflection_stats_.saved += p.count;
             return true;
