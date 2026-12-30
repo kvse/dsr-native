@@ -6,6 +6,7 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
+import android.graphics.Typeface;
 import android.os.Build;
 import android.util.Log;
 
@@ -25,7 +26,8 @@ import java.util.zip.CRC32;
 /**
  * Languages the game does not have (issue #185). The game runs in English and reads these files instead of its English
  * ones (runtime/archive_overlay.h). They are made once on the phone from the player's own game files: the app only
- * brings the translation (assets/languages/&lt;code&gt;.txt), and the letters are drawn with Android's own font. A file
+ * brings the translation (assets/languages/&lt;code&gt;.txt) and a font for its letters (Vazirmatn, SIL Open Font License,
+ * assets/fonts; Android's own fonts for letters it does not have). A file
  * languages/&lt;code&gt;.txt in the app's folder (Download/DSRNative) is used instead of the app's own translation. Made
  * again when the translation, the game files, Android's fonts (a system update) or this code change.
  */
@@ -34,7 +36,7 @@ final class ExtraLanguage {
 
     private static final String TAG = "dsr";
     /** Raise when LanguagePack or this class change what the files hold. */
-    private static final int VERSION = 2;
+    private static final int VERSION = 3;
     private static final String[] TEXTS = {"/msg/ENGLISH/item.msgbnd.dcx", "/msg/ENGLISH/menu.msgbnd.dcx"};
     /** Each font's letters table and sheets, for handheld and docked (_H) mode. */
     private static final String[] FONTS = {"/font/ENGLISH/DSFont24", "/font/ENGLISH/TalkFont24"};
@@ -71,7 +73,7 @@ final class ExtraLanguage {
                 }
             }
             delete(work);
-            build(new String(translation, StandardCharsets.UTF_8).replace("\uFEFF", ""), index, data, work);
+            build(context, new String(translation, StandardCharsets.UTF_8).replace("\uFEFF", ""), index, data, work);
             write(new File(work, "stamp"), stamp.getBytes(StandardCharsets.UTF_8));
             delete(dir);
             if (!work.renameTo(dir)) throw new IOException("cannot rename " + work);
@@ -84,7 +86,7 @@ final class ExtraLanguage {
         }
     }
 
-    private static void build(String translation, File index, File data, File out) throws IOException {
+    private static void build(Context context, String translation, File index, File data, File out) throws IOException {
         Map<String, Map<Integer, String>> texts = LanguagePack.parse(translation);
         List<String> all = new ArrayList<>();
         for (Map<Integer, String> table : texts.values())
@@ -107,7 +109,7 @@ final class ExtraLanguage {
                 byte[] packedSheets = read(index, data, font + size + ".tpf.dcx");
                 byte[] sheets = BonfireModel.dcx(packedSheets);
                 // Both sizes have the same table in the game: the letters get the same places on both.
-                if (f == null) f = LanguagePack.addLetters(BonfireModel.dcx(packedTable), sheets, chars, new AndroidPen());
+                if (f == null) f = LanguagePack.addLetters(BonfireModel.dcx(packedTable), sheets, chars, new AndroidPen(context));
                 LanguagePack.drawLetters(sheets, f);
                 write(new File(out, font + size + ".tpf.dcx"), LanguagePack.pack(packedSheets, sheets));
                 write(new File(out, font + size + ".ccm.dcx"), LanguagePack.pack(packedTable, f.ccm));
@@ -118,11 +120,16 @@ final class ExtraLanguage {
         }
     }
 
-    /** Draws letters with Android's font for their script. */
+    /** Draws letters with the app's font, or Android's for letters it does not have. */
     private static final class AndroidPen implements LanguagePack.Pen {
         private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG | Paint.LINEAR_TEXT_FLAG);
 
-        AndroidPen() {
+        AndroidPen(Context context) {
+            try {
+                mPaint.setTypeface(Typeface.createFromAsset(context.getAssets(), "fonts/Vazirmatn-Medium.ttf"));
+            } catch (RuntimeException e) {
+                Log.w(TAG, "language: the app's font did not load, Android's is used", e);
+            }
             mPaint.setColor(0xFFFFFFFF);
             mPaint.setHinting(Paint.HINTING_OFF);
             mPaint.setElegantTextHeight(true);  // the full letter shapes, not the ones flattened for menus

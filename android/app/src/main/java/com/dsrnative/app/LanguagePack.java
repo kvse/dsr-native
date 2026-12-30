@@ -24,7 +24,7 @@ import java.util.zip.Deflater;
  *         index of its first glyph), sorted by code. A glyph is 24 bytes: u0 v0 u1 v1 (floats over the sheet), s16 space
  *         before, width, advance (counted from the start, the space included), sheet.
  *   .tpf  one BC3 sheet per texture, block-linear with mip levels, 1024 x 1024 in the _H files and 684 x 684 in the
- *         others: the letter is in the alpha, the colour is white. The two sizes share the same .ccm.
+ *         others: the letter is in the alpha, the colour is white (the added letters also have a dark edge). The two sizes share the same .ccm.
  *
  * The game draws characters left to right with no joining of its own. Arabic-script text is therefore stored as it
  * looks: every letter in its joined form (Arabic Presentation Forms) and every line in display order. The game's long
@@ -325,6 +325,13 @@ final class LanguagePack {
                 float clipL, float clipT, float clipR, float clipB);
     }
 
+    /**
+     * The dark edge around the added letters, for busy backgrounds: its width in pixels of the 1024 sheet, and how
+     * dark it is. The game's shader uses the sheet's colour (its button icons are coloured), so the edge is black in
+     * the colour and part of the alpha. Letters keep 3 pixels between their ink and the next cell: 2 stay inside.
+     */
+    static final float EDGE = 2, EDGE_ALPHA = 0.75f;
+
     private static final class Placed {
         char c;
         int x, y, pre, w, adv;     // cell on the sheet, metrics
@@ -491,8 +498,8 @@ final class LanguagePack {
         int adv = Math.max(1, Math.round(m[0]));
         p.stretch = m[0] > 0 ? adv / m[0] : 1;
         float inkL = m[1] * p.stretch, inkR = m[3] * p.stretch;
-        int left = p.joinL ? 0 : Math.max(0, (int) Math.ceil(-inkL + 1));
-        int right = p.joinR ? 0 : Math.max(0, (int) Math.ceil(inkR - adv + 1));
+        int left = p.joinL ? 0 : Math.max(0, (int) Math.ceil(-inkL + EDGE));
+        int right = p.joinR ? 0 : Math.max(0, (int) Math.ceil(inkR - adv + EDGE));
         p.pre = 0;
         p.originX = left;
         p.w = left + adv + right;
@@ -510,7 +517,30 @@ final class LanguagePack {
             // Joined edges run a little into the gap: the neighbour's pixels are read there when the text is scaled.
             f.pen.draw(plane, s.w, s.h, k, p.c, p.stretch, p.x + p.originX, p.y + f.baseline,
                     p.joinL ? p.x - 2 : p.x, p.y, p.joinR ? p.x + p.w + 2 : p.x + p.w, p.y + f.height);
-        for (int m = 0; m < s.levels; m++) s.add(m, plane);
+        byte[] edge = edge(plane, s.w, s.h, EDGE * k);
+        for (int m = 0; m < s.levels; m++) s.add(m, plane, edge);
+    }
+
+    /** The letters grown by r pixels, with a soft rim, at EDGE_ALPHA. */
+    private static byte[] edge(byte[] ink, int w, int h, float r) {
+        final int n = (int) Math.ceil(r);
+        final float[] near = new float[(2 * n + 1) * (2 * n + 1)];
+        for (int y = -n; y <= n; y++)
+            for (int x = -n; x <= n; x++)
+                near[(y + n) * (2 * n + 1) + x + n] =
+                        EDGE_ALPHA * (float) Math.max(0, Math.min(1, r + 0.5 - Math.sqrt(x * x + y * y)));
+        byte[] out = new byte[w * h];
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                final int v = ink[y * w + x] & 0xFF;
+                if (v == 0) continue;
+                for (int j = Math.max(-n, -y); j <= n && y + j < h; j++)
+                    for (int i = Math.max(-n, -x); i <= n && x + i < w; i++) {
+                        final int e = Math.round(v * near[(j + n) * (2 * n + 1) + i + n]), at = (y + j) * w + x + i;
+                        if (e > (out[at] & 0xFF)) out[at] = (byte) e;
+                    }
+            }
+        return out;
     }
 
     private static int glyphOf(TreeMap<Integer, int[]> map, int c) {
@@ -600,24 +630,34 @@ final class LanguagePack {
             return i == 6 ? 0 : i == 7 ? 255 : ((6 - i) * a0 + (i - 1) * a1) / 5;
         }
 
-        /** Lays an alpha image of level 0's size over level m: blocks it does not touch keep their bytes. */
-        void add(int m, byte[] plane) {
+        /**
+         * Lays letters (white) and their dark edge, images of level 0's size, over level m: blocks they do not touch
+         * keep their bytes. What was there stays white.
+         */
+        void add(int m, byte[] plane, byte[] edge) {
             int lw = Math.max(1, w >> m), n = blocks(m);
-            int[] img = m == 0 ? null : shrink(plane, w, lw);
-            int[] old = new int[16], px = new int[16];
+            int[] img = m == 0 ? null : shrink(plane, w, lw), rim = m == 0 ? null : shrink(edge, w, lw);
+            int[] old = new int[16], px = new int[16], grey = new int[16];
             for (int by = 0; by < n; by++)
                 for (int bx = 0; bx < n; bx++) {
                     boolean any = false;
                     for (int i = 0; i < 16; i++) {
                         int x = bx * 4 + i % 4, y = by * 4 + i / 4;
-                        px[i] = x >= lw || y >= lw ? 0 : m == 0 ? plane[y * w + x] & 0xFF : img[y * lw + x];
-                        any |= px[i] != 0;
+                        final boolean in = x < lw && y < lw;
+                        px[i] = !in ? 0 : m == 0 ? plane[y * w + x] & 0xFF : img[y * lw + x];
+                        grey[i] = !in ? 0 : m == 0 ? edge[y * w + x] & 0xFF : rim[y * lw + x];  // the edge's alpha here
+                        any |= px[i] != 0 || grey[i] != 0;
                     }
                     if (!any) continue;
                     int b = block(m, bx, by);
                     decode(b, old);
-                    for (int i = 0; i < 16; i++) px[i] = Math.max(px[i], old[i]);
+                    for (int i = 0; i < 16; i++) {
+                        final int ink = Math.max(px[i], old[i]);  // white over black: ink + edge behind it
+                        px[i] = Math.min(255, ink + Math.round((255 - ink) * grey[i] / 255f));
+                        grey[i] = px[i] == 0 ? -1 : Math.round(255f * ink / px[i]);
+                    }
                     encode(b, px);
+                    colour(b, grey);
                 }
         }
 
@@ -643,9 +683,34 @@ final class LanguagePack {
             d[b] = (byte) hi;
             d[b + 1] = (byte) lo;
             for (int i = 0; i < 6; i++) d[b + 2 + i] = (byte) (bits >> 8 * i);
-            // White, as the game's own letters.
-            d[b + 8] = d[b + 9] = (byte) 0xFF;
-            for (int i = 10; i < 16; i++) d[b + i] = 0;
+        }
+
+        /** The block's colour: greys between the darkest and the lightest visible pixel (-1: not visible). */
+        private void colour(int b, int[] grey) {
+            int hi = 0, lo = 255;
+            for (int g : grey)
+                if (g >= 0) {
+                    hi = Math.max(hi, g);
+                    lo = Math.min(lo, g);
+                }
+            if (lo > hi) lo = hi = 0;
+            final int c0 = grey565(hi), c1 = grey565(lo);
+            int bits = 0;
+            if (c0 > c1) {
+                final int[] order = {0, 2, 3, 1};  // BC3 colour codes from the first end to the second
+                for (int i = 15; i >= 0; i--) {
+                    final int k = grey[i] < 0 ? 3 : Math.round(3f * (hi - grey[i]) / (hi - lo));
+                    bits = bits << 2 | order[k];
+                }
+            }
+            w16(d, b + 8, c0);
+            w16(d, b + 10, c1);
+            w32(d, b + 12, bits);
+        }
+
+        private static int grey565(int g) {
+            final int five = Math.round(g * 31 / 255f), six = Math.round(g * 63 / 255f);
+            return five << 11 | six << 5 | five;
         }
 
         /** Area average of a w x w image down to n x n (684 does not halve evenly). */
