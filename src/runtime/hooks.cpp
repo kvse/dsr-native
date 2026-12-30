@@ -645,6 +645,40 @@ void ApplyFxClusterFix(Runtime& rt) {
     LOGI("hooks", "effect cluster fix: effects with more than 384 pieces are drawn in part instead of overwriting memory");
 }
 
+// Two copies that swap sizes (a race in the game itself, #187: the Centipede Demon's arena goes black). The command
+// that copies a whole texture writes the texture's width and height into one static rectangle, shared by every thread
+// that records commands, and hands the copy function its address. Another thread's copy can change it before it is
+// read: the 3D picture is then copied at the 16x16 of the light adaptation texture, or that one at the picture's size.
+// With depth of field off (lighter post-processing, or the game's own choice) the picture goes through this copy every
+// frame. Without a rectangle the copy function uses the source's own size, which is where the stored one comes from.
+void ApplyCopySizeFix(Runtime& rt) {
+    struct Site {
+        const char* build_id;
+        uint64_t at;
+    };
+    // ldr w8,[x23,#0x34] / str w8,[x28,#0x48] / ldr w8,[x23,#0x38] / add x26,x28,#0x40 / str w8,[x28,#0x4c]
+    static constexpr Site kSites[] = {{"5a797a3a", 0x89f7a8}, {"6569410c", 0x894ca8}, {"df3766a2", 0x89af68}};
+    static constexpr uint32_t kCode[] = {0xB94036E8, 0xB9004B88, 0xB9403AE8, 0x9101039A, 0xB9004F88};
+    const Site* s = nullptr;
+    for (const Site& x : kSites)
+        if (rt.main_nso.build_id_hex.rfind(x.build_id, 0) == 0) s = &x;
+    if (!s) return;
+    for (int i = 0; i < 5; ++i) {
+        const uint32_t* at = reinterpret_cast<const uint32_t*>(rt.main.base() + s->at + 4 * i);
+        if (!rt.main.Contains(reinterpret_cast<uintptr_t>(at)) || *at != kCode[i]) {
+            LOGW("hooks", "copy size fix not applied: main+0x%llx is not as expected",
+                 (unsigned long long)(s->at + 4 * i));
+            return;
+        }
+    }
+    std::string err;
+    if (!rt.main.PatchInstruction(s->at + 12, kCode[3], 0xAA1F03FA, &err)) {  // mov x26, xzr
+        LOGW("hooks", "copy size fix: %s", err.c_str());
+        return;
+    }
+    LOGI("hooks", "copy size fix: whole-texture copies use the texture's own size (copy_size_fix = 0 turns this off)");
+}
+
 // Lock-on cursor, enemy bars and damage numbers at the right height when the frame is not 1280x720: see hud_markers.h.
 // limits_only: leaves the heights alone.
 void ApplyHudMarkerFix(Runtime& rt, int width, bool limits_only) {
@@ -1555,6 +1589,7 @@ void InstallGameHooks() {
     if (rt.config.docked || g_dock.possible) ApplyDockedMsaaOff(rt);
     InstallTextSize(rt);
     ApplyFxClusterFix(rt);
+    if (rt.config.copy_size_fix) ApplyCopySizeFix(rt);
     ApplyFileRequestFix(rt);
     if (rt.config.skip_intro) SkipIntroLogos(rt, b);
     if (rt.config.performance_mode) ApplyPerformanceMode(rt, b);

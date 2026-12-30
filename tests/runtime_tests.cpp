@@ -22,6 +22,7 @@
 #include "hle/nvn/draw_bindings.h"
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
+#include "hle/nvn/copy_check.h"
 #include "hle/nvn/pvr_tuning.h"
 #include "hle/nvn/upscaler.h"
 #include <deque>
@@ -1302,6 +1303,39 @@ static void TestUpscaler() {
     CHECK(c[4] == 1.0f / 1280 && c[5] == 1.0f / 720);
 }
 
+static void TestCopyMixups() {
+    using namespace dsr::hle::nvn;
+    // A whole copy, a smaller region of images that differ, and one that does not start at the corner are all fine.
+    CHECK(CheckCopySize(0, 0, 1280, 720, 1280, 720, 1280, 720) == CopyMixup::None);
+    CHECK(CheckCopySize(0, 0, 0, 0, 1280, 720, 1280, 720) == CopyMixup::None);  // no region given: all of it
+    CHECK(CheckCopySize(0, 0, 640, 360, 1280, 720, 640, 360) == CopyMixup::None);
+    CHECK(CheckCopySize(8, 0, 16, 16, 1280, 720, 1280, 720) == CopyMixup::None);
+    CHECK(CheckCopySize(0, 0, 16, 16, 16, 16, 16, 16) == CopyMixup::None);
+    // The two seen in the logs of #187: the picture copied at 16x16, the 16x16 image copied at the picture's size.
+    CHECK(CheckCopySize(0, 0, 16, 16, 1248, 576, 1248, 576) == CopyMixup::TooSmall);
+    CHECK(CheckCopySize(0, 0, 1248, 576, 16, 16, 16, 16) == CopyMixup::TooLarge);
+    // Only one of the two sides was overwritten in time.
+    CHECK(CheckCopySize(0, 0, 1248, 16, 1248, 576, 1248, 576) == CopyMixup::TooSmall);
+
+    CopyMixupStats s;
+    s.Add(CopyMixup::None, 10);
+    CHECK(!s.Any() && s.longest_run == 0);
+    s.Add(CopyMixup::TooSmall, 11);
+    s.Add(CopyMixup::TooSmall, 11);  // twice in one frame: one frame long
+    CHECK(s.too_small == 2 && s.run == 1 && s.longest_run == 1);
+    s.Add(CopyMixup::TooSmall, 12);
+    s.Add(CopyMixup::TooSmall, 13);
+    CHECK(s.longest_run == 3);
+    s.Add(CopyMixup::TooSmall, 20);  // frames in between were fine
+    s.Add(CopyMixup::TooLarge, 21);
+    CHECK(s.run == 1 && s.longest_run == 3 && s.too_small == 5 && s.too_large == 1 && s.Any());
+    // The next window goes on counting a run that has not ended.
+    s.NextWindow();
+    CHECK(!s.Any() && s.longest_run == 0);
+    s.Add(CopyMixup::TooSmall, 21);
+    CHECK(s.run == 2 && s.longest_run == 2 && s.too_small == 1);
+}
+
 static void TestPvrTuning() {
     using namespace dsr::hle::nvn;
     struct Job { bool blocking = false; };
@@ -2271,6 +2305,7 @@ int main() {
         {"mailbox_feedback", TestMailboxFeedback},
         {"mailbox_predictive", TestMailboxPredictive},
         {"android_pause_reasons", TestAndroidPauseReasons},
+        {"copy_mixups", TestCopyMixups},
         {"pvr_tuning", TestPvrTuning},
         {"upscaler", TestUpscaler},
         {"geometry_spill", TestGeometrySpill},

@@ -950,6 +950,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "texture_memo")) cfg->texture_memo = v != 0;
             else if (!strcmp(key, "early_depth")) cfg->early_depth = v != 0;
             else if (!strcmp(key, "driver_lean")) cfg->driver_lean = v != 0;
+            else if (!strcmp(key, "copy_size_fix")) cfg->copy_size_fix = v != 0;
             else if (!strcmp(key, "depth_discard")) {
                 cfg->depth_discard = v != 0;
                 have_depth_discard = true;
@@ -1114,9 +1115,9 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
     LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, depth_discard %d, pvr_safe %d, perf_hints %d, pipeline_preload %d",
          cfg->cpu_scaling, cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu), int(cfg->depth_discard),
          int(cfg->pvr_safe), int(cfg->perf_hints), int(cfg->pipeline_preload));
-    LOGI(kTag, "settings: early_depth %d, enhanced_water %d, reflections %d, texture_memo %d, driver_lean %d",
+    LOGI(kTag, "settings: early_depth %d, enhanced_water %d, reflections %d, texture_memo %d, driver_lean %d, copy_size_fix %d",
          int(cfg->early_depth), cfg->enhanced_water, cfg->reflections,
-         int(cfg->texture_memo), int(cfg->driver_lean));
+         int(cfg->texture_memo), int(cfg->driver_lean), int(cfg->copy_size_fix));
     if (!g_custom_game_dir.empty()) LOGI(kTag, "settings: game_dir %s", g_custom_game_dir.c_str());
     LOGI(kTag, "settings: touch controls %s, opacity %.2f, camera speed %.2f%s", g_touch.enabled ? "on" : "off",
          g_touch.opacity, g_touch.camera_speed, g_touch.camera_invert ? ", camera inverted" : "");

@@ -55,6 +55,7 @@
 #include "common/platform.h"
 #include "hle/nvn/backend.h"
 #include "hle/nvn/draw_bindings.h"
+#include "hle/nvn/copy_check.h"
 #include "hle/nvn/pass_method.h"
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
@@ -874,6 +875,16 @@ public:
                     }
                     Begin();
                     EndRendering();
+                    {
+                        const CopyRegion& r = c.copy->src_region;
+                        const CopyMixup m = CheckCopySize(r.x, r.y, r.width, r.height, src->width, src->height,
+                                                          dst->width, dst->height);
+                        copy_mixups_.Add(m, presented_);
+                        if (m != CopyMixup::None && copy_mixup_logs_++ < 40)
+                            LOGW(kTag, "copy size mix-up: %dx%d of a %dx%d image (format %d), frame %llu, %d frames in a row",
+                                 r.width, r.height, int(src->width), int(src->height), src->nvn_format,
+                                 (unsigned long long)presented_, int(copy_mixups_.run));
+                    }
                     CopyImage(*src, c.copy->src_region, *dst, c.copy->dst_region, c.flags);
                     // New depth without a draw: the copies made for shaders (DepthSnapshot, SampledCopy) are old.
                     if (IsDepthFormat(dst->nvn_format)) {
@@ -6661,6 +6672,8 @@ private:
     std::unordered_set<Image*> small_rts_;
     std::unordered_set<uint64_t> copy_kinds_;  // copies logged (CopyImage)
     int copies_clipped_ = 0;
+    CopyMixupStats copy_mixups_;  // #187 (copy_check.h)
+    int copy_mixup_logs_ = 0;
     uint64_t image_uids_ = 0, stale_writebacks_ = 0;
     std::vector<uint8_t> icons_buf_;  // the game's icon atlas with the chosen set laid over it (Upload)
     // The game's exposure (tone map fs c3[56].z) seen in the last 10 s, and write-back texels made finite.
@@ -11133,6 +11146,11 @@ private:
              (unsigned long long)deferred_copies_, deferred_bytes_ / 1048576.0, copy_wait_ms_);
         deferred_copies_ = 0;
         deferred_bytes_ = 0;
+        LOGI(kTag, "copy size mix-ups (last 10 s, copy_size_fix %d): %llu pictures copied too small (longest %llu "
+                   "frames in a row), %llu small ones too large",
+             int(dsr::GetRuntime().config.copy_size_fix), (unsigned long long)copy_mixups_.too_small,
+             (unsigned long long)copy_mixups_.longest_run, (unsigned long long)copy_mixups_.too_large);
+        copy_mixups_.NextWindow();
         if (upload_fill_ms_ > 0)
             LOGI(kTag, "texture data filled: %.0f ms on the render thread (%llu big batches, %.1f MB of them on the "
                  "worker pool)", upload_fill_ms_, (unsigned long long)upload_parallel_batches_,
