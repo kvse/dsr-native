@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include "common/frame_hint.h"
 #include <string>
 #include <vector>
 // Small hooks the platform layer provides to the runtime.
@@ -53,7 +54,9 @@ void PreferFastCores(const char* who, bool essential = false);
 // work time against the frame-time target, so the system raises CPU clocks before a frame runs late instead of
 // after. No-op elsewhere, when off or when the system has no hint support.
 void PerfHintThread(const char* who);
-void PerfHintFrame(int64_t work_ns, int64_t target_ns);
+// Original mode reports immediately. Mode 2 carries the sample to the matching GPU completion.
+FrameHint PerfHintFrame(int64_t start_ns, int64_t work_ns, int64_t target_ns);
+void PerfHintComplete(const FrameHint& frame, HintDurations durations);
 // Lets the calling thread run on every CPU it may use (background workers created by pinned threads inherit their
 // pin). With fast_core_limit: every CPU but the fast cores left out.
 void UseAllCores();
@@ -107,6 +110,14 @@ std::string ReadableSensors();
 
 void SetPaused(bool paused);
 bool IsPaused();
+// What the phone reports about heat, power and clocks ("battery 38.5 C, ..."), refreshed every 10 s by the Android side
+// and put next to the renderer's messages about a slowed-down GPU. "" elsewhere.
+void SetPhoneState(const std::string& s);
+std::string PhoneState();
+// "CPU limits 0-3 1804 of 1804 MHz, ..." (a limit below the maximum: held down by the system), and the GPU's clock
+// where the system lets apps read it.
+std::string ClockLimits();
+void SampleScheduler();  // Android phone-state worker, once per 10 s
 
 // Controller vibration. The game's rumble (nn::hid::SendVibrationValue) as one strength per side, 0..1
 // (SetRumble, from the game's threads); the platform forwards it (Android: android_main.cpp, the dsr-rumble

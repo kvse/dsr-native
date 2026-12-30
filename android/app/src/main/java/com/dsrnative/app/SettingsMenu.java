@@ -2312,14 +2312,18 @@ public final class SettingsMenu {
         choice("mailbox_pacing", Strings.t("pacing_t"), Strings.t("pacing_n") + " " + Strings.t("changes_next"),
                 new String[] {"1", "0"}, new String[] {Strings.t("pacing_synced"), Strings.t("pacing_classic")}, "1");
         choice("split_submit", Strings.t("split_t"), Strings.t("split_n") + " " + Strings.t("changes_next"),
-                new String[] {"2", "1", "0"}, new String[] {Strings.t("fps_auto"), Strings.t("on"), Strings.t("off")}, "2");
+                new String[] {"2", "3", "1", "0"},
+                new String[] {Strings.t("fps_auto"), Strings.t("split_adaptive"), Strings.t("on"), Strings.t("off")}, "2");
+        toggle("recorder_sleep", Strings.t("rec_sleep_t"), Strings.t("rec_sleep_n") + " " + Strings.t("changes_next"),
+                "1", "0", "0");
         choice("cpu_scaling", Strings.t("cpuscale_t"), Strings.t("cpuscale_n") + " " + Strings.t("changes_next"),
                 new String[] {"0", "1", "2"},
                 new String[] {Strings.t("fps_auto"), Strings.t("cpuscale_full"), Strings.t("cpuscale_light")}, "0");
         choice("fast_core_limit", Strings.t("corelimit_t"), Strings.t("corelimit_n") + " " + Strings.t("changes_next"),
                 new String[] {"0", "4", "3", "2"}, new String[] {Strings.t("off"), "4", "3", "2"}, "0");
-        toggle("perf_hints", Strings.t("hints_t"), Strings.t("hints_n") + " " + Strings.t("changes_next"), "1", "0",
-                "1");
+        choice("perf_hints", Strings.t("hints_t"), Strings.t("hints_n") + " " + Strings.t("changes_next"),
+                new String[] {"0", "1", "2"},
+                new String[] {Strings.t("off"), Strings.t("hints_original"), "CPU + GPU"}, "1");
         toggle("pipeline_preload", Strings.t("preload_t"), Strings.t("preload_n") + " " + Strings.t("changes_next"),
                 "1", "0", "1");
         if (gpuHeader != null) foldable(sGpuOpen, gpuHeader, Strings.t("sec_gpu"), gpuFirst, mBody.getChildCount());

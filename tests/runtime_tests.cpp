@@ -17,11 +17,16 @@
 #include "arch/arch.h"
 #include "hle/nvn/reflection_clip.h"
 #include "hle/movie_source.h"
+#include "hle/nvn/async_draw_guard.h"
 #include "hle/nvn.h"
 #include "hle/nvn/backend.h"
 #include "hle/nvn/draw_bindings.h"
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
+#include "common/frame_hint.h"
+#include "hle/nvn/adaptive_submit.h"
+#include "hle/nvn/recorder_sleep.h"
+#include "hle/nvn/gpu_speed.h"
 #include "hle/nvn/depth_pass.h"
 #include "platform/android/pause_state.h"
 #include "hle/nvn/state.h"
@@ -2064,6 +2069,169 @@ static void TestMovieSource() {
     close(file);
 }
 
+static void TestAsyncDrawGuard() {
+    using namespace dsr::hle::nvn;
+    constexpr auto gpu = "Adreno (TM) 810";
+    constexpr uint32_t driver = 0x8032004a;
+    CHECK(UseAsyncDrawGuard(-1, true, false, gpu, driver));
+    CHECK(!UseAsyncDrawGuard(-1, true, false, "Adreno (TM) 740", driver));  // Thor
+    CHECK(!UseAsyncDrawGuard(-1, true, false, "Adreno (TM) 660", driver));
+    CHECK(!UseAsyncDrawGuard(-1, true, false, gpu, driver + 1));
+    CHECK(!UseAsyncDrawGuard(-1, true, true, gpu, driver));  // custom driver
+    CHECK(!UseAsyncDrawGuard(0, true, false, gpu, driver));
+    CHECK(!UseAsyncDrawGuard(1, false, false, gpu, driver));
+    CHECK(UseAsyncDrawGuard(1, true, false, gpu, driver + 1));
+
+    CHECK(ProtectColourDraw(false, true, false, true, false, false, 4));
+    CHECK(ProtectColourDraw(true, true, false, false, false, false, 8));
+    CHECK(!ProtectColourDraw(false, true, true, true, false, false, 4));  // blended
+    CHECK(!ProtectColourDraw(false, false, false, true, true, false, 2));  // depth only
+    CHECK(!ProtectColourDraw(false, true, false, true, false, true, 4));  // stencil
+    CHECK(!ProtectColourDraw(false, true, false, true, false, false, 8));
+
+    using Us = AsyncDrawBudget::Us;
+    AsyncDrawBudget b;
+    Us t{0}, ready_at{1400};
+    auto ready = [&] { return t >= ready_at; };
+    auto now = [&] { return t; };
+    auto sleep = [&](Us us) { t += us; };
+    CHECK(!b.Wait(1, Us{1000}, ready, now, sleep));
+    CHECK(b.Wait(1, AsyncDrawBudget::kRetry, ready, now, sleep));
+    CHECK(t == Us{1400});
+    ready_at = Us{10000};
+    CHECK(!b.Wait(1, Us{2500}, ready, now, sleep));
+    CHECK(t == AsyncDrawBudget::kFrame && b.exhausted == 1);
+    CHECK(!b.Wait(1, AsyncDrawBudget::kRetry, ready, now, sleep));
+    CHECK(b.Wait(1, Us{1000}, [] { return true; }, now, sleep));  // ready despite no budget
+    CHECK(t == AsyncDrawBudget::kFrame);
+    CHECK(!b.Wait(2, Us{1000}, ready, now, [&](Us us) { t += us + Us{4000}; }));
+    CHECK(b.exhausted == 2 && b.peak == Us{4100} && b.spent == Us{7600});
+}
+
+// Times from a #173 log (13:40, Turnip): full speed, held down, full speed again.
+static void TestHintTimeline() {
+    using namespace dsr::platform;
+    HintTimeline timeline;
+    FrameHint f{100, 20, 50, 15};
+    int count = 0;
+    HintDurations sample{};
+    auto report = [&](FrameHint frame, HintDurations d) {
+        CHECK(frame.start == 100);
+        ++count;
+        sample = d;
+    };
+    // Full drain in slot order, two overlapping intervals followed by a gap.
+    timeline.Add({3, 140, 150, 130, true, f}, 2, report);
+    timeline.Add({1, 100, 120, 110}, 2, report);
+    CHECK(!count);
+    timeline.Add({2, 115, 130, 120}, 2, report);
+    CHECK(count == 1 && sample.cpu == 15 && sample.gpu == 80 && sample.total == 95 && sample.excluded == 15);
+    CHECK(timeline.gpu_gaps.count == 2 && timeline.gpu_gaps.sum == 20);
+    CHECK(timeline.submissions.count == 2 && timeline.submissions.sum == 20);
+    // Missing timestamp invalidates the whole frame. Resume skips a report and resets state.
+    timeline.Add({4, 0, 0, 110}, 2, report);
+    timeline.Add({5, 200, 210, 120, true, f}, 2, report);
+    CHECK(count == 2 && sample.total == 0 && timeline.missing == 1 && sample.reject == HintReject::Timestamp);
+    timeline.Add({6, 220, 230, 130, true, {}}, 2, report);
+    CHECK(count == 2);
+    timeline.Add({7, 240, 245, 110, true, f}, 2, report);
+    CHECK(count == 3 && sample.gpu == 10 && sample.total == 20);
+    timeline.Add({8, 250, 100000250, 110, true, f}, 2, report);
+    CHECK(count == 4 && sample.reject == HintReject::Excessive);
+    timeline.Add({9, 610, 630, 80, true, f}, 2, report);
+    CHECK(count == 5 && sample.reject == HintReject::Order);
+    timeline.Add({10, 640, 650, 300000110, true, {}}, 2, report);
+    CHECK(count == 5 && timeline.submissions.peak < 250000000);
+
+    // 60 fps, 90 ms queued ahead, 38 ms of GPU work. The old 4-frame cutoff discarded this.
+    HintTimeline slow;
+    FrameHint game{100, 24000000, 16666666, 8000000};
+    slow.Add({1, 1, 38000001, 90000100, true, game}, 1, report);
+    CHECK(count == 6 && sample.cpu == 8000000 && sample.gpu == 38000000);
+    CHECK(sample.total == 46000000 && sample.excluded == 82000000);
+    slow.Add({2, 40000001, 50000001, 95000100}, 1, report);
+    slow.Add({3, 53000001, 54000001, 96000100, true, game}, 1, report);
+    CHECK(slow.boundaries == 1 && slow.long_gaps == 1);  // ignore the gap inside the frame
+    slow.Add({4, 56000001, 60000001, 300000100, true, game}, 1, report);
+    CHECK(sample.reject == HintReject::Stale);
+    game.cpu = 0;
+    slow.Add({5, 60000001, 61000001, 310000100, true, game}, 1, report);
+    CHECK(sample.reject == HintReject::Clock);
+}
+
+static void TestRecorderSleep() {
+    using dsr::hle::nvn::RecorderSpin;
+    RecorderSpin original, adaptive;
+    CHECK(original.Budget(false, true) == 60);
+    CHECK(adaptive.Budget(true, true) == 15);
+    for (int i = 0; i < 2; ++i) {
+        original.Finish(false, false);
+        adaptive.Finish(false, true);
+    }
+    CHECK(original.us == 60 && adaptive.us == 30);
+    for (int i = 0; i < 20; ++i) {
+        original.Finish(false, false);
+        adaptive.Finish(false, true);
+    }
+    CHECK(original.us == 15 && adaptive.us == 5);
+    for (int i = 0; i < 12; ++i) adaptive.Finish(true, true);
+    CHECK(adaptive.us == 200 && adaptive.Budget(true, false) == 200);
+    CHECK(!RecorderSpin::Pressure(false, 1000, 850, 0));
+    CHECK(RecorderSpin::Pressure(false, 1000, 900, 0));
+    CHECK(RecorderSpin::Pressure(true, 1000, 850, 0));
+    CHECK(!RecorderSpin::Pressure(true, 1000, 810, 0));
+    CHECK(!RecorderSpin::Pressure(true, 1000, 980, 2));
+    CHECK(!RecorderSpin::Pressure(true, 2000, 1950, 0));
+}
+
+static void TestAdaptiveSubmit() {
+    dsr::hle::nvn::AdaptiveSubmit policy;
+    CHECK(!policy.CanSplit(500, 3000000, 0, true));
+    policy.Update(1000, 0.7, 0.15, 40, 1);
+    CHECK(policy.CanSplit(300, 0, 0, true));
+    CHECK(!policy.CanSplit(160, 2000000, 0, true));
+    policy.Update(1000, 0.85, 0.15, 40, 10);
+    CHECK(policy.CanSplit(160, 2000000, 0, true));
+    CHECK(!policy.CanSplit(159, 2000000, 0, true));
+    CHECK(!policy.CanSplit(160, 1999999, 0, true));
+    CHECK(!policy.CanSplit(160, 2000000, 0, false));
+    CHECK(!policy.CanSplit(400, 2000000, 2, true));
+    policy.Update(1000, 0.93, 0.15, 40, 20);
+    CHECK(!policy.enabled);
+    policy.Update(1000, 0.86, 0.15, 40, 20);
+    CHECK(!policy.enabled);
+    policy.Update(1000, 0.6, 0.51, 40, 20);
+    CHECK(!policy.enabled);
+    policy.Update(1000, 0.6, 0.12, 0, 0);
+    CHECK(!policy.enabled);
+    policy.Update(5000, 0.6, 0.12, 40, 20);
+    CHECK(!policy.enabled);
+    CHECK(!policy.TakeWake());
+    policy.first_batch = true;
+    CHECK(policy.TakeWake());
+    CHECK(!policy.TakeWake());
+}
+
+static void TestGpuSpeed() {
+    using namespace dsr::hle::nvn;
+    using C = GpuSpeed::Change;
+    GpuSpeed g;
+    const std::string p = "no targets 242x136";
+    CHECK(g.Sample(p, 0.61, 28.8, 16.7, 0) == C::None && g.speed == 0);  // nothing to compare with yet
+    g = {};
+    CHECK(g.Sample(p, 0.24, 12.8, 16.7, 0) == C::None);
+    CHECK(g.Sample(p, 0.23, 13.0, 16.7, 10) == C::None);
+    CHECK(g.Sample(p, 0.44, 12.0, 16.7, 20) == C::None && !g.suspect);  // slow with time to spare: a normal low clock
+    CHECK(g.Sample(p, 0.61, 28.8, 16.7, 30) == C::None && g.suspect);
+    CHECK(g.Sample(p, 0.23, 12.0, 16.7, 40) == C::None && !g.suspect);  // a single dip
+    CHECK(g.Sample(p, 0.61, 28.8, 16.7, 50) == C::None);
+    CHECK(g.Sample(p, 0.61, 28.8, 16.7, 60) == C::Started && g.limited && g.LimitedSeconds(60) == 10);
+    CHECK(g.Sample(p, 0.60, 10.0, 16.7, 70) == C::None && g.limited);   // a light scene: still held down
+    CHECK(g.Sample("no targets 160x90", 0.10, 9, 16.7, 75) == C::None && g.limited);  // another render scale
+    CHECK(g.Sample(p, 0.22, 11.7, 16.7, 80) == C::Ended && g.LimitedSeconds(200) == 30 && g.episodes == 1);
+    CHECK(g.Sample(p, 0, 11.7, 16.7, 90) == C::None);
+}
+
 static void TestDrawBindings() {
     dsr::hle::nvn::DrawBindings<uint32_t, uint64_t, int> state;
     struct Binding { uint32_t binding, buf; uint64_t off; };
@@ -2306,7 +2474,12 @@ int main() {
     struct T { const char* name; void (*fn)(); } tests[] = {
         {"area_background", TestAreaBackground},
         {"movie_source", TestMovieSource},
+        {"async_draw_guard", TestAsyncDrawGuard},
         {"draw_bindings", TestDrawBindings},
+        {"frame_hint", TestHintTimeline},
+        {"recorder_sleep", TestRecorderSleep},
+        {"adaptive_submit", TestAdaptiveSubmit},
+        {"gpu_speed", TestGpuSpeed},
         {"lz4", TestLz4},
         {"shader_disk_cache", TestShaderDiskCache},
         {"sha256", TestSha256},

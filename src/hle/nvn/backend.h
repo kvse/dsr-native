@@ -12,6 +12,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "common/frame_hint.h"
 #include "hle/nvn/nvn_types.h"
 
 namespace dsr::hle::nvn {
@@ -178,7 +179,8 @@ public:
     // the late-frame diagnostics.
     // frame_slot_ns: the display refresh the frame limiter paced the frame on (0: not on the grid), read on the game
     // thread with the frame start (the render thread runs up to two frames behind).
-    virtual void NoteGamePresent(int64_t /*frame_start_ns*/, int64_t /*present_ns*/, int64_t /*frame_slot_ns*/) {}
+    virtual void NoteGamePresent(int64_t /*frame_start_ns*/, int64_t /*present_ns*/, int64_t /*frame_slot_ns*/,
+                                 const dsr::platform::FrameHint&) {}
     virtual const char* Name() const = 0;
     // Diagnostics: capture a frame `delay_s` seconds from now (e.g. during a video). Thread-safe.
     virtual void RequestCapture(int /*delay_s*/) {}

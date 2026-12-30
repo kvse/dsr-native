@@ -680,8 +680,7 @@ std::string g_custom_game_dir;  // settings.txt `game_dir`: a game folder the pl
     "# (learned while playing; less memory traffic on Mali and Adreno; experimental: the game reads some depth only\n" \
     "# now and then, which can show a wrong frame). 0 = always written back (default)\n"
 #define PERF_HINTS_HELP                                                                                   \
-    "# perf_hints (Android 13+): 1 = tell the system how long each frame took against its target, so it raises\n" \
-    "# CPU clocks before a frame runs late (fewer hitches). 0 = off\n"
+    "# perf_hints: 0 off, 1 original frame timing, 2 CPU + GPU (experimental, Android 15+ with fallback)\n"
 #define PVR_SAFE_HELP                                                                                     \
     "# pvr_safe (experimental, for PowerVR GPUs that crash at the first frame): 1 = plainer shaders (no debug\n" \
     "# names, no invariant position, variables zeroed by plain writes), no pipeline cache, and the first\n"     \
@@ -772,6 +771,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                     "pin_render_thread = 0\n"
                     "# record_thread: 1 = record GPU commands on a second CPU thread (faster), 0 = all on one thread\n"
                     "record_thread = 1\n"
+                    "# recorder_sleep: 0 original recorder waits, 1 adaptive sleep (experimental)\n"
+                    "recorder_sleep = 0\n"
                     "# fast_cores: 1 = keep the game's main, recording and submit threads on the performance cores\n"
                     "fast_cores = 1\n"
                     "# rumble: 1 = the game's controller vibration on the controller's motors (or the phone's when no\n"
@@ -820,10 +821,12 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 cfg->target_fps = cfg->dynamic_fps || cfg->unlocked_fps ? 60 : std::clamp(v, 30, 60);
             } else if (!strcmp(key, "min_fps")) cfg->min_fps = std::clamp(v, 15, 30);
             else if (!strcmp(key, "async_pipelines")) cfg->async_pipelines = v != 0;
+            else if (!strcmp(key, "async_draw_guard")) cfg->async_draw_guard = std::clamp(v, -1, 1);
             else if (!strcmp(key, "auto_capture")) cfg->auto_capture = v != 0;
             else if (!strcmp(key, "detailed_logs")) cfg->detailed_logs = v != 0;
             else if (!strcmp(key, "profile")) cfg->profile = v != 0;
             else if (!strcmp(key, "pin_render_thread")) cfg->pin_render_thread = v != 0;
+            else if (!strcmp(key, "recorder_sleep")) cfg->recorder_sleep = v == 1;
             else if (!strcmp(key, "record_thread")) cfg->record_thread = v != 0;
             else if (!strcmp(key, "fast_cores")) cfg->fast_cores = v != 0;
             else if (!strcmp(key, "cpu_scaling")) cfg->cpu_scaling = std::clamp(v, 0, 2);
@@ -931,7 +934,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             } else if (!strcmp(key, "mailbox_predictive")) {
                 cfg->mailbox_predictive = v != 0;
             } else if (!strcmp(key, "split_submit")) {
-                cfg->split_submit = std::clamp(v, 0, 2);
+                cfg->split_submit = std::clamp(v, 0, 3);
             } else if (!strcmp(key, "mailbox_margin")) {
                 cfg->mailbox_margin_ms = std::clamp(atof(value), 0.0, 30.0);
             } else if (!strcmp(key, "present_mode")) {
@@ -947,7 +950,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 cfg->depth_discard = v != 0;
                 have_depth_discard = true;
             } else if (!strcmp(key, "perf_hints")) {
-                cfg->perf_hints = v != 0;
+                cfg->perf_hints = std::clamp(v, 0, 2);
                 have_perf_hints = true;
             } else if (!strcmp(key, "pvr_safe")) {
                 cfg->pvr_safe = v != 0;
@@ -1104,6 +1107,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
          int(cfg->sharp_hud), int(cfg->fsr), int(cfg->fsr_half), cfg->fxaa, cfg->shadow_quality, cfg->anisotropy, cfg->skip_hidden,
          int(cfg->skip_prepass), int(cfg->bc_astc), int(cfg->bc1_astc), cfg->astc_block, cfg->mali_bc, int(cfg->bc3_etc2), cfg->tex_cache_mb, cfg->geo_cache_mb, int(cfg->geo_watch),
          int(cfg->performance_mode), int(cfg->late_depth), int(cfg->docked));
+    LOGI(kTag, "settings: recorder_sleep %d, record_thread %d, fast_cores %d, pin_render_thread %d",
+         int(cfg->recorder_sleep), int(cfg->record_thread), int(cfg->fast_cores), int(cfg->pin_render_thread));
     LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, depth_discard %d, pvr_safe %d, perf_hints %d, pipeline_preload %d",
          cfg->cpu_scaling, cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu), int(cfg->depth_discard),
          int(cfg->pvr_safe), int(cfg->perf_hints), int(cfg->pipeline_preload));
@@ -2079,8 +2084,26 @@ bool g_start_retry = false;  // StartGame wants another try on the next poll tim
 
 // Android's thermal status (AThermal, API 30+), every 2 s, for fps = auto's heat cap (dsr::SetThermalStatus).
 // Looked up at run time: the app's minimum API level is lower.
-void StartThermalWatch() {
-    std::thread([] {
+// Every 10 s it also logs the phone's state: battery temperature, charge and saver, Android's thermal headroom and the
+// clock limits, for reports of a game that slows down after a while (#173).
+std::string PhoneStateFromJava(JavaVM* vm) {
+    JNIEnv* env = nullptr;
+    if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return "";
+    std::string s;
+    if (jobject activity = CurrentActivity(env)) {
+        jclass cls = env->GetObjectClass(activity);
+        jmethodID m = cls ? env->GetMethodID(cls, "phoneState", "()Ljava/lang/String;") : nullptr;
+        if (m && !env->ExceptionCheck()) {
+            jstring js = static_cast<jstring>(env->CallObjectMethod(activity, m));
+            if (!env->ExceptionCheck() && js) s = JString(env, js);
+        }
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    vm->DetachCurrentThread();  // frees the local references
+    return s;
+}
+void StartThermalWatch(JavaVM* vm) {
+    std::thread([vm] {
         pthread_setname_np(pthread_self(), "dsr-thermal");
         LOGI(kTag, "sensors this app may read: %s", dsr::platform::ReadableSensors().c_str());
         void* lib = dlopen("libandroid.so", RTLD_NOW);
@@ -2088,13 +2111,29 @@ void StartThermalWatch() {
         using Status = int (*)(void*);
         auto acquire = lib ? reinterpret_cast<Acquire>(dlsym(lib, "AThermal_acquireManager")) : nullptr;
         auto status = lib ? reinterpret_cast<Status>(dlsym(lib, "AThermal_getCurrentThermalStatus")) : nullptr;
+        using Headroom = float (*)(void*, int);  // API 31
+        auto headroom = lib ? reinterpret_cast<Headroom>(dlsym(lib, "AThermal_getThermalHeadroom")) : nullptr;
         void* mgr = acquire && status ? acquire() : nullptr;
-        if (!mgr) {
-            LOGI(kTag, "thermal status: not available on this Android version (fps auto has no heat cap)");
-            return;
-        }
-        for (;;) {
-            dsr::SetThermalStatus(status(mgr));
+        if (!mgr) LOGI(kTag, "thermal status: not available on this Android version (fps auto has no heat cap)");
+        for (int n = 0;; n++) {
+            const int st = mgr ? status(mgr) : -1;
+            if (mgr) dsr::SetThermalStatus(st);
+            if (n % 5 == 0 && !dsr::platform::IsPaused()) {
+                std::string s = PhoneStateFromJava(vm);
+                static const char* kNames[] = {"none", "light", "moderate", "severe", "critical", "emergency", "shutdown"};
+                s += std::string(s.empty() ? "" : ", ") + "thermal status " + (st >= 0 && st <= 6 ? kNames[st] : "unknown");
+                // Asked for at most every 10 s: more often, Android answers NaN.
+                const float h = mgr && headroom ? headroom(mgr, 0) : NAN;
+                if (std::isfinite(h)) {
+                    char t[64];
+                    snprintf(t, sizeof(t), ", heat %.0f%% of the way to severe throttling", h * 100);
+                    s += t;
+                }
+                s += ", " + dsr::platform::ClockLimits();
+                dsr::platform::SetPhoneState(s);
+                LOGI(kTag, "phone state: %s", s.c_str());
+                dsr::platform::SampleScheduler();
+            }
             std::this_thread::sleep_for(std::chrono::seconds(2));
         }
     }).detach();
@@ -2266,7 +2305,7 @@ void StartGame(android_app* app) {
     StartRumble(app);
     StartSettingsMenu(app, base, cfg);
     dsr::RuntimeConfig run_cfg = cfg;
-    StartThermalWatch();
+    StartThermalWatch(app->activity->vm);
     std::thread([run_cfg]() mutable {
         run_cfg.lang_dir = PrepareLanguage(run_cfg);
         std::string err;

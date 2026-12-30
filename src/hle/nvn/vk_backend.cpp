@@ -54,12 +54,16 @@
 #include "common/profiler.h"
 #include "common/platform.h"
 #include "hle/nvn/backend.h"
+#include "hle/nvn/async_draw_guard.h"
 #include "hle/nvn/draw_bindings.h"
 #include "hle/nvn/driver_cost.h"
 #include "hle/nvn/early_depth.h"
 #include "hle/nvn/pass_method.h"
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
+#include "hle/nvn/gpu_speed.h"
+#include "hle/nvn/adaptive_submit.h"
+#include "hle/nvn/recorder_sleep.h"
 #include "hle/nvn/depth_pass.h"
 #include "hle/nvn/depth_split.h"
 #include "hle/nvn/bc_decode.h"
@@ -1186,9 +1190,14 @@ public:
         split_from_draw_ = drawn_;
         splits_in_list_ = 0;
         ProfListStart();
+        if (dsr::GetRuntime().config.split_submit == 3) {
+            split_start_ns_ = SteadyNs();
+            adaptive_.first_batch = prof_frame_start_ && !capture_active_ && prof_state_ != kProfRecording;
+        }
         prof_frame_start_ = false;
         trace.prep = ListTrace::Clock::now();
         ExecuteCommands(cmds, 0);
+        adaptive_.first_batch = false;
         trace.commands = ListTrace::Clock::now();
         if (capture_active_) CaptureEndOfPass();
         if (recording_) WriteBackSmallTargets();
@@ -1530,6 +1539,26 @@ public:
         prof_presented_ = presented_;
         return first;
     }
+    // Whether the phone holds the GPU's clock down (heat, power): once when it starts, once when it ends, and with the
+    // 10 s of samples in between.
+    GpuSpeed gpu_speed_;
+    void NoteGpuSpeed(const std::string& pass, double ms, double frame_ms) {
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        const double budget = 1000.0 / std::max(1, dsr::FrameRateNow());
+        const GpuSpeed::Change change = gpu_speed_.Sample(pass, ms, frame_ms, budget, now);
+        if (!gpu_speed_.speed) return;
+        const std::string phone = dsr::platform::PhoneState();
+        if (change == GpuSpeed::Change::Started)
+            LOGW(kTag, "GPU THROTTLING started about %.0f s ago: the phone runs the GPU at %.0f%% of its best speed this "
+                 "session although a frame needs %.1f ms of the %.1f available (heat or power limit) | %s",
+                 now - gpu_speed_.since_s, gpu_speed_.speed * 100, frame_ms, budget, phone.c_str());
+        else if (change == GpuSpeed::Change::Ended)
+            LOGW(kTag, "GPU throttling ended: back at %.0f%% of its best speed; throttled %.0f s in all this session, %d "
+                 "times | %s", gpu_speed_.speed * 100, gpu_speed_.LimitedSeconds(now), gpu_speed_.episodes, phone.c_str());
+        else
+            LOGI(kTag, "GPU speed: %.0f%% of the best this session%s (throttled %.0f s so far)", gpu_speed_.speed * 100,
+                 gpu_speed_.limited ? ", THROTTLED" : "", gpu_speed_.LimitedSeconds(now));
+    }
     // A few frames later: reads the timestamps (no waiting) and logs the frame's GPU time by pass.
     void ProfCollect() {
         if (prof_state_ != kProfPending || presented_ < prof_presented_ + 3) return;
@@ -1577,6 +1606,11 @@ public:
         for (size_t i = 0; i < v.size() && i < 14; i++) line += v[i].second;
         LOGI(kTag, "GPU time by pass (one frame: %.1f ms, %u passes%s):%s", total, passes,
              prof_count_ >= kProfMax ? ", cut short" : "", line.c_str());
+        for (auto& [label, a] : by)  // the pass whose work never changes (gpu_speed.h)
+            if (label.rfind("no targets ", 0) == 0 && a.passes == 1 && a.draws == 1) {
+                NoteGpuSpeed(label, a.ms, total);
+                break;
+            }
         // The shaders of the costliest passes: each one's biggest draw (in its slowest interval).
         std::vector<std::pair<double, std::string>> bigs;
         for (auto& [label, a] : by) {
@@ -1963,6 +1997,8 @@ public:
         sl.pending = true;
         sl.submits_queued++;
         sl.seq = ++submit_seq_;
+        sl.hint = note_hint_;
+        sl.hint_present = true;
         pj.seq = sl.seq;
         pj.frame_start = note_frame_start_;
         pj.frame_slot = note_frame_slot_;
@@ -1978,6 +2014,7 @@ public:
                 dsr::platform::ShowNotice(notice);
         }
         SplitAutoCheck();
+        if (rec_sleep_enabled_) UpdateRecorderPressure();
         dsr::platform::CountFrameShown();
         // settings test_gpu_lost: act as if the GPU had been lost, every that many seconds (tests the recovery).
         if (const int every = dsr::GetRuntime().config.test_gpu_lost; every > 0) {
@@ -2315,7 +2352,10 @@ private:
         uint32_t prof_first = ~0u;
     };
     int64_t note_frame_start_ = 0, note_game_present_ = 0, note_frame_slot_ = 0;
-    void NoteGamePresent(int64_t frame_start_ns, int64_t present_ns, int64_t frame_slot_ns) override {
+    dsr::platform::FrameHint note_hint_{};
+    void NoteGamePresent(int64_t frame_start_ns, int64_t present_ns, int64_t frame_slot_ns,
+                         const dsr::platform::FrameHint& hint) override {
+        note_hint_ = hint;
         note_frame_start_ = frame_start_ns;
         // Taken on the game thread with the frame (read here, the render thread being up to two frames behind,
         // it was often the next frame's refresh: held frames were then meant for a refresh two away, a refresh
@@ -3407,6 +3447,10 @@ private:
         LOGI(kTag, "GPU: %s, Vulkan %u.%u.%u, driver 0x%x (%u.%u)", props_.deviceName, VK_VERSION_MAJOR(props_.apiVersion),
              VK_VERSION_MINOR(props_.apiVersion), VK_VERSION_PATCH(props_.apiVersion), props_.driverVersion,
              VK_VERSION_MAJOR(props_.driverVersion), VK_VERSION_MINOR(props_.driverVersion));
+        const auto& config = dsr::GetRuntime().config;
+        guard_draws_ = UseAsyncDrawGuard(config.async_draw_guard, config.async_pipelines, g_custom_driver,
+                                         props_.deviceName, props_.driverVersion);
+        if (guard_draws_) LOGI(kTag, "async draw guard on: 3500 us per frame, 750 us per retry");
         // Adreno (OnePlus 6T, Adreno 630, 2026-12-08): skip_hidden cost about 2.5 ms of GPU time a frame (its checks;
         // the depth-only pass took 8-14 ms with them, 2-5 ms without) and left almost nothing out while moving;
         // skip_prepass saved 1-2 ms at most (the colour pass then shades the overdraw the pre-pass rejected). Both are
@@ -5603,9 +5647,32 @@ private:
     double drain_ms_ = 0;              // render thread waiting for the recorder
     uint64_t rec_batches_ = 0;
 
+    bool rec_sleep_enabled_ = false;  // immutable after recorder startup
+    std::atomic<bool> rec_pressure_{false};
+    double rec_gpu_ms_ = 0, rec_wait_ms_ = 0;
+    int64_t rec_sample_ns_ = 0;
+    std::atomic<uint64_t> spin_count_{0}, spin_hits_{0}, spin_samples_{0}, spin_cpu_ns_{0}, spin_wall_ns_{0};
+    std::atomic<uint64_t> rec_parks_{0}, rec_short_{0};
+    std::mutex submit_mu_;
+    std::condition_variable submit_cv_;
+    unsigned submit_parks_ = 0;
+    double parked_ms_ = 0;
+
+    void UpdateRecorderPressure() {
+        const auto now = SteadyNs();
+        if (!rec_sample_ns_) rec_sample_ns_ = now;
+        const double ms = (now - rec_sample_ns_) / 1e6;
+        if (ms < 1000) return;
+        rec_pressure_.store(RecorderSpin::Pressure(rec_pressure_.load(std::memory_order_relaxed), ms,
+                                                  rec_gpu_ms_, rec_wait_ms_), std::memory_order_relaxed);
+        rec_gpu_ms_ = rec_wait_ms_ = 0;
+        rec_sample_ns_ = now;
+    }
+
     bool Async() const { return rec_started_ && !capture_active_; }
     void StartRecorder() {
         if (rec_started_ || !dsr::GetRuntime().config.record_thread) return;
+        rec_sleep_enabled_ = dsr::GetRuntime().config.recorder_sleep;
         rec_started_ = true;
         std::thread([this] {
             pthread_setname_np(pthread_self(), "dsr-record");
@@ -5618,10 +5685,17 @@ private:
             // How long to wait awake for the next batch before sleeping: adapts to how often that wait pays off.
             // A fixed 250 us wait caught few batches (they come every ~0.8 ms on average, an AYN Thor log: 12600
             // batches per 10 s) and took ~1.5 s of CPU per 10 s, a third of it reading the clock.
-            int spin_us = 60, misses = 0;
+            RecorderSpin spin;
+            unsigned sample = 0;
             for (;;) {
-                if (rec_queued_.load(std::memory_order_acquire) == 0) {
-                    const auto spin_until = std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
+                const int queued = rec_queued_.load(std::memory_order_acquire);
+                if (queued == 0) {
+                    const int us = spin.Budget(rec_sleep_enabled_, rec_pressure_.load(std::memory_order_relaxed));
+                    // Sample CPU and wall separately. Time preempted is not CPU burned spinning.
+                    const bool measure = (++sample & 31) == 0;
+                    const auto cpu = measure ? ListTrace::ThreadNs() : -1;
+                    const auto start = std::chrono::steady_clock::now();
+                    const auto spin_until = start + std::chrono::microseconds(us);
                     bool caught = false;
                     for (int i = 1;; i++) {
                         if (rec_queued_.load(std::memory_order_acquire) != 0) {
@@ -5631,15 +5705,27 @@ private:
                         if ((i & 1023) == 0 && std::chrono::steady_clock::now() > spin_until) break;
                         CpuRelax();
                     }
-                    if (caught) {
-                        misses = 0;
-                        spin_us = std::min(spin_us + 20, 200);
-                    } else if (++misses >= 4) {
-                        misses = 0;
-                        spin_us = std::max(spin_us / 2, 15);
+                    if (cpu >= 0) {
+                        const auto end = std::chrono::steady_clock::now();
+                        const auto used = ListTrace::ThreadNs() - cpu;
+                        if (used >= 0) {
+                            spin_cpu_ns_.fetch_add(used, std::memory_order_relaxed);
+                            spin_wall_ns_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                end - start).count(), std::memory_order_relaxed);
+                            spin_samples_.fetch_add(1, std::memory_order_relaxed);
+                        }
                     }
+                    spin_count_.fetch_add(1, std::memory_order_relaxed);
+                    if (caught) spin_hits_.fetch_add(1, std::memory_order_relaxed);
+                    if (us < spin.us || us < 15) rec_short_.fetch_add(1, std::memory_order_relaxed);
+                    spin.Finish(caught, rec_sleep_enabled_);
+                } else if (rec_sleep_enabled_ && queued >= 2) {
+                    // Restore fast wakeups immediately when the producer gets ahead.
+                    rec_pressure_.store(false, std::memory_order_relaxed);
+                    spin = {};
                 }
                 if (rec_queue_.Empty()) {
+                    rec_parks_.fetch_add(1, std::memory_order_relaxed);
                     // Announced before the last look at the queue (both sides use sequentially consistent
                     // operations): a batch published after that look sees the flag and wakes us.
                     std::unique_lock<std::mutex> lk(rec_mutex_);
@@ -5716,7 +5802,14 @@ private:
     }
     // Publishes small batches so the recorder starts early (about 50 draws' worth).
     void MaybePublish() {
-        if (rec_batch_ && (rec_batch_->used >= (40u << 10) || rec_batch_->ops >= 160)) Publish(false);
+        if (rec_batch_ && (rec_batch_->used >= (40u << 10) || rec_batch_->ops >= 160)) {
+            // Use the normal sleep handshake. Only the first substantial batch of the
+            // frame can wake a sleeping recorder without waiting for a second batch.
+            const bool first = adaptive_.TakeWake();
+            const auto wakes = rec_wakes_;
+            Publish(first);
+            if (first && rec_wakes_ != wakes) ++adaptive_wakes_;
+        }
     }
     // Waits until everything queued is recorded (render thread).
     void Drain() {
@@ -5843,21 +5936,51 @@ private:
     // passes while the rest is still being translated (less latency, steadier finish times). Not when the next
     // slot's previous work has not finished (that wait would stall the render thread), not in profiled or captured
     // frames, at most kMaxSplits per list.
-    static constexpr uint64_t kSplitDraws = 300;
+    static constexpr uint64_t kSplitDraws = AdaptiveSubmit::normal_draws;
     static constexpr int kMaxSplits = 2;
+    AdaptiveSubmit adaptive_;
+    int64_t split_start_ns_ = 0;
+    unsigned adaptive_boundaries_ = 0, adaptive_gaps_ = 0;
+    unsigned adaptive_wakes_ = 0, adaptive_early_ = 0, adaptive_backlog_ = 0;
     uint64_t split_from_draw_ = 0;
     uint64_t last_rt_sig_ = 0;  // the previous draw's render targets (Draw)
     int splits_in_list_ = 0;
     uint64_t splits_ = 0;
+    unsigned split_recorder_ = 0, split_fence_ = 0, split_auto_off_ = 0;
     void MaybeSplitSubmit() {
         const int mode = dsr::GetRuntime().config.split_submit;
-        if (!recording_ || mode == 0 || (mode == 2 && !split_auto_on_) || splits_in_list_ >= kMaxSplits ||
-            prof_state_ == kProfRecording || capture_active_ || drawn_ - split_from_draw_ < kSplitDraws)
-            return;
+        if (!recording_ || mode == 0 || splits_in_list_ >= kMaxSplits ||
+            prof_state_ == kProfRecording || capture_active_) return;
+        const auto draws = drawn_ - split_from_draw_;
+        if (mode == 3) {
+            if (draws < AdaptiveSubmit::early_draws) return;
+            if (!adaptive_.enabled) {
+                ++split_auto_off_;
+                return;
+            }
+            const int queued = rec_queued_.load(std::memory_order_relaxed);
+            if (queued >= AdaptiveSubmit::backlog_limit) ++adaptive_backlog_;
+            const auto elapsed = draws < kSplitDraws && adaptive_.early ? SteadyNs() - split_start_ns_ : 0;
+            if (!adaptive_.CanSplit(draws, elapsed, queued, splits_in_list_ == 0)) return;
+        } else {
+            if (draws < kSplitDraws) return;
+            if (mode == 2 && !split_auto_on_) {
+                ++split_auto_off_;
+                return;
+            }
+        }
         Slot& next = slots_[(slot_ + 1) % kSlots];
-        if (next.pending && (next.submits_done.load(std::memory_order_acquire) != next.submits_queued ||
-                             vkGetFenceStatus(device_, next.fence) != VK_SUCCESS))
-            return;
+        if (next.pending) {
+            if (next.submits_done.load(std::memory_order_acquire) != next.submits_queued) {
+                ++split_recorder_;
+                return;
+            }
+            if (vkGetFenceStatus(device_, next.fence) != VK_SUCCESS) {
+                ++split_fence_;
+                return;
+            }
+        }
+        if (draws < kSplitDraws) ++adaptive_early_;
         split_from_draw_ = drawn_;
         splits_in_list_++;
         splits_++;
@@ -5961,19 +6084,27 @@ private:
     std::chrono::steady_clock::time_point split_window_{};
     int split_changes_logged_ = 0;
     void SplitAutoCheck() {
-        if (dsr::GetRuntime().config.split_submit != 2) return;
+        const int mode = dsr::GetRuntime().config.split_submit;
+        if (mode != 2 && mode != 3) return;
         const auto now = std::chrono::steady_clock::now();
         if (split_window_ == std::chrono::steady_clock::time_point{}) {
             split_window_ = now;
             return;
         }
         const double ms = std::chrono::duration<double, std::milli>(now - split_window_).count();
-        if (ms < 5000.0) return;
+        if (ms < (mode == 3 ? 1000.0 : 5000.0)) return;
         const double busy = split_gpu_ms_ / ms;
         const uint64_t calls = split_submit_calls_.exchange(0), ns = split_submit_ns_.exchange(0);
         const double submit_ms = calls ? ns / 1e6 / double(calls) : 0.0;
         split_gpu_ms_ = 0;
         split_window_ = now;
+        if (mode == 3) {
+            adaptive_.Update(ms, busy, submit_ms, timeline_.boundaries, timeline_.long_gaps);
+            adaptive_boundaries_ += timeline_.boundaries;
+            adaptive_gaps_ += timeline_.long_gaps;
+            timeline_.boundaries = timeline_.long_gaps = 0;
+            return;
+        }
         const bool on = split_auto_on_ ? (busy <= 0.90 && submit_ms <= 0.5) : (busy < 0.75 && submit_ms <= 0.5);
         if (on != split_auto_on_) {
             split_auto_on_ = on;
@@ -6009,11 +6140,22 @@ private:
         load_busy_ = 0;
         load_at_ = now;
     }
+    dsr::platform::HintTimeline timeline_;
     void CollectGpuTime(Slot& sl) {
-        if (!sl.ts || !sl.ts_written) return;
+        static_assert(kSlots == dsr::platform::HintTimeline::capacity);
+        auto collect = [&](uint64_t begin, uint64_t end) {
+            timeline_.Add({sl.seq, begin, end, sl.submit_ns, sl.hint_present, sl.hint},
+                          props_.limits.timestampPeriod, dsr::platform::PerfHintComplete);
+        };
+        if (!sl.ts || !sl.ts_written) {
+            collect(0, 0);
+            return;
+        }
         sl.ts_written = false;
         uint64_t t[2] = {0, 0};
         const VkResult qr = vkGetQueryPoolResults(device_, sl.ts, 0, 2, sizeof(t), t, 8, VK_QUERY_RESULT_64_BIT);
+        if (qr == VK_SUCCESS && sl.submit_ns) collect(t[0], t[1]);
+        else collect(0, 0);
         CheckSilentFault(sl, qr == VK_SUCCESS && t[1] > t[0]
                                  ? double(t[1] - t[0]) * props_.limits.timestampPeriod / 1e6 : 0.0);
         if (qr == VK_SUCCESS && t[1] > t[0]) {
@@ -6021,6 +6163,7 @@ private:
             NoteGpuLoad(t[0], t[1]);
             gpu_busy_ms_ += ms;
             split_gpu_ms_ += ms;
+            if (rec_sleep_enabled_) rec_gpu_ms_ += ms;
             // A list split into several submissions (split_submit): its parts' time goes with its last part, so a
             // list still counts whole (fps = auto, and the pacing estimate).
             if (sl.partial) {
@@ -6051,6 +6194,8 @@ private:
         sl.pending = true;
         sl.submits_queued++;
         sl.seq = ++submit_seq_;
+        sl.hint = {};
+        sl.hint_present = false;
         Rec([this, i = slot_, wait, signal, copies = copy_batches_queued_](VkCommandBuffer) {
             WaitCopiesRecorder(copies);  // this slot's stream must be filled before the GPU reads it
             SubmitSlot(i, wait, signal);
@@ -6090,6 +6235,8 @@ private:
         }
         const auto ts = std::chrono::steady_clock::now();
         VkResult r = vkQueueSubmit(queue_, 1, &si, sl.fence);
+        sl.submit_ns = r == VK_SUCCESS ?
+            std::chrono::duration_cast<std::chrono::nanoseconds>(ts.time_since_epoch()).count() : 0;
         t_submit_.Add(ts);
         split_submit_ns_.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                        std::chrono::steady_clock::now() - ts).count()), std::memory_order_relaxed);
@@ -6100,7 +6247,16 @@ private:
             if (!logged.exchange(true)) LOGW(kTag, "vkQueueSubmit failed: %d", r);
             vkQueueSubmit(queue_, 0, nullptr, sl.fence);  // the render thread waits on this fence
         }
-        sl.submits_done.fetch_add(1, std::memory_order_release);
+        if (rec_sleep_enabled_) {
+            // Serialize predicate changes with the long-wait path to avoid lost notifications.
+            {
+                std::lock_guard<std::mutex> lk(submit_mu_);
+                sl.submits_done.fetch_add(1, std::memory_order_release);
+            }
+            submit_cv_.notify_one();  // one render-thread consumer
+        } else {
+            sl.submits_done.fetch_add(1, std::memory_order_release);
+        }
     }
     // A slot's fence may be waited on once the recorder has submitted it (a fence must not be used by two
     // threads at once).
@@ -6108,10 +6264,25 @@ private:
         if (sl.submits_done.load(std::memory_order_acquire) == sl.submits_queued) return;
         Publish();
         MsTimer t(drain_ms_);
-        for (int i = 0; sl.submits_done.load(std::memory_order_acquire) != sl.submits_queued; i++) {
-            if ((i & 1023) == 1023) std::this_thread::yield();
-            else CpuRelax();
+        const auto submitted = [&] {
+            return sl.submits_done.load(std::memory_order_acquire) == sl.submits_queued;
+        };
+        for (int i = 0; !submitted(); i++) {
+            if ((i & 1023) != 1023) {
+                CpuRelax();
+                continue;
+            }
+            if (rec_sleep_enabled_ && std::chrono::steady_clock::now() - t.t0 >= std::chrono::microseconds(100)) {
+                ++submit_parks_;
+                MsTimer parked(parked_ms_);
+                std::unique_lock<std::mutex> lk(submit_mu_);
+                submit_cv_.wait(lk, submitted);
+                break;
+            }
+            std::this_thread::yield();
         }
+        if (rec_sleep_enabled_)
+            rec_wait_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t.t0).count();
     }
     void UseSlot(int i) {
         slot_ = i;
@@ -7360,6 +7531,29 @@ private:
     // ======================================================================================================
     // shaders, layouts, pipelines
     // ======================================================================================================
+    bool guard_draws_ = false;
+    AsyncDrawBudget budget_;
+
+    bool ImportantColourDraw() const {
+        return st_.program[1] && ProtectColourDraw(st_.program[1]->hash == kToneMapShaderHash,
+            st_.num_rt > 0 && (st_.channel.mask & 0xf), st_.color.blend_enable != 0, st_.depth.depth_test,
+            st_.depth.depth_write, st_.depth.stencil_test, st_.depth.depth_func);
+    }
+    template <typename Ready>
+    bool GuardWait(AsyncDrawBudget::Us limit, Ready ready) {
+        return budget_.Wait(present_count_, limit, ready, [] { return std::chrono::steady_clock::now(); },
+                            [](auto us) { std::this_thread::sleep_for(us); });
+    }
+    void InitialWait(const std::atomic<bool>& done, int us) {
+        if (guard_draws_) {
+            GuardWait(AsyncDrawBudget::Us{us}, [&] { return done.load(std::memory_order_acquire); });
+            return;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(us);
+        while (!done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+
     // The Vulkan shader for a game shader and translation options. Translated shaders are kept on disk
     // (shader::DiskCache): from the second session on they are loaded instead of translated. A new one is
     // translated on the render thread, or with `async` (async_pipelines) on a pipeline compiler thread: the
@@ -7408,9 +7602,7 @@ private:
             compile_cv_.notify_one();
             s.job = job;
             // A short one is used this frame.
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(1000);
-            while (!job->done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            InitialWait(job->done, 1000);
             if (!job->done.load(std::memory_order_acquire)) {
                 shaders_async_++;
                 return &s;
@@ -8340,11 +8532,23 @@ private:
                     one_shot = true;
             if (!one_shot && st_.num_rt == 0 && st_.rts.size() > 0)
                 if (Image* img = GetImage(st_.rts[0], false); img && img->attached_list + 2 < list_counter_) one_shot = true;
-            if (!one_shot) {
+            if (one_shot) {
+                shader_waits_++;
+            } else if (guard_draws_ && ImportantColourDraw()) {
+                // Share one deadline across both stages. Only finish jobs once both are ready.
+                if (!GuardWait(AsyncDrawBudget::kRetry, [&] {
+                        return (!vs->job || vs->job->done.load(std::memory_order_acquire)) &&
+                               (!fs->job || fs->job->done.load(std::memory_order_acquire));
+                    })) {
+                    ++budget_.shader_misses;
+                    ++shader_skips_;
+                    return;
+                }
+                ++budget_.shader_rescues;
+            } else {
                 shader_skips_++;
                 return;
             }
-            shader_waits_++;
             if (vs->job) WaitShader(*st_.program[0], *vs);
             if (st_.program[1] && fs->job) WaitShader(*st_.program[1], *fs);
         }
@@ -9174,7 +9378,7 @@ private:
         st_.depth.depth_test = saved_depth_test;
         st_.color.blend_enable = saved_blend_enable;
         st_.channel.mask = saved_mask;
-        if (!pipeline && pipeline_pending_) pipeline = WaitForOneShot(colors, depth);
+        if (!pipeline && pipeline_pending_) pipeline = WaitForPendingDraw(colors, depth);
         if (!pipeline) {
             if (pipeline_pending_) return;  // compiling in the background: drawn once it is ready
             return Skip("pipeline creation failed");
@@ -9931,17 +10135,25 @@ private:
     // (it appears a frame or two later), not for something drawn once into a texture the game keeps (the player's
     // face is drawn into its texture when a character loads: skipped, the texture kept garbage). A draw into a
     // target that was not drawn into in the last 2 lists waits for its pipeline.
-    VkPipeline WaitForOneShot(const std::vector<Image*>& colors, const Image* depth) {
+    VkPipeline WaitForPendingDraw(const std::vector<Image*>& colors, const Image* depth) {
         bool one_shot = false;
         for (const Image* c : colors)
             if (c && c->attached_list + 2 < list_counter_) one_shot = true;
         if (colors.empty() && depth && depth->attached_list + 2 < list_counter_) one_shot = true;
-        if (!one_shot) return VK_NULL_HANDLE;
+        if (!one_shot && !(guard_draws_ && ImportantColourDraw())) return VK_NULL_HANDLE;
         auto it = compiling_.find(pending_key_);
         if (it == compiling_.end()) return VK_NULL_HANDLE;
         const std::shared_ptr<PipelineJob> job = it->second.second;
-        while (!job->done.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::microseconds(200));
-        one_shot_waits_++;
+        if (one_shot) {
+            while (!job->done.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::microseconds(200));
+            one_shot_waits_++;
+        } else {
+            if (!GuardWait(AsyncDrawBudget::kRetry, [&] { return job->done.load(std::memory_order_acquire); })) {
+                ++budget_.pipeline_misses;
+                return VK_NULL_HANDLE;
+            }
+            ++budget_.pipeline_rescues;
+        }
         pipeline_pending_ = false;
         return FinishCompile(pending_key_, it->second);
     }
@@ -10422,9 +10634,7 @@ private:
             auto& entry = compiling_[fk.h];
             entry = {std::move(key), job};
             if (preloading_) return VK_NULL_HANDLE;  // taken in by FinishCompile when a draw asks for it
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(2500);
-            while (!job->done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            InitialWait(job->done, 2500);
             pipeline = FinishCompile(fk.h, entry);
             if (!pipeline) {
                 pipeline_waits_++;
@@ -11478,6 +11688,19 @@ private:
                  "(%llu woke it); %llu extra descriptor pools; %llu draws without descriptor sets",
                  rec_ns_.exchange(0) / 1e6, drain_ms_, (unsigned long long)rec_batches_, (unsigned long long)rec_wakes_,
                  (unsigned long long)desc_pools_added_, (unsigned long long)skipped_desc_);
+            const auto spins = spin_count_.exchange(0), samples = spin_samples_.exchange(0);
+            const auto sampled_cpu = spin_cpu_ns_.exchange(0), sampled_wall = spin_wall_ns_.exchange(0);
+            const double scale = samples ? double(spins) / samples / 1e6 : 0;
+            LOGI(kTag, "recorder sleep: adaptive %d pressure %d, spins %llu caught %llu short %llu "
+                 "sleep attempts %llu, samples %llu estimated spin CPU/wall %.2f/%.2f ms, "
+                 "submission parks %u (%.2f ms)",
+                 int(rec_sleep_enabled_), int(rec_pressure_.load()), (unsigned long long)spins,
+                 (unsigned long long)spin_hits_.exchange(0), (unsigned long long)rec_short_.exchange(0),
+                 (unsigned long long)rec_parks_.exchange(0), (unsigned long long)samples,
+                 samples ? sampled_cpu * scale : -1.0, samples ? sampled_wall * scale : -1.0,
+                 submit_parks_, parked_ms_);
+            submit_parks_ = 0;
+            parked_ms_ = 0;
             LOGI(kTag, "recorder in the driver (last 10 s): image acquire %s; present %s; submit %s",
                  t_acquire_.Take().c_str(), t_present_.Take().c_str(), t_submit_.Take().c_str());
             if (mailbox_) {
@@ -11549,6 +11772,21 @@ private:
         LOGI(kTag, "draws: %llu drawn, %zu pipelines, %d shaders, %d uploads, %d flushes, %llu split submissions (last 10 s)%s",
              (unsigned long long)drawn_, pipelines_.size(), shaders_translated_, uploads_, flushes_,
              (unsigned long long)splits_, skipped.c_str());
+        auto& sub = timeline_.submissions;
+        auto& gaps = timeline_.gpu_gaps;
+        LOGI(kTag, "split attempts: sent %llu auto-off %u recorder %u fence %u | submit interval %u avg/max "
+             "%.2f/%.2f ms, estimated GPU gap %u avg/max %.2f/%.2f ms, missing timestamps %u",
+             (unsigned long long)splits_, split_auto_off_, split_recorder_, split_fence_,
+             sub.count, sub.MeanMs(), sub.peak / 1e6, gaps.count, gaps.MeanMs(), gaps.peak / 1e6, timeline_.missing);
+        if (dsr::GetRuntime().config.split_submit == 3) {
+            LOGI(kTag, "adaptive submit: enabled %d early %d, early splits %u, backlog skips %u, "
+                 "first batch wakes %u, frame gaps >=1 ms %u/%u", int(adaptive_.enabled), int(adaptive_.early),
+                 adaptive_early_, adaptive_backlog_, adaptive_wakes_, adaptive_gaps_, adaptive_boundaries_);
+            adaptive_gaps_ = adaptive_boundaries_ = 0;
+            adaptive_early_ = adaptive_backlog_ = adaptive_wakes_ = 0;
+        }
+        sub = gaps = {};
+        timeline_.missing = split_auto_off_ = split_recorder_ = split_fence_ = 0;
         splits_ = 0;
         {
             uint64_t slow = 0, outside = 0;
@@ -11965,6 +12203,14 @@ private:
         game_new_pipelines_ = 0;
         FlushPreload();
         SaveShaderCache();
+        if (guard_draws_) {
+            auto& b = budget_;
+            LOGI(kTag, "async draw guard: shaders ready on retry %u, missed %u; pipelines ready on retry %u, "
+                 "missed %u; optional waits %.2f ms total, %.2f ms peak per frame, %u frames exhausted budget",
+                 b.shader_rescues, b.shader_misses, b.pipeline_rescues, b.pipeline_misses,
+                 b.spent.count() / 1000.0, b.peak.count() / 1000.0, b.exhausted);
+            b = {};
+        }
         if (shaders_from_disk_ || shaders_async_ || shader_skips_ || shader_waits_) {
             LOGI(kTag, "shaders: %llu loaded from the disk cache, %llu translated in the background (%.0f ms), %llu "
                  "draws skipped while theirs translated, %llu waited for it (last 10 s)",
@@ -14250,6 +14496,9 @@ private:
         std::vector<ReflectionCheck> reflection_checks;  // one per query used, never together with skip_hidden
         std::vector<uint64_t> occ_keys;    // the draw key of each query
         bool ts_written = false;
+        dsr::platform::FrameHint hint{};
+        bool hint_present = false;
+        int64_t submit_ns = 0;  // recorder publishes with submits_done
         VkDescriptorPool pool = VK_NULL_HANDLE;
         std::vector<VkDescriptorPool> extra_pools;  // when `pool` fills up (recorder thread)
         std::vector<VkFramebuffer> framebuffers;    // render pass fallback: destroyed when the slot is reused
@@ -14324,8 +14573,9 @@ public:
     const char* Name() const override { return "vulkan"; }
     void Execute(const CmdList& cmds) override { Current()->Execute(cmds); }
     void Present(const TexRef& texture) override { Current()->Present(texture); }
-    void NoteGamePresent(int64_t fs, int64_t gp, int64_t slot) override {
-        static_cast<Backend*>(Current())->NoteGamePresent(fs, gp, slot);
+    void NoteGamePresent(int64_t fs, int64_t gp, int64_t slot,
+                         const dsr::platform::FrameHint& hint) override {
+        static_cast<Backend*>(Current())->NoteGamePresent(fs, gp, slot, hint);
     }
     void RequestCapture(int delay_s) override { cur_.load(std::memory_order_acquire)->RequestCapture(delay_s); }
     void MarkTextureDirty(uint64_t addr) override { cur_.load(std::memory_order_acquire)->MarkTextureDirty(addr); }

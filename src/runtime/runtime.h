@@ -33,6 +33,7 @@ struct RuntimeConfig {
     bool unlocked_fps = false;
     int display_hz = 60;          // the screen's highest refresh rate at its resolution (from the activity)
     bool async_pipelines = true;  // compile new GPU pipelines off the render thread (no hitch; the draw waits a frame)
+    int async_draw_guard = -1;  // -1: #173 system driver only, 0: original waits, 1: force bounded waits
     // pipeline_preload: pipelines used in earlier sessions (cache folder, vk_preload_<driver>.bin) are built in the
     // background from the first frames, so areas seen before do not skip draws while theirs compile. 0 = off.
     bool pipeline_preload = true;
@@ -61,6 +62,7 @@ struct RuntimeConfig {
     // split_submit: a frame's command list goes to the GPU in up to three parts, at render pass ends, so the GPU starts
     // drawing while the rest is still being translated (vk_backend.cpp, MaybeSplitSubmit); 0 = one submission,
     // 1 = always, 2 = automatic (default): only while the GPU waits for the CPU and submissions are cheap.
+    // 3 = adaptive (experimental): earlier first split after recurring gaps, eager first recorder batch.
     int split_submit = 2;
     // mailbox_margin: how long before its refresh a paced frame is finished, in ms (0 = half a refresh). The
     // compositor takes the newest frame for a refresh some time before it: frames should finish in the middle
@@ -230,14 +232,14 @@ struct RuntimeConfig {
     // cpu_scaling: how many helper threads (texture fill and conversion, geometry hashing) run beside the game's own.
     // 0 = automatic: fewer, on the efficiency cores, on chips with 4 or fewer fast cores; 1 = full; 2 = light.
     int cpu_scaling = 0;
-    // perf_hints (Android 13+): tell the system each frame's work time against its target (APerformanceHint), so
-    // CPU clocks rise before a frame runs late (common/platform.h PerfHintFrame). 0 = off.
-    bool perf_hints = true;
+    // perf_hints: 0 off, 1 original frame timing, 2 experimental CPU + GPU timing (Android 15+).
+    int perf_hints = 1;
     // fast_core_limit (experimental): use only this many of the fast cores (the fastest ones), and none of the others
     // left out, to act like a phone with fewer fast cores (0 = all).
     int fast_core_limit = 0;
     // touch_gpu: the touch controls are drawn by the game's GPU driver onto each frame (0 = drawn by Android on the CPU).
     bool touch_gpu = true;
+    bool recorder_sleep = false;  // opt-in shorter idle spin under GPU pressure and parked long submit waits
     bool record_thread = true;  // record Vulkan commands on a second thread (draw preparation stays on the render thread)
     bool pin_render_thread = false;  // keep the render thread on the fastest CPU core(s) (slower on 8 Gen 2: off)
     float exposure = 1.0f;        // scales the tone-mapping exposure (1.0 = as the game draws it)

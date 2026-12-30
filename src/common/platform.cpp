@@ -532,6 +532,61 @@ void SetPaused(bool paused) {
                                   : "resumed");
 }
 bool IsPaused() { return g_paused.load(std::memory_order_relaxed); }
+namespace {
+std::mutex g_phone_state_mutex;
+std::string g_phone_state;
+long ReadLong(const std::string& path) {
+    long v = -1;
+    if (FILE* f = fopen(path.c_str(), "r")) {
+        if (fscanf(f, "%ld", &v) != 1) v = -1;
+        fclose(f);
+    }
+    return v;
+}
+}  // namespace
+void SetPhoneState(const std::string& s) {
+    std::lock_guard<std::mutex> lk(g_phone_state_mutex);
+    g_phone_state = s;
+}
+std::string PhoneState() {
+    std::lock_guard<std::mutex> lk(g_phone_state_mutex);
+    return g_phone_state;
+}
+std::string ClockLimits() {
+    std::string out;
+    int first = -1;
+    long limit = 0, highest = 0;
+    auto flush = [&](int last) {
+        if (first < 0) return;
+        char s[80];
+        const std::string cpus = std::to_string(first) + (last > first ? "-" + std::to_string(last) : "");
+        snprintf(s, sizeof(s), "%s %s %ld of %ld MHz", out.empty() ? "CPU limits" : ",", cpus.c_str(), limit / 1000,
+                 highest / 1000);
+        out += s;
+        first = -1;
+    };
+    for (int cpu = 0; cpu < 16; cpu++) {
+        const std::string dir = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpufreq/";
+        const long l = ReadLong(dir + "scaling_max_freq"), h = ReadLong(dir + "cpuinfo_max_freq");
+        if (l <= 0 || h <= 0) {
+            flush(cpu - 1);
+            continue;
+        }
+        if (first >= 0 && (l != limit || h != highest)) flush(cpu - 1);
+        if (first < 0) first = cpu, limit = l, highest = h;
+    }
+    flush(15);
+    if (out.empty()) out = "CPU limits not readable";
+    const std::string gpu = "/sys/class/kgsl/kgsl-3d0/";  // Adreno; closed to apps on most phones
+    const long clk = ReadLong(gpu + "gpuclk"), top = ReadLong(gpu + "max_gpuclk");
+    if (clk > 0) {
+        out += ", GPU clock " + std::to_string(clk / 1000000) + " MHz";
+        if (top > 0) out += " (limit " + std::to_string(top / 1000000) + ")";
+    } else {
+        out += ", GPU clock not readable";
+    }
+    return out;
+}
 double WaitWhilePaused(int grace_ms) {
     if (!g_paused.load(std::memory_order_acquire)) return 0;
     const auto start = std::chrono::steady_clock::now();
@@ -657,7 +712,14 @@ struct PerfHintApi {
     int (*report)(void*, int64_t) = nullptr;
     void (*close)(void*) = nullptr;
     int (*set_threads)(void*, const int32_t*, size_t) = nullptr;  // Android 14+
-    bool ok = false;
+    void* (*make_work)() = nullptr;
+    void (*release_work)(void*) = nullptr;
+    void (*start)(void*, int64_t) = nullptr;
+    void (*cpu)(void*, int64_t) = nullptr;
+    void (*gpu)(void*, int64_t) = nullptr;
+    void (*total)(void*, int64_t) = nullptr;
+    int (*report2)(void*, void*) = nullptr;
+    bool ok = false, extended = false;
 };
 const PerfHintApi& HintApi() {
     static const PerfHintApi api = [] {
@@ -671,6 +733,14 @@ const PerfHintApi& HintApi() {
         a.report = reinterpret_cast<int (*)(void*, int64_t)>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
         a.close = reinterpret_cast<void (*)(void*)>(dlsym(lib, "APerformanceHint_closeSession"));
         a.set_threads = reinterpret_cast<int (*)(void*, const int32_t*, size_t)>(dlsym(lib, "APerformanceHint_setThreads"));
+        a.make_work = reinterpret_cast<decltype(a.make_work)>(dlsym(lib, "AWorkDuration_create"));
+        a.release_work = reinterpret_cast<decltype(a.release_work)>(dlsym(lib, "AWorkDuration_release"));
+        a.start = reinterpret_cast<decltype(a.start)>(dlsym(lib, "AWorkDuration_setWorkPeriodStartTimestampNanos"));
+        a.cpu = reinterpret_cast<decltype(a.cpu)>(dlsym(lib, "AWorkDuration_setActualCpuDurationNanos"));
+        a.gpu = reinterpret_cast<decltype(a.gpu)>(dlsym(lib, "AWorkDuration_setActualGpuDurationNanos"));
+        a.total = reinterpret_cast<decltype(a.total)>(dlsym(lib, "AWorkDuration_setActualTotalDurationNanos"));
+        a.report2 = reinterpret_cast<decltype(a.report2)>(dlsym(lib, "APerformanceHint_reportActualWorkDuration2"));
+        a.extended = a.make_work && a.release_work && a.start && a.cpu && a.gpu && a.total && a.report2;
         a.ok = a.get_manager && a.create && a.update_target && a.report && a.close;
         return a;
     }();
@@ -682,25 +752,144 @@ bool g_hint_tids_changed = false;
 void* g_hint_session = nullptr;
 int64_t g_hint_target = 0;
 bool g_hint_failed = false;
-uint64_t g_hint_reports = 0, g_hint_over = 0;
+struct HintStats {
+    unsigned legacy = 0, extended = 0, errors = 0, over = 0, fallback = 0;
+    int64_t cpu = 0, gpu = 0, total = 0, excluded = 0;
+    unsigned clock = 0, timestamp = 0, order = 0, stale = 0, excessive = 0, api = 0;
+} g_stats;
+struct HintClock {
+    clockid_t id;
+    int64_t previous = 0;
+};
+std::vector<HintClock> g_clocks;
+bool g_legacy_only = false;
 int64_t g_hint_logged_at = 0;
 bool HintsOn() { return dsr::GetRuntime().config.perf_hints; }
+
+// Registered once even with hints off. All procfs I/O runs on the phone-state worker.
+struct SchedulerSample {
+    int tid;
+    std::string role;
+    unsigned long long run = 0, ready = 0;
+    int64_t at = 0;
+};
+std::mutex g_sample_mutex;
+std::vector<SchedulerSample> g_sample_threads;
+
+int LastProcessor(int tid) {
+    char path[80], line[2048];
+    snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+    FILE* f = fopen(path, "r");
+    if (!f) return -1;
+    const bool ok = fgets(line, sizeof(line), f) != nullptr;
+    fclose(f);
+    // comm (field 2) may contain spaces and closing parentheses. processor is field 39.
+    char* q = ok ? strrchr(line, ')') : nullptr;
+    if (!q) return -1;
+    for (int field = 3; field <= 39; ++field) {
+        q = strchr(q, ' ');
+        if (!q) return -1;
+        ++q;
+    }
+    int cpu = -1;
+    return sscanf(q, "%d", &cpu) == 1 ? cpu : -1;
+}
 }  // namespace
+
+void SampleScheduler() {
+    std::lock_guard<std::mutex> lock(g_sample_mutex);
+    const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    for (auto& s : g_sample_threads) {
+        char path[80];
+        snprintf(path, sizeof(path), "/proc/self/task/%d/schedstat", s.tid);
+        unsigned long long run = 0, ready = 0;
+        const bool ok = sscanf(ReadLine(path).c_str(), "%llu %llu", &run, &ready) == 2 && run > 0;
+        cpu_set_t mask;
+        std::string allowed;
+        if (sched_getaffinity(s.tid, sizeof(mask), &mask) == 0) {
+            for (int i = 0; i < CPU_SETSIZE; ++i)
+                if (CPU_ISSET(i, &mask)) allowed += (allowed.empty() ? "" : ",") + std::to_string(i);
+        }
+        char timing[128];
+        const auto dt = now - s.at;
+        if (ok && s.at && dt > 0 && dt < 15000000000LL && run >= s.run && ready >= s.ready)
+            snprintf(timing, sizeof(timing), "CPU %.1f ms runnable wait %.1f ms over %.2f s",
+                     (run - s.run) / 1e6, (ready - s.ready) / 1e6, dt / 1e9);
+        else
+            snprintf(timing, sizeof(timing), "%s", ok ? "baseline" : "schedstat unavailable");
+        LOGI("platform", "scheduler: %s tid %d %s, allowed %s, last CPU %d", s.role.c_str(), s.tid, timing,
+             allowed.empty() ? "?" : allowed.c_str(), LastProcessor(s.tid));
+        s.run = run;
+        s.ready = ready;
+        s.at = ok ? now : 0;
+    }
+}
 
 void PerfHintThread(const char* who) {
     thread_local bool done = false;
-    if (done || !HintsOn()) return;
+    if (done) return;
     done = true;
+    {
+        std::lock_guard<std::mutex> lock(g_sample_mutex);
+        // A replacement Vulkan recorder may register after a GPU reset.
+        bool replaced = false;
+        for (auto& s : g_sample_threads) {
+            if (s.role == who) {
+                s = {gettid(), who};
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced && g_sample_threads.size() < 16) g_sample_threads.push_back({gettid(), who});
+    }
+    if (!HintsOn()) return;
     std::lock_guard<std::mutex> lk(g_hint_mutex);
     if (g_hint_tids.size() >= 16) return;
+    if (dsr::GetRuntime().config.perf_hints == 2) {
+        clockid_t id;
+        if (!pthread_getcpuclockid(pthread_self(), &id)) g_clocks.push_back({id});
+    }
     g_hint_tids.push_back(int32_t(gettid()));
     g_hint_tids_changed = true;
     LOGI("platform", "performance hints: %s joins the session", who);
 }
 
-void PerfHintFrame(int64_t work_ns, int64_t target_ns) {
-    if (!HintsOn() || work_ns <= 0 || target_ns <= 0) return;
+FrameHint PerfHintFrame(int64_t start_ns, int64_t work_ns, int64_t target_ns) {
+    if (!HintsOn() || work_ns <= 0 || target_ns <= 0) return {};
+    FrameHint f{start_ns, work_ns, target_ns};
+    if (dsr::GetRuntime().config.perf_hints == 2) {
+        std::lock_guard<std::mutex> lk(g_hint_mutex);
+        if (g_hint_failed) return {};
+        if (HintApi().extended && !g_legacy_only && !g_clocks.empty()) {
+            // Estimate active CPU time from the busiest enrolled thread per game cycle.
+            // Summing would count parallel work twice. Thread clocks exclude sleeps.
+            for (auto& c : g_clocks) {
+                timespec ts{};
+                if (clock_gettime(c.id, &ts) != 0) {
+                    c.previous = 0;
+                    continue;
+                }
+                int64_t ns = int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+                if (c.previous) f.cpu = std::max(f.cpu, ns - c.previous);
+                c.previous = ns;
+            }
+            return f;
+        }
+        if (!g_legacy_only) LOGI("platform", "performance hints: API 35 or thread clocks unavailable, using original");
+        g_legacy_only = true;
+    }
+    PerfHintComplete(f, {});
+    return {};
+}
+
+void PerfHintComplete(const FrameHint& f, HintDurations d) {
     std::lock_guard<std::mutex> lk(g_hint_mutex);
+    // If report2 failed, newer immediate reports may already have passed queued samples.
+    static int64_t last_start = 0;
+    if (g_legacy_only && f.start < last_start) return;
+    last_start = f.start;
+    const int64_t target_ns = f.target;
     if (g_hint_failed || g_hint_tids.empty()) return;
     const PerfHintApi& api = HintApi();
     if (!api.ok) {
@@ -710,7 +899,9 @@ void PerfHintFrame(int64_t work_ns, int64_t target_ns) {
     }
     if (g_hint_session && g_hint_tids_changed) {
         // New threads: Android 14 adds them to the session; 13 needs a new one.
-        if (api.set_threads && api.set_threads(g_hint_session, g_hint_tids.data(), g_hint_tids.size()) == 0) {
+        const int rc = api.set_threads ? api.set_threads(g_hint_session, g_hint_tids.data(), g_hint_tids.size()) : -1;
+        if (api.set_threads && rc) LOGW("platform", "performance hints: setThreads failed (%d), recreating", rc);
+        if (!rc) {
             g_hint_tids_changed = false;
         } else {
             api.close(g_hint_session);
@@ -731,24 +922,81 @@ void PerfHintFrame(int64_t work_ns, int64_t target_ns) {
              target_ns / 1e6);
     }
     if (target_ns != g_hint_target) {
-        api.update_target(g_hint_session, target_ns);
-        g_hint_target = target_ns;
+        const int rc = api.update_target(g_hint_session, target_ns);
+        if (!rc) g_hint_target = target_ns;
+        else if (!g_stats.errors++) LOGW("platform", "performance hints: target update failed (%d)", rc);
     }
-    // Waits longer than four frames (loading, the app paused) are not work: capped so one does not skew the hints.
-    api.report(g_hint_session, std::min(work_ns, target_ns * 4));
-    g_hint_reports++;
-    if (work_ns > target_ns) g_hint_over++;
+    bool reported = false;
+    if (d.total && api.extended && !g_legacy_only) {
+        // Only the render thread submits extended samples, serialized with session changes.
+        struct Work {
+            void* ptr = HintApi().make_work();
+            ~Work() { if (ptr) HintApi().release_work(ptr); }
+        };
+        static Work w;
+        int rc = -1;
+        if (w.ptr) {
+            api.start(w.ptr, f.start);
+            api.cpu(w.ptr, d.cpu);
+            api.gpu(w.ptr, d.gpu);
+            api.total(w.ptr, d.total);
+            rc = api.report2(g_hint_session, w.ptr);
+        }
+        if (rc) {
+            LOGW("platform", "performance hints: CPU + GPU report failed (%d), reverting to original", rc);
+            g_legacy_only = true;
+            g_stats.errors++;
+        } else {
+            reported = true;
+            g_stats.extended++;
+            g_stats.cpu += d.cpu;
+            g_stats.gpu += d.gpu;
+            g_stats.total += d.total;
+            g_stats.excluded += d.excluded;
+            if (d.total > g_hint_target) g_stats.over++;
+        }
+    }
+    if (!reported) {
+        if (dsr::GetRuntime().config.perf_hints == 2) {
+            ++g_stats.fallback;
+            switch (d.reject) {
+                case HintReject::Clock: ++g_stats.clock; break;
+                case HintReject::Timestamp: ++g_stats.timestamp; break;
+                case HintReject::Order: ++g_stats.order; break;
+                case HintReject::Stale: ++g_stats.stale; break;
+                case HintReject::Excessive: ++g_stats.excessive; break;
+                case HintReject::None: ++g_stats.api; break;
+            }
+        }
+        const int rc = api.report(g_hint_session, std::min(f.work, target_ns * 4));
+        if (rc) {
+            if (!g_stats.errors++) LOGW("platform", "performance hints: original report failed (%d)", rc);
+        } else {
+            g_stats.legacy++;
+            if (f.work > g_hint_target) g_stats.over++;
+        }
+    }
     const int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
+    if (!g_hint_logged_at) g_hint_logged_at = now;
     if (now - g_hint_logged_at > 10'000'000'000) {
-        if (g_hint_logged_at)
-            LOGI("platform", "performance hints: %llu frames reported, %llu over the %.2f ms target (last 10 s)",
-                 (unsigned long long)g_hint_reports, (unsigned long long)g_hint_over, g_hint_target / 1e6);
+        const auto& s = g_stats;
+        const double scale = 1e6 * std::max(1u, s.extended);
+        LOGI("platform", "performance hints: mode %d original %u CPU+GPU %u fallback %u errors %u over %u "
+             "target %.2f ms, CPU+GPU avg cpu/gpu/total %.2f/%.2f/%.2f ms",
+             dsr::GetRuntime().config.perf_hints, s.legacy, s.extended, s.fallback, s.errors, s.over,
+             g_hint_target / 1e6, s.cpu / scale, s.gpu / scale, s.total / scale);
+        if (dsr::GetRuntime().config.perf_hints == 2)
+            LOGI("platform", "hint fallback: clock %u timestamp %u order %u stale %u excessive %u API %u, "
+                 "avg excluded wall time %.2f ms", s.clock, s.timestamp, s.order, s.stale, s.excessive,
+                 s.api, s.excluded / scale);
         g_hint_logged_at = now;
-        g_hint_reports = g_hint_over = 0;
+        g_stats = {};
     }
 }
 #else
+void SampleScheduler() {}
 void PerfHintThread(const char*) {}
-void PerfHintFrame(int64_t, int64_t) {}
+FrameHint PerfHintFrame(int64_t, int64_t, int64_t) { return {}; }
+void PerfHintComplete(const FrameHint&, HintDurations) {}
 #endif
 }  // namespace dsr::platform
