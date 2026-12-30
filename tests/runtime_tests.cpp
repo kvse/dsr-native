@@ -1122,25 +1122,9 @@ static void TestTextSize() {
     std::copy(std::begin(kLetterScaleCode), std::end(kLetterScaleCode), text.begin() + 7);
     CHECK(FindLetterScale(text.data(), text.size()) == -1);  // twice: not known which
 
-    // The style table as the game has it, names relocated.
-    std::vector<uint8_t> data(1024);
-    for (int s = 0; s < 13; s++) {
-        const uint64_t name = 0x7123456780ull + s * 18;
-        const int32_t kind = s == 12 ? 2 : 1;
-        const float f[3] = {24.0f, s == 12 ? 1.5f : float(10 + 2 * s) / 24, s == 12 ? 1.5833334f : float(10 + 2 * s) / 24};
-        memcpy(&data[0x90 + s * 24], &name, 8);
-        memcpy(&data[0x90 + s * 24 + 8], &kind, 4);
-        memcpy(&data[0x90 + s * 24 + 12], f, 12);
-    }
-    CHECK(FindSubtitleSize(data.data(), data.size()) == 0x90 + 12 * 24 + 12);
-    data[0x90 + 5 * 24 + 8] = 3;
-    CHECK(FindSubtitleSize(data.data(), data.size()) == -1);
-
-    // 100% is exactly the game's own arithmetic; each percentage only moves its own texts.
-    CHECK(LetterScale(24, 50, 1, 1) == 1.0f / 50 * 24);
-    CHECK(LetterScale(24, 50, 1.25f, 1) == 1.0f / 50 * 24 * 1.25f);
-    CHECK(LetterScale(24, 50, 1, 2) == 1.0f / 50 * 24);
-    CHECK(LetterScale(kSubtitleStyleSize, 56, 2, 1) == 1.0f / 56 * kSubtitleStyleSize);
+    // 100% is exactly the game's own arithmetic.
+    CHECK(LetterScale(24, 50, 1) == 1.0f / 50 * 24);
+    CHECK(LetterScale(24, 56, 1.25f) == 1.0f / 56 * 24 * 1.25f);
 }
 
 static void TestChipTemps() {

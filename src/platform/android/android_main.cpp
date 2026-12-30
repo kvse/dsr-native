@@ -957,7 +957,6 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "performance_mode")) cfg->performance_mode = v != 0;
             else if (!strcmp(key, "docked")) cfg->docked = v != 0;
             else if (!strcmp(key, "text_size")) cfg->text_size = std::clamp(v, 50, 200);
-            else if (!strcmp(key, "subtitle_size")) cfg->subtitle_size = std::clamp(v, 50, 200);
             else if (!strcmp(key, "texture_mip_skip")) cfg->texture_mip_skip = std::clamp(v, 0, 1);
             else if (!strcmp(key, "pass_load_skip")) cfg->pass_load_skip = v != 0;
             else if (!strcmp(key, "staging_memory")) cfg->staging_memory = value;
@@ -1637,9 +1636,9 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
             }
     } else if (key == "docked") {
         now = dsr::RequestDocked(value == "1");
-    } else if (key == "text_size" || key == "subtitle_size") {
-        (key == "text_size" ? c.text_size : c.subtitle_size) = std::clamp(atoi(value.c_str()), 50, 200);
-        now = dsr::SetTextSize(c.text_size, c.subtitle_size);
+    } else if (key == "text_size") {
+        c.text_size = std::clamp(atoi(value.c_str()), 50, 200);
+        now = dsr::SetTextSize(c.text_size);
     } else if (key == "restart_renderer") {
         dsr::hle::nvn::RequestRendererRestart();
         now = true;
