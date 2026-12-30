@@ -1357,6 +1357,40 @@ final class Strings {
                 "낮은 렌더 배율에서 단순 확대보다 선명하게 키웁니다. GPU를 조금 더 씁니다.",
                 "低渲染比例时比直接拉伸更清晰。会多占一些 GPU。",
                 "低渲染比例時比直接拉伸更清晰。會多佔一些 GPU。");
+        put("water_t", "Enhanced Water", "Eau améliorée", "Verbessertes Wasser", "Acqua migliorata",
+                "Agua mejorada", "Água aprimorada", "Улучшенная вода", "水面表現の強化", "물 표현 개선", "增强水面", "增強水面");
+        put("water_orig", "Original", "Original", "Original", "Originale", "Original", "Original",
+                "Оригинал", "オリジナル", "기본", "原版", "原版");
+        put("water_bal", "Balanced", "Équilibré", "Ausgewogen", "Bilanciato", "Equilibrado", "Equilibrado",
+                "Баланс", "バランス", "균형", "均衡", "平衡");
+        put("water_high", "High", "Haute", "Hoch", "Alta", "Alta", "Alta", "Высокое", "高", "높음", "高", "高");
+        put("water_ultra", "Ultra", "Ultra", "Ultra", "Ultra", "Ultra", "Ultra", "Ультра", "最高", "최고", "极高", "極高");
+        put("water_n",
+                "Balanced smooths water edges. High renders the surface at scene resolution. Ultra also improves reflections and uses more GPU power.",
+                "Équilibré lisse les contours. Élevé utilise la résolution de la scène. Ultra améliore aussi les reflets et sollicite davantage le GPU.",
+                "Ausgewogen glättet Kanten. Hoch nutzt die Szenenauflösung. Ultra verbessert auch Spiegelungen und belastet die GPU stärker.",
+                "Bilanciato smussa i bordi. Alto usa la risoluzione della scena. Ultra migliora anche i riflessi e richiede più potenza.",
+                "Equilibrado suaviza los bordes. Alto usa la resolución de la escena. Ultra mejora también los reflejos y exige más a la GPU.",
+                "Equilibrado suaviza as bordas. Alto usa a resolução da cena. Ultra melhora também os reflexos e exige mais da GPU.",
+                "Баланс сглаживает края. Высокое использует разрешение сцены. Ультра также улучшает отражения и увеличивает нагрузку на GPU.",
+                "バランスでは境界を滑らかにし、高では水面をシーンと同じ解像度で描画します。最高では反射も改善しますが、GPU 負荷が増します。",
+                "균형은 경계를 부드럽게 하고 높음은 장면 해상도로 수면을 그립니다. 최고는 반사도 개선하지만 GPU 부하가 늘어납니다.",
+                "均衡可平滑边缘，高以场景分辨率渲染水面。极高还会改善反射并增加 GPU 负载。",
+                "平衡可平滑邊緣，高以場景解析度繪製水面。極高還會改善反射並增加 GPU 負載。");
+        put("refl_t", "Water reflections", "Reflets de l'eau", "Wasserspiegelungen", "Riflessi dell'acqua",
+                "Reflejos del agua", "Reflexos da água", "Отражения в воде", "水面の反射", "물 반사", "水面反射", "水面反射");
+        put("refl_n",
+                "Off is faster in areas with water, but the water shows no reflections.",
+                "Désactivé est plus rapide dans les zones avec de l'eau, mais l'eau n'a plus de reflets.",
+                "Aus ist in Gebieten mit Wasser schneller, aber das Wasser zeigt keine Spiegelungen.",
+                "\"No\" è più veloce nelle zone con acqua, ma l'acqua non mostra riflessi.",
+                "\"No\" es más rápido en zonas con agua, pero el agua no muestra reflejos.",
+                "Desligado é mais rápido em áreas com água, mas a água não mostra reflexos.",
+                "«Выкл» быстрее в местах с водой, но вода не показывает отражений.",
+                "オフにすると水のある場所で高速になりますが、水面に反射が映りません。",
+                "끄기는 물이 있는 지역에서 더 빠르지만 물에 반사가 보이지 않습니다.",
+                "关闭后在有水的区域更快，但水面不显示反射。",
+                "關閉後在有水的區域更快，但水面不顯示反射。");
         put("shq_t",
                 "Shadow quality",
                 "Qualité des ombres",

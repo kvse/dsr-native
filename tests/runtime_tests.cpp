@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "arch/arch.h"
+#include "hle/nvn/reflection_clip.h"
 #include "hle/movie_source.h"
 #include "hle/nvn.h"
 #include "hle/nvn/backend.h"
@@ -2132,7 +2133,172 @@ static void TestDrawBindings() {
     CHECK(state.buffers[15] == 0);
 }
 
+static void TestReflection() {
+    using namespace dsr::hle::nvn::water;
+    CHECK(!DiscardDepth(59, 0, true, false));
+    CHECK(DiscardDepth(60, 0, true, false));
+    CHECK(!DiscardDepth(600, 1, true, false));
+    CHECK(!DiscardDepth(600, 0, false, false));
+    CHECK(!DiscardDepth(600, 0, true, true));
+
+    Bounds box;
+    float points[] = {-1, -2, 0, 0, 1, 2, 0};
+    CHECK(box.Build(reinterpret_cast<const uint8_t*>(points), sizeof points, 16));
+    using namespace dsr::hle::nvn::shader;
+    using namespace enc;
+    // x' = x * c3[16] + c3[17]. The first 16 floats deliberately contain
+    // no transform. Test actual translated register writes and GLSL Fma.
+    constexpr uint64_t fma = (0x5980ull << 48) | (5ull << 39) | (4ull << 20) | kPT;
+    auto make = [&](uint32_t attribute) {
+        auto code = MakeShader(1, 0, {Ald(0, attribute), Ald(1, 0x84), Ald(2, 0x88), Ald(3, 0x8c),
+             MovCbuf(4, 3, 64), MovCbuf(5, 3, 68), fma, Ast(0, 0x70), Ast(1, 0x74), Ast(2, 0x78), Ast(3, 0x7c), kExit});
+        return Translate(code.data(), code.size(), TranslateOptions{});
+    };
+    ClipProgram clip;
+    auto translated = make(0x80);
+    CHECK(translated.ok && clip.Compile(translated.spirv));
+    ClipProgram::Inputs buffers;
+    uint64_t key = 0, old = 0;
+    CHECK(clip.Test(box, buffers, key) == ClipProgram::Unsupported);
+    float c3[18]{};
+    buffers.c3 = {reinterpret_cast<const uint8_t*>(c3), sizeof c3};
+    c3[16] = 1;
+    c3[17] = 2.05f;
+    CHECK(clip.Test(box, buffers, old) == ClipProgram::Keep);
+    for (float x : {-3.f, 3.f}) {
+        c3[17] = x;
+        CHECK(clip.Test(box, buffers, key) == ClipProgram::Outside && key != old);
+    }
+    c3[16] = -4;
+    CHECK(clip.Test(box, buffers, key) == ClipProgram::Keep);
+    c3[17] = NAN;
+    CHECK(clip.Test(box, buffers, key) == ClipProgram::Unsupported);
+    std::string report;
+    CHECK(clip.Compile(translated.spirv, &report));
+    CHECK(!clip.Compile(make(0x90).spirv, &report));  // second attribute not in bounds
+    CHECK(report.find("X:") != std::string::npos && report.find("location=1") != std::string::npos);
+    CHECK(report.find("OpAccessChain") != std::string::npos);
+    // Minimal instruction stream for the analyzer: X = c3[128 + 48 * attr1.x], Y = 0, W = 1.
+    // Exercise the actual masked vec4 address and lane extraction, including high bits.
+    std::vector<uint32_t> palette{SpvMagicNumber, 0, 0, 64, 0};
+    auto inst = [&](SpvOp op, std::initializer_list<uint32_t> args) {
+        palette.push_back((uint32_t(args.size() + 1) << 16) | uint32_t(op));
+        palette.insert(palette.end(), args);
+    };
+    inst(SpvOpDecorate, {1, SpvDecorationLocation, 1});
+    inst(SpvOpDecorate, {2, SpvDecorationBinding, 3});
+    inst(SpvOpDecorate, {3, SpvDecorationBuiltIn, SpvBuiltInPosition});
+    inst(SpvOpVariable, {50, 1, SpvStorageClassInput});
+    inst(SpvOpVariable, {51, 2, SpvStorageClassUniform});
+    inst(SpvOpVariable, {52, 3, SpvStorageClassOutput});
+    uint32_t id = 4;
+    for (uint32_t value : {0u, 1u, 2u, 3u, 4u, 16u, 48u, 128u, 4095u, 0x3f800000u})
+        inst(SpvOpConstant, {53, id++, value});
+    inst(SpvOpLabel, {14});
+    inst(SpvOpAccessChain, {54, 15, 1, 4});
+    inst(SpvOpLoad, {53, 16, 15});
+    inst(SpvOpBitFieldUExtract, {53, 17, 16, 4, 9});
+    inst(SpvOpIMul, {53, 18, 17, 10});
+    inst(SpvOpIAdd, {53, 19, 18, 11});
+    inst(SpvOpShiftLeftLogical, {53, 20, 16, 9});
+    inst(SpvOpIAdd, {53, 21, 20, 19});
+    inst(SpvOpShiftRightLogical, {53, 22, 21, 8});
+    inst(SpvOpBitwiseAnd, {53, 23, 22, 12});
+    inst(SpvOpShiftRightLogical, {53, 24, 21, 6});
+    inst(SpvOpBitwiseAnd, {53, 25, 24, 7});
+    inst(SpvOpAccessChain, {55, 26, 2, 4, 23});
+    inst(SpvOpLoad, {56, 27, 26});
+    inst(SpvOpVectorExtractDynamic, {53, 28, 27, 25});
+    inst(SpvOpAccessChain, {57, 29, 3, 4});
+    inst(SpvOpAccessChain, {57, 30, 3, 5});
+    inst(SpvOpAccessChain, {57, 31, 3, 7});
+    inst(SpvOpStore, {29, 28});
+    inst(SpvOpStore, {30, 4});
+    inst(SpvOpStore, {31, 13});
+    CHECK(clip.Compile(palette) && clip.IndexedTransform());
+    CHECK(clip.Test(box, buffers, key) == ClipProgram::Unsupported);
+    struct Vertex { float x, y, z; uint32_t index; };
+    Vertex verts[2]{{0, 0, 0, 0}, {1, 1, 1, 0xabcd1001}};
+    ClipProgram::Groups groups;
+    const auto* data = reinterpret_cast<const uint8_t*>(verts);
+    float uniforms[45]{};
+    buffers.c3 = {reinterpret_cast<const uint8_t*>(uniforms), sizeof uniforms};
+    for (unsigned width : {1u, 2u, 4u}) {
+        CHECK(ClipProgram::GroupVertices(groups, data, sizeof verts, 16, 12, width));
+        CHECK(groups.size() == 2 && groups[1].selector == 1);
+        uniforms[32] = uniforms[44] = 3;
+        CHECK(clip.Test(groups, buffers, old) == ClipProgram::Outside);
+        uniforms[44] = 4;
+        CHECK(clip.Test(groups, buffers, key) == ClipProgram::Outside && key != old);
+        uniforms[44] = -3;
+        CHECK(clip.Test(groups, buffers, key) == ClipProgram::Keep);
+    }
+    buffers.c3.size--;
+    CHECK(clip.Test(groups, buffers, key) == ClipProgram::Unsupported);
+    CHECK(!ClipProgram::GroupVertices(groups, data, sizeof verts - 1, 16, 12, 4) && groups.empty());
+    auto branch = translated.spirv;
+    branch.insert(branch.begin() + 5, {(2u << 16) | SpvOpBranch, 1u});
+    CHECK(!clip.Compile(branch, &report));
+    CHECK(report.find("word=5") != std::string::npos && report.find("OpBranch") != std::string::npos);
+    CHECK(clip.Test(box, buffers, key) == ClipProgram::Unsupported);
+    translated.spirv.pop_back();
+    translated.spirv.push_back(0);
+    CHECK(!clip.Compile(translated.spirv, &report));
+    CHECK(report.find("instruction length") != std::string::npos);
+    points[4] = NAN;
+    CHECK(!box.Build(reinterpret_cast<const uint8_t*>(points), sizeof points, 16));
+
+    Proof proof;
+    proof.Observe(8);
+    proof.Observe(8);
+    proof.Observe(9);
+    CHECK(!proof.Ready());
+    proof.Observe(10);
+    CHECK(proof.Ready());
+    proof.tested = 10;
+    proof.Result(false);
+    CHECK(!proof.CanSkip(12));
+    proof.Result(false);
+    CHECK(proof.CanSkip(13));
+    CHECK(!proof.CanSkip(130));
+    auto moved = proof;
+    moved.Observe(15);
+    CHECK(!moved.CanSkip(15) && moved.empty == 0);
+    proof.pending = true;
+    CHECK(!proof.CanSkip(14));
+    proof.Result(true);
+    proof.Result(false);
+    CHECK(!proof.CanSkip(15));
+}
+
+static void TestWater() {
+    using namespace dsr::hle::nvn::water;
+    for (int mode : {-1, 0, 1, 2, 3, 4}) {
+        auto plan = ForMode(mode);
+        CHECK(plan.resolve == (mode == 1));
+        CHECK(plan.full == (mode == 2 || mode == 3));
+        CHECK(plan.reflections == (mode == 3));
+    }
+    for (unsigned w : {640u, 960u}) {
+        unsigned h = w * 9 / 16;
+        float dims[] = {float(w), float(h), 1.f / w, 1.f / h};
+        CHECK(!ScaleSurface(dims, w + 1, h));
+        CHECK(ScaleSurface(dims, w, h));
+        CHECK(dims[0] == 2 * w && dims[1] == 2 * h);
+        CHECK(dims[2] == 0.5f / w && dims[3] == 0.5f / h);
+        CHECK(!ScaleSurface(dims, w, h));
+        dims[3] = 1.f;
+        CHECK(!ScaleSurface(dims, w * 2, h * 2));
+    }
+}
+
+int RunReflectionCheckTests();  // reflection_check_tests.cpp
+int RunSharpUseTests();  // sharp_use_tests.cpp
+
 int main() {
+    TestWater();
+    TestReflection();
+    g_failures += RunReflectionCheckTests();
     struct T { const char* name; void (*fn)(); } tests[] = {
         {"area_background", TestAreaBackground},
         {"movie_source", TestMovieSource},
@@ -2180,6 +2346,11 @@ int main() {
         int before = g_failures;
         t.fn();
         printf("%-20s %s\n", t.name, g_failures == before ? "ok" : "FAILED");
+    }
+    {
+        const int failed = RunSharpUseTests();
+        g_failures += failed;
+        printf("%-20s %s\n", "sharp_use", failed ? "FAILED" : "ok");
     }
 #if !defined(__aarch64__)
     printf("%-20s skipped (not arm64)\n", "abi_arm64");

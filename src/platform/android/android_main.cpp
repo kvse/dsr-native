@@ -370,7 +370,15 @@ int ReportAchievementImpl(int index) {
     return result;
 }
 
+tm g_log_time{};
 int CreateUserFileImpl(const char* name, const char* mime_type) {
+    // Match only reflection diagnostics to the run log, including cache hits after startup.
+    char run[32];
+    std::string scoped;
+    if (!strncmp(name, "r3d_", 4) && strftime(run, sizeof(run), "dsr_%Y%m%d_%H%M%S_", &g_log_time)) {
+        scoped = std::string(run) + name;
+        name = scoped.c_str();
+    }
     if (!g_app_for_files) return -1;
     std::string why;
     if (!g_log_dir.empty()) {
@@ -384,7 +392,6 @@ int CreateUserFileImpl(const char* name, const char* mime_type) {
 }
 
 // The run log's start time (names the logcat file) and whether it went through MediaStore (Download/DSRNative/logs).
-tm g_log_time{};
 bool g_log_via_media_store = false;
 
 // After the settings are read (detailed_logs, see RuntimeConfig). Always: the logcat mirror is started (its file named
@@ -488,6 +495,7 @@ void SetupLogFile(android_app* app) {
     localtime_r(&now, &t);
     char name[64];
     strftime(name, sizeof(name), "dsr_%Y%m%d_%H%M%S.txt", &t);
+    g_log_time = t;
 
     // The run log goes into the app folder's logs/. Not chosen yet (first start of this version, or its files are
     // being moved): the lines are kept until StartGame knows the folder (OpenPendingLog).
@@ -495,7 +503,6 @@ void SetupLogFile(android_app* app) {
     if (app_folder.empty()) {
         dsr::StartLogBuffer();
         g_log_pending_name = name;
-        g_log_time = t;
         return;
     }
     if (app_folder != kDownloadsDir) {
@@ -503,7 +510,6 @@ void SetupLogFile(android_app* app) {
         MakeDirs(dir);
         if (dsr::OpenLogFile((dir + "/" + name).c_str())) {
             g_log_dir = dir;
-            g_log_time = t;
             g_log_via_media_store = false;
             LOGI(kTag, "log file: %s/%s", dir.c_str(), name);
             return;
@@ -517,7 +523,6 @@ void SetupLogFile(android_app* app) {
     if (fd >= 0) {
         dsr::SetLogFileFd(fd);
         LOGI(kTag, "log file: Download/DSRNative/logs/%s (via MediaStore)", name);
-        g_log_time = t;
         g_log_via_media_store = true;
         return;
     }
@@ -951,6 +956,9 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "fxaa")) cfg->fxaa = std::clamp(v, 0, 2);
             else if (!strcmp(key, "fsr")) cfg->fsr = v != 0;
             else if (!strcmp(key, "fsr_half")) cfg->fsr_half = v != 0;
+            else if (!strcmp(key, "reflection_optimizations")) cfg->reflection_optimizations = std::clamp(v, 0, 3);
+            else if (!strcmp(key, "reflections")) cfg->reflections = v == 2 ? 2 : 0;
+            else if (!strcmp(key, "enhanced_water")) cfg->enhanced_water = std::clamp(v, 0, 3);
             else if (!strcmp(key, "shadow_quality")) cfg->shadow_quality = std::clamp(v, 0, 3);
             else if (!strcmp(key, "skip_prepass")) cfg->skip_prepass = std::clamp(v, 0, 2);
             else if (!strcmp(key, "skip_hidden")) cfg->skip_hidden = std::clamp(v, 0, 2);
@@ -1096,7 +1104,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
     LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, depth_discard %d, pvr_safe %d, perf_hints %d, pipeline_preload %d",
          cfg->cpu_scaling, cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu), int(cfg->depth_discard),
          int(cfg->pvr_safe), int(cfg->perf_hints), int(cfg->pipeline_preload));
-    LOGI(kTag, "settings: early_depth %d", int(cfg->early_depth));
+    LOGI(kTag, "settings: early_depth %d, enhanced_water %d, reflection_optimizations %d, reflections %d",
+         int(cfg->early_depth), cfg->enhanced_water, cfg->reflection_optimizations, cfg->reflections);
     if (!g_custom_game_dir.empty()) LOGI(kTag, "settings: game_dir %s", g_custom_game_dir.c_str());
     LOGI(kTag, "settings: touch controls %s, opacity %.2f, camera speed %.2f%s", g_touch.enabled ? "on" : "off",
          g_touch.opacity, g_touch.camera_speed, g_touch.camera_invert ? ", camera inverted" : "");

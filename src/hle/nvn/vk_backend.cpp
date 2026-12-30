@@ -66,9 +66,12 @@
 #endif
 #include "hle/nvn/etc_encode.h"
 #include "hle/nvn/parallel.h"
+#include "hle/nvn/reflection_check.h"
+#include "hle/nvn/reflection_clip.h"
 #include "runtime/runtime.h"
 #include "hle/nvn/layout.h"
 #include "hle/nvn/hud_layout.h"
+#include "hle/nvn/sharp_use.h"
 #include "hle/os/os.h"
 #include "hle/os/write_watch.h"
 #include "hle/nvn/shader/spirv_builder.h"
@@ -618,7 +621,10 @@ struct Image {
     // pending); store_dropped: that pass did not store it (predicted unneeded).
     uint64_t store_key = 0;
     DepthPass depth_pass;
-    bool store_dropped = false;
+    bool store_dropped = false, reflection_drop = false;
+    // State follows the image across command lists and parked image reuse.
+    bool reflection_watch = false, reflection_candidate = false;
+    int reflection_end = 0;
     // Ever had depth written by a fragment shader (gl_FragDepth): depth tests against it are done in the shader.
     bool fragdepth_written = false;
     BcKind bc = BcKind::None;  // block-compressed texture converted on upload (GPU without BC support)
@@ -650,6 +656,7 @@ struct Shader {
     VkShaderModule module = VK_NULL_HANDLE;
     shader::ShaderInfo info;
     std::string error;
+    std::shared_ptr<const water::ClipProgram> reflection_clip;
     std::shared_ptr<XlateJob> job;  // translating in the background (ok false meanwhile)
     shader::ShaderDiskCache::Key disk_key{};
     bool cacheable = false;
@@ -1445,7 +1452,7 @@ public:
         }
     }
     void ProfListEnd() { ProfStamp(""); }  // after the list's last pass: the submission gap is not counted
-    void ProfMark(const std::vector<Image*>& colors, Image* depth, uint32_t w, uint32_t h) {
+    void ProfMark(const std::vector<Image*>& colors, Image* depth, uint32_t w, uint32_t h, bool reflection) {
         if (prof_state_ != kProfRecording) return;
         char label[96];
         const Image* c0 = nullptr;
@@ -1455,7 +1462,9 @@ public:
                 if (!c0) c0 = c;
                 n++;
             }
-        if (c0)
+        if (reflection)
+            snprintf(label, sizeof(label), "water reflection %ux%u", w, h);
+        else if (c0)
             snprintf(label, sizeof(label), "%ux%u fmt %d%s%s", w, h, c0->nvn_format,
                      n > 1 ? (" x" + std::to_string(n)).c_str() : "", depth ? " +depth" : "");
         else if (depth)
@@ -1731,6 +1740,37 @@ public:
                     line += d;
                 }
                 LOGI(kTag, "capture %d samples passed per pass (samples/draws):%s", captures_done_, line.c_str());
+                // Reuse the capture's existing per-draw queries. A zero result can
+                // mean occlusion, alpha rejection or clipping, not necessarily a safe skip.
+                struct Group {
+                    unsigned draws = 0, empty = 0, outside = 0, mismatches = 0;
+                    uint64_t indices = 0, hidden = 0;
+                };
+                std::map<uint64_t, Group> groups;
+                for (size_t q = 0; q < res.size(); ++q) {
+                    const auto& draw = reflection_queries_[q];
+                    if (!draw.vs) continue;
+                    auto& g = groups[draw.vs];
+                    ++g.draws;
+                    g.indices += draw.indices;
+                    if (draw.predicted_outside) {
+                        ++g.outside;
+                        if (res[q]) {
+                            ++g.mismatches;
+                            reflection_cull_disabled_ = true;
+                            LOGW(kTag, "reflection capture veto: q%zu was visible, disabling R3", q);
+                        }
+                    }
+                    if (!res[q]) {
+                        ++g.empty;
+                        g.hidden += draw.indices;
+                    }
+                }
+                for (const auto& [vs, g] : groups)
+                    LOGI(kTag, "water reflection capture: vs %016llx, %u draws, %llu indices, zero samples %u draws "
+                               "(%llu indices), predicted outside %u, mismatches %u",
+                         (unsigned long long)vs, g.draws, (unsigned long long)g.indices, g.empty,
+                         (unsigned long long)g.hidden, g.outside, g.mismatches);
                 // Per draw, for passes of few draws (single objects): did it cover any pixels?
                 std::string per_draw;
                 for (size_t q = 0; q < res.size(); q++) {
@@ -1786,6 +1826,7 @@ public:
         hud_menu_seen_ = false;
         marker_follow_ = 99;
         present_count_++;
+        water_ = {};
         frame_world_draws_ = 0;
         if (frame3d_w_ && (frame3d_w_ != frame3d_logged_w_ || frame3d_h_ != frame3d_logged_h_) && frame3d_logs_ < 100) {
             LOGI(kTag, "docked: the game's 3D picture is %dx%d", frame3d_w_, frame3d_h_);
@@ -2079,6 +2120,10 @@ private:
         for (auto& [a, img] : images_) kill_image(img);
         for (auto& [k, p] : parked_) kill_image(p.img);
         for (auto& [k, e] : sharp_imgs_) kill_image(e.img);
+        kill_image(water_before_);
+        kill_image(water_surface_);
+        kill_image(water_reflection_);
+        kill_image(water_z_);
         kill_image(post_fxaa_img_);
         kill_image(post_fsr_tmp_);
         for (Retired& r : retired_) {
@@ -2159,7 +2204,7 @@ private:
         if (post_set_layout_) vkDestroyDescriptorSetLayout(d, post_set_layout_, nullptr);
         for (auto& [k, sh] : shaders_)
             if (sh.module) vkDestroyShaderModule(d, sh.module, nullptr);
-        for (VkShaderModule m : {post_vs_, post_fsr_vs_})
+        for (VkShaderModule m : {post_vs_, post_fsr_vs_, water_shader_.module})
             if (m) vkDestroyShaderModule(d, m, nullptr);
         for (VkShaderModule m : post_fs_)
             if (m) vkDestroyShaderModule(d, m, nullptr);
@@ -3540,10 +3585,13 @@ private:
                 qi.queryCount = 2;
                 if (vkCreateQueryPool(device_, &qi, nullptr, &sl.ts) != VK_SUCCESS) sl.ts = VK_NULL_HANDLE;
             }
-            if (dsr::GetRuntime().config.skip_hidden) {
+            const auto& query_cfg = dsr::GetRuntime().config;
+            if (query_cfg.skip_hidden || ReflectionControls().cull_check) {
                 VkQueryPoolCreateInfo oi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
                 oi.queryType = VK_QUERY_TYPE_OCCLUSION;
-                oi.queryCount = kOccQueries;
+                sl.reset_probe = true;
+                sl.occ_capacity = query_cfg.skip_hidden ? kOccQueries : kReflectionQueries;
+                oi.queryCount = sl.occ_capacity;
                 if (vkCreateQueryPool(device_, &oi, nullptr, &sl.occ) != VK_SUCCESS) sl.occ = VK_NULL_HANDLE;
             }
             desc_pool_ = MakeDescriptorPool();
@@ -5081,6 +5129,17 @@ private:
             return;
         }
         Begin();
+        if (rendering_ && pass_depth_ && pass_depth_->reflection_watch) {
+            ++reflection_uploads_;
+            if (reflection_upload_logs_ < 24) {
+                ++reflection_upload_logs_;
+                LOGI(kTag, "R2B upload splits the reflection: texture %dx%d format %d, %d levels, %d layers, at %llx, "
+                           "upload %u of this image, %zu bytes, frame %llu, depth image %llu pass=%u segment=%u",
+                     img.width, img.height, img.nvn_format, img.levels, img.layers, (unsigned long long)t.addr,
+                     unsigned(img.upload_gen), needed, (unsigned long long)present_count_,
+                     (unsigned long long)pass_depth_->serial, pass_depth_->depth_pass.count, pass_depth_->depth_pass.segment);
+            }
+        }
         EndRendering();
         if (StreamRemaining() < needed + 1024) Flush();
         std::vector<VkBufferImageCopy> regions;
@@ -5696,14 +5755,18 @@ private:
     }
     // Starts the current slot's command buffer (on the recorder: cmd_ is the recorder's).
     void BeginCommands() {
-        Rec([this, i = slot_](VkCommandBuffer) {
+        // The few reflection queries can stay reset across submissions that used none.
+        auto& slot = slots_[slot_];
+        const bool reset_occ = slot.occ_capacity > kReflectionQueries || slot.reset_probe;
+        slot.reset_probe = false;
+        Rec([this, i = slot_, reset_occ](VkCommandBuffer) {
             cmd_ = slots_[i].cmd;
             InvalidateBoundState();
             vkResetCommandBuffer(cmd_, 0);
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             vkBeginCommandBuffer(cmd_, &bi);
-            if (VkQueryPool occ = slots_[i].occ) vkCmdResetQueryPool(cmd_, occ, 0, kOccQueries);
+            if (reset_occ && slots_[i].occ) vkCmdResetQueryPool(cmd_, slots_[i].occ, 0, slots_[i].occ_capacity);
             if (VkQueryPool ts = slots_[i].ts) {
                 vkCmdResetQueryPool(cmd_, ts, 0, 2);
                 vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ts, 0);
@@ -6236,10 +6299,12 @@ private:
             vkCmdPipelineBarrier(cb, src_stages, dst_stages, 0, 0, nullptr, 0, nullptr, 1, &b);
         });
     }
-    void Transition(Image& img, VkImageLayout to) {
+    void Transition(Image& img, VkImageLayout to, int caller = __builtin_LINE()) {
         // Sampled, copied, cleared by a command...: anything but a pass on it reads (or may read) the depth left.
         if (img.store_key && to != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL && !img.clear_pending)
-            DepthStoreUsed(img, true);
+            DepthStoreUsed(img, true, to == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ? "transfer-src" :
+                                      to == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ? "transfer-dst" : "transition",
+                           caller, int(to));
         if (img.clear_pending) FlushClear(img);
         if (img.layout == to) return;
         RawBarrier(img.image, img.aspect, img.layout, to, uint32_t(img.levels), uint32_t(img.layers));
@@ -6298,7 +6363,8 @@ private:
         // depth_discard: a clear of the whole image (every aspect; one level and layer) overwrites the depth the last
         // pass left without reading it (the game clears its main depth buffer this way about once a frame).
         if (img.store_key)
-            DepthStoreUsed(img, !(img.clear_aspect == img.aspect && img.levels == 1 && img.layers == 1));
+            DepthStoreUsed(img, !(img.clear_aspect == img.aspect && img.levels == 1 && img.layers == 1),
+                           "flush-clear", __LINE__, why);
         img.clear_pending = false;
         // Predicts the next clear of this image: done early (EarlyClear) only if this one cost a pass. A clear done
         // separately with no pass open costs nothing extra, and predicting from it made the prediction stick: the
@@ -6432,6 +6498,12 @@ private:
             return;
         }
         EndRendering();
+        if (img->reflection_watch && reflection_copy_logs_ < 24) {
+            ++reflection_copy_logs_;
+            const TexRef& target = st_.rts[size_t(st_.num_rt)];
+            LOGI(kTag, "R2A direct clear image=%llu aspects=%x level=%u layer=%u",
+                 (unsigned long long)img->serial, unsigned(a), SubLevel(*img, target.level), SubLayer(*img, target.layer));
+        }
         Transition(*img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkClearDepthStencilValue v{std::clamp(c.depth, 0.0f, 1.0f), uint32_t(c.stencil)};
         const TexRef& ref = st_.rts[size_t(st_.num_rt)];
@@ -6474,6 +6546,12 @@ private:
                  sw0, sh0, sr0.x, sr0.y, src.width, src.height, src.nvn_format, (unsigned long long)src.addr, dw0, dh0,
                  dr0.x, dr0.y, dst.width, dst.height, dst.nvn_format, (unsigned long long)dst.addr);
         if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+        if ((src.reflection_watch || dst.reflection_watch) && reflection_copy_logs_ < 24) {
+            ++reflection_copy_logs_;
+            LOGI(kTag, "R2A copy src=%llu region=%d,%d %dx%d dst=%llu region=%d,%d %dx%d",
+                 (unsigned long long)src.serial, s2.x, s2.y, sw, sh,
+                 (unsigned long long)dst.serial, d2.x, d2.y, dw, dh);
+        }
         Transition(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         Transition(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         const bool can_blit = (src.features & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
@@ -6841,6 +6919,7 @@ private:
             pass_breaks_[line]++;
             ended_key_ = rendering_key_;
             ended_line_ = line;
+            if (pass_depth_ && pass_depth_->reflection_watch) pass_depth_->reflection_end = line;
             if (mali_barriers_)
                 for (size_t i = 0; i < pass_color_count_; i++) {
                     Image* c = pass_colors_[i];
@@ -6922,11 +7001,48 @@ private:
     uint64_t depth_stores_ = 0, depth_unneeded_ = 0, depth_dropped_ = 0, depth_mispredicted_ = 0;
     double depth_dropped_mb_ = 0, depth_unneeded_mb_ = 0;
     static double DepthMb(const Image& img) { return double(img.width) * img.height * 4.0 / (1024.0 * 1024.0); }
-    void DepthStoreUsed(Image& img, bool needed) {
+    // The reflection experiments, one switch each (reflection_check.h). Depth stays stored: a texture upload can
+    // split the pass after its depth was judged unused (#782). Culling only checks its predictions, it skips nothing.
+    static constexpr water::DepthMode kReflectionDepth = water::DepthMode::Simulate;
+    static constexpr water::CullMode kReflectionCull = water::CullMode::Verify;
+    static constexpr bool kReflectionExport = true;  // the translated vertex shaders, for replaying offline
+    static water::Controls ReflectionControls() {
+        return water::ControlsFor(dsr::GetRuntime().config.reflection_optimizations, kReflectionDepth, kReflectionCull);
+    }
+    unsigned watched_ = 0, candidates_ = 0, dependencies_ = 0, conflicts_ = 0;
+    unsigned dependency_logs_ = 0, conflict_logs_ = 0, reflection_copy_logs_ = 0;
+    unsigned reflection_uploads_ = 0, reflection_upload_logs_ = 0;
+    void DepthStoreUsed(Image& img, bool needed, const char* use, int caller, int detail = -1, int stage = -1) {
+        if (img.reflection_watch) {
+            img.reflection_watch = false;
+            if (needed) {
+                ++dependencies_;
+                if (img.reflection_candidate) ++conflicts_;
+                // Reserve a separate budget for conflicts after the 60-pass warmup.
+                unsigned& logged = img.reflection_candidate ? conflict_logs_ : dependency_logs_;
+                if (logged < 24) {
+                    ++logged;
+                    const auto& p = img.depth_pass;
+                    LOGI(kTag, "R2A candidate=%d image=%llu %dx%d fmt=%d aspects=%x key=%llx frame=%llu->%llu "
+                               "pass=%u segment=%u end=%d active=%d use=%s caller=%d layout=%d detail=%d "
+                               "clear=%x level=%d layer=%d stage=%d shader=%016llx",
+                         int(img.reflection_candidate), (unsigned long long)img.serial, img.width, img.height,
+                         int(img.vk_format), unsigned(img.aspect), (unsigned long long)img.store_key,
+                         (unsigned long long)p.frame, (unsigned long long)present_count_, p.count, p.segment,
+                         img.reflection_end, int(rendering_ && pass_depth_ == &img), use, caller, int(img.layout),
+                         detail, unsigned(img.clear_aspect), int(img.clear_level), int(img.clear_layer), stage,
+                         (unsigned long long)(stage >= 0 && st_.program[stage] ? st_.program[stage]->hash : 0));
+                }
+            }
+        }
         DepthSlot& sl = depth_slots_[img.store_key];
         if (needed) {
             if (img.store_dropped) {
                 depth_mispredicted_++;
+                if (img.reflection_drop) {
+                    reflection_depth_disabled_ = true;
+                    LOGW(kTag, "water reflection: unexpected depth read, disabling reflection discard");
+                }
                 // Often a one-off (the frame's passes change at a load or a menu): stored again for a while, for
                 // good after the 4th time (Thor log: the main depth's drop stopped for the whole run by one at the
                 // first load).
@@ -6943,26 +7059,49 @@ private:
         img.store_key = 0;
         img.store_dropped = false;
     }
-    VkAttachmentStoreOp DepthStoreOp(Image& depth) {
+    VkAttachmentStoreOp DepthStoreOp(Image& depth, bool reflection, bool clear) {
         // The pass's identity: which of this image's passes this frame (passes resumed after a split not counted,
         // so a split elsewhere does not renumber the rest), and which part of it (0, or the part after the n-th
         // split: only the last part's depth can go unread).
         const uint64_t key = depth.depth_pass.Begin(depth.serial, present_count_, begin_resumed_);
         depth.store_key = key;
-        depth.store_dropped = false;
+        depth.store_dropped = depth.reflection_drop = false;
         depth_stores_++;
-        if (!dsr::GetRuntime().config.depth_discard || capture_active_ || depth.depth_exported)
+        if (reflection) ++reflection_stats_.passes;
+        const auto& cfg = dsr::GetRuntime().config;
+        const water::Controls controls = ReflectionControls();
+        const bool targeted = reflection && controls.depth_watch;
+        if ((!targeted && !cfg.depth_discard) || capture_active_ || depth.depth_exported)
             return VK_ATTACHMENT_STORE_OP_STORE;
+        if (targeted && !controls.depth_drop) {
+            depth.reflection_watch = true;
+            depth.reflection_end = 0;
+            depth.reflection_candidate = false;
+            ++watched_;
+        }
         auto it = depth_slots_.find(key);
-        if (it == depth_slots_.end() || it->second.never || it->second.unneeded_run < (30u << (2 * it->second.misses)))
+        if (it == depth_slots_.end() || it->second.never) return VK_ATTACHMENT_STORE_OP_STORE;
+        if (targeted) {
+            if (reflection_depth_disabled_ || depth.levels != 1 || depth.layers != 1 ||
+                !water::DiscardDepth(it->second.unneeded_run, it->second.misses, clear, begin_resumed_))
+                return VK_ATTACHMENT_STORE_OP_STORE;
+            if (!water::DropsDepth(controls, true)) {
+                depth.reflection_candidate = true;
+                ++candidates_;
+                return VK_ATTACHMENT_STORE_OP_STORE;
+            }
+            depth.reflection_drop = true;
+            ++reflection_stats_.drops;
+        } else if (it->second.unneeded_run < (30u << (2 * it->second.misses))) {
             return VK_ATTACHMENT_STORE_OP_STORE;
+        }
         depth.store_dropped = true;
         depth_dropped_++;
         depth_dropped_mb_ += DepthMb(depth);
         return VK_ATTACHMENT_STORE_OP_DONT_CARE;
     }
 
-    bool EnsureRendering(const std::vector<Image*>& colors, Image* depth, VkExtent2D* extent) {
+    bool EnsureRendering(const std::vector<Image*>& colors, Image* depth, VkExtent2D* extent, bool reflection) {
         std::vector<uint64_t>& key = scratch_rendering_key_;
         key.clear();
         for (size_t i = 0; i < colors.size(); i++) {
@@ -7004,7 +7143,7 @@ private:
         FlushLateDepth();
         EarlyDepthCopy(depth);
         FlushEarlyClears(&colors, depth);
-        ProfMark(colors, depth, w, h);
+        ProfMark(colors, depth, w, h, reflection);
         if (depth && depth->depth_exported && dsr::GetRuntime().config.lrz_workaround) LrzTouch(*depth);
         // An image the previous pass rendered to, used again here in the same layout, gets no layout transition
         // and so had no barrier: without one the GPU may run the passes overlapped. On tiled GPUs (Adreno) a
@@ -7116,8 +7255,10 @@ private:
                 da.clearValue = depth->clear_value;
             }
             // depth_discard: the depth the last pass on this image left: needed if this pass loads it.
-            if (depth->store_key) DepthStoreUsed(*depth, da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
-            da.storeOp = DepthStoreOp(*depth);
+            if (depth->store_key)
+                DepthStoreUsed(*depth, da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD,
+                               begin_resumed_ ? "resume" : "attachment", __LINE__, int(da.loadOp));
+            da.storeOp = DepthStoreOp(*depth, reflection, da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
             NoteWritten(depth);
             depth->written = true;
             depth->cpu_source = false;
@@ -7241,6 +7382,33 @@ private:
         j.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         j.done.store(true, std::memory_order_release);
     }
+    // Limit variants per shader, so one program cannot crowd out the others.
+    std::map<uint64_t, std::set<uint64_t>> reflection_modules_;
+    void ExportReflection(uint64_t hash, const std::vector<uint32_t>& words, const std::string& report) {
+        auto& variants = reflection_modules_[hash];
+        if (variants.size() >= 4) return;
+        uint64_t id = 14695981039346656037ull;
+        for (uint32_t w : words) id = (id ^ w) * 1099511628211ull;
+        if (!variants.insert(id).second) return;
+        char name[80];
+        snprintf(name, sizeof(name), "r3d_%016llx_%016llx.spv", (unsigned long long)hash, (unsigned long long)id);
+        LOGI(kTag, "R3D %s words=%zu %s", name, words.size(), report.c_str());
+        if (words.empty() || words.size() > 262144) {
+            LOGW(kTag, "R3D invalid export size: %s", name);
+            return;
+        }
+        int fd = dsr::platform::CreateUserFile(name, "application/octet-stream");
+        size_t left = words.size() * sizeof(uint32_t);
+        const char* data = reinterpret_cast<const char*>(words.data());
+        while (fd >= 0 && left) {
+            ssize_t n = write(fd, data, left);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            data += n;
+            left -= size_t(n);
+        }
+        if (fd < 0 || close(fd) != 0 || left) LOGW(kTag, "R3D export failed: %s", name);
+    }
     void MakeModule(const ShaderCode& code, Shader& s, const shader::TranslateResult& r) {
         if (!r.ok) {
             s.error = r.error;
@@ -7257,6 +7425,19 @@ private:
             return;
         }
         s.info = r.info;
+        if (r.info.stage == shader::Stage::Vertex && water::ReflectionProgram(code.hash) &&
+            ReflectionControls().cull_check) {
+            auto clip = std::make_shared<water::ClipProgram>();
+            std::string report;
+            if (clip->Compile(r.spirv, kReflectionExport ? &report : nullptr)) s.reflection_clip = clip;
+            if (kReflectionExport) {
+                report += " inputs=" + std::to_string(r.info.input_mask) + " cbuffers=" + std::to_string(r.info.cbuf_mask);
+                ExportReflection(code.hash, r.spirv, report);
+            }
+            LOGI(kTag, "water reflection VS %016llx: %s (%u nodes), uniform byte offsets:%s",
+                 (unsigned long long)code.hash, s.reflection_clip ? "traced clip coordinates" : "unsupported, always draw",
+                 unsigned(clip->Size()), clip->UniformOffsets().c_str());
+        }
         s.ok = true;
         if (++shaders_translated_ <= 8 || shaders_translated_ % 100 == 0)
             LOGI(kTag, "shader %s %016llx ready (%u instructions); %d so far (%llu loaded from the disk cache)",
@@ -7658,6 +7839,224 @@ private:
     std::vector<uint64_t> scratch_rendering_key_;
     VertexInput scratch_vin_;
 
+    // Follow the game's plane -> reflection -> reduced plane -> material -> composite
+    // sequence. The same targets are recycled for other effects. Never resize a guest image.
+    struct WaterFrame {
+        uint64_t address = 0, plane = 0, reduced = 0, surface = 0, reflection = 0;
+        int w = 0, h = 0;
+        bool before = false, full = false;
+    } water_;
+    struct WaterDraw {
+        VkExtent2D original{};
+        Image* plane = nullptr;
+        Image* sample = nullptr;
+        uint64_t surface = 0;
+        bool full = false, resolve = false, composite = false, mirror = false, skip = false;
+    };
+    Shader water_shader_;
+    Image water_before_, water_surface_, water_reflection_, water_z_;
+    uint64_t reflection_source_ = 0;
+    unsigned reflections_blank_ = 0, reflection_draws_skipped_ = 0;  // settings `reflections` 2
+    uint64_t reflection_indices_skipped_ = 0;
+    bool reflection_depth_disabled_ = false, reflection_cull_disabled_ = false;
+    struct ReflectionStats {
+        unsigned passes = 0, drops = 0, draws = 0, large = 0, checked = 0, outside = 0;
+        unsigned culled = 0;
+        uint64_t indices = 0, large_indices = 0, saved = 0;
+        // Large draws never compared with the view, by reason.
+        unsigned state = 0, unverified = 0, build_wait = 0, layout = 0, group_limit = 0, bad_data = 0, no_program = 0,
+                 uniforms = 0;
+        // Why a draw predicted outside could not be skipped yet under the rules for real skipping.
+        unsigned new_mesh = 0, gap = 0, moved = 0, warming = 0, pending = 0, visible = 0, cooldown = 0, no_slot = 0;
+        unsigned would_skip = 0;
+        uint64_t would_save = 0;
+        // Verification samples not made: repeats of a view checked in the last two seconds, over the frame's budget.
+        unsigned repeats = 0, over_budget = 0, lost = 0;
+        unsigned lookups = 0, hits = 0, builds = 0, resets = 0;
+        struct Program {
+            unsigned checked = 0, outside = 0, issued = 0, empty = 0, visible = 0, fresh = 0;
+            unsigned control = 0, control_visible = 0;
+            uint64_t outside_indices = 0;
+        } programs[water::kPrograms];
+        water::CostSample total, test, group;
+    } reflection_stats_;
+    // One of the slot's reflection queries. `proof` is set only for the kind that may allow a skip later.
+    struct ReflectionCheck {
+        water::CheckKind kind = water::CheckKind::Control;
+        int program = -1;
+        uint64_t key = 0, proof = 0;
+        int count = 0;
+        uint64_t frame = 0;
+    };
+    static constexpr uint32_t kReflectionQueries = 8;     // per submission
+    static constexpr unsigned kReflectionCostEvery = 16;  // the clock is read for one check in 16 (0 = never)
+    double reflection_clock_ns_ = -1;                     // what reading the clock itself costs
+    unsigned reflection_contradiction_logs_ = 0;
+    uint64_t reflection_report_frame_ = 0;
+    water::Motion reflection_motion_;
+    water::Coverage reflection_coverage_;
+    water::CheckBudget reflection_budget_;
+    unsigned water_planes_ = 0, water_edges_ = 0, water_full_ = 0, water_mirrors_ = 0;
+
+    bool WaterTarget(Image& out, const Image& src, int w, int h) {
+        if (out.image && out.width == w && out.height == h && out.vk_format == src.vk_format &&
+            out.nvn_format == src.nvn_format) return true;
+        if (out.image) DestroyImage(out);
+        out = Image{};
+        out.width = w;
+        out.height = h;
+        out.nvn_format = src.nvn_format;
+        out.vk_format = src.vk_format;
+        out.twin = src.twin;
+        out.aspect = src.aspect;
+        out.features = src.features;
+        if (!AllocImage(out, false, src.mutable_fmt, &out.image, &out.memory)) {
+            LogOnce("water", "enhanced water allocation failed, keeping original target");
+            out = Image{};
+            return false;
+        }
+        out.serial = ++image_serial_;
+        LOGI(kTag, "enhanced water: allocated %dx%d format %d", w, h, out.nvn_format);
+        return true;
+    }
+
+    bool WaterShader() {
+#ifdef DSR_HAVE_FSR1
+        if (water_shader_.ok) return true;
+        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        ci.codeSize = sizeof kWaterFragSpv;
+        ci.pCode = reinterpret_cast<const uint32_t*>(kWaterFragSpv);
+        if (vkCreateShaderModule(device_, &ci, nullptr, &water_shader_.module) != VK_SUCCESS) return false;
+        auto& info = water_shader_.info;
+        info.stage = shader::Stage::Fragment;
+        info.texture_mask = 7;
+        info.output_mask = 1;
+        info.uses_discard = true;
+        for (int i = 0; i < 3; ++i) info.texture_dim[i] = shader::TexDim::D2;
+        water_shader_.ok = true;
+#endif
+        return water_shader_.ok;
+    }
+
+    void WaterBefore(Image& z) {
+        if (!WaterShader() || !WaterTarget(water_before_, z, z.width, z.height)) return;
+        EndRendering();
+        Transition(z, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        Transition(water_before_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageCopy c{};
+        c.srcSubresource = c.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+        c.extent = {uint32_t(z.width), uint32_t(z.height), 1};
+        Rec([c, si = z.image, di = water_before_.image](VkCommandBuffer cb) {
+            vkCmdCopyImage(cb, si, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, di,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        });
+        water_before_.written = water_.before = true;
+    }
+
+    void PrepareWater(int mode, const DrawParams& p, std::vector<Image*>& colors, Image*& z,
+                      Shader*& fs, bool shader_test, WaterDraw& d) {
+        constexpr uint64_t plane = 0x4c6718d0693d2a7fULL, material = 0x50187202f97cd66cULL;
+        constexpr uint64_t composite = 0x8801d1d8f9f8273bULL;
+        const uint64_t frag = st_.program[1] ? st_.program[1]->hash : 0;
+        const auto plan = water::ForMode(mode);
+        const bool quad = st_.program[0]->hash == plane && p.count == 4 && p.index_type >= 0;
+        auto& f = water_;
+        if (!quad && !(f.plane && !f.reduced) && frag != composite) return;
+        if (colors.size() > 1 && std::any_of(colors.begin() + 1, colors.end(), [](Image* i) { return i; })) return;
+        Image* c = colors.empty() ? nullptr : colors[0];
+        if (quad && !c && z && st_.depth.depth_test && st_.depth.depth_write && z->layers == 1) {
+            if (f.plane && z->width * 2 == f.w && z->height * 2 == f.h) {
+                f.reduced = z->serial;
+            } else if (z->written && !z->clear_pending && z->width == game_w_ && z->height == game_h_) {
+                f = {};
+                f.address = z->addr;
+                f.plane = z->serial;
+                f.w = z->width;
+                f.h = z->height;
+                ++water_planes_;
+                if (plan.resolve) WaterBefore(*z);
+            }
+            return;
+        }
+        if (!f.plane || !c || c->layers != 1) return;
+        // Learn the reflection from the material's actual binding. Leave the first frame
+        // at original resolution, including after the game recreates the target.
+        if (!f.reduced && reflection_source_ && c->serial == reflection_source_ && z &&
+            c->width * 4 == f.w && c->height * 4 == f.h && z->width == c->width && z->height == c->height) {
+            d.mirror = true;
+            // Into an image of our own: larger (Ultra), or empty (settings `reflections` 2: nothing is drawn, the
+            // water shows the colour the game clears its reflection to).
+            const bool off = dsr::GetRuntime().config.reflections == 2;
+            if (!plan.reflections && !off) return;
+            if (!f.reflection) {
+                const int w = plan.reflections ? f.w / 2 : c->width, h = plan.reflections ? f.h / 2 : c->height;
+                if (!WaterTarget(water_reflection_, *c, w, h) || !WaterTarget(water_z_, *z, w, h)) return;
+                // Starts from the clear the game made, also when that was carried out already (EarlyClear).
+                auto start = [](Image& dst, const Image& src, VkClearValue none) {
+                    dst.written = false;
+                    dst.clear_pending = true;
+                    dst.clear_value = src.clear_aspect ? src.clear_value : none;
+                    dst.clear_aspect = dst.aspect;
+                };
+                VkClearValue black{}, far{};
+                far.depthStencil = {1.0f, 0};
+                if (!off) {
+                    start(water_reflection_, *c, black);
+                    start(water_z_, *z, far);
+                } else {
+                    // Cleared once, and again only when the game's clear colour changes.
+                    const VkClearValue v = c->clear_aspect ? c->clear_value : black;
+                    if (!water_reflection_.written ||
+                        memcmp(&v.color, &water_reflection_.clear_value.color, sizeof(v.color)))
+                        start(water_reflection_, *c, black);
+                    water_reflection_.written = true;
+                    ++reflections_blank_;
+                }
+                f.reflection = c->serial;
+            }
+            if (off) {
+                d.skip = true;
+                return;
+            }
+            if (plan.reflections) d.original = {uint32_t(c->width), uint32_t(c->height)};
+            colors[0] = &water_reflection_;
+            z = &water_z_;
+            return;
+        }
+        if (!f.reduced || (frag != material && frag != composite)) return;
+        auto it = images_.find(f.address);
+        if (it == images_.end() || it->second.serial != f.plane || it->second.clear_pending) return;
+        d.plane = &it->second;
+        BoundTexture bt = st_.textures[1][0];
+        if (!bt.valid) bt = HandleFromUniforms(1, 0);
+        Image* input = bt.valid ? FindImage(bt.texture) : nullptr;
+        if (!input) return;
+        if (quad && frag == material && z && z->serial == f.reduced &&
+            c->width * 2 == f.w && c->height * 2 == f.h && st_.depth.depth_test &&
+            !st_.depth.depth_write && !st_.depth.stencil_test && !(st_.color.blend_enable & 1)) {
+            d.surface = c->serial;
+            reflection_source_ = input->serial;
+            if (f.reflection == input->serial && water_reflection_.written) d.sample = &water_reflection_;
+            if (plan.full && WaterTarget(water_surface_, *c, f.w, f.h)) {
+                d.original = {uint32_t(c->width), uint32_t(c->height)};
+                d.full = true;
+                // A transparent clear replaces the half-size background copy. The
+                // original alpha-blended composite keeps the scene on dry pixels.
+                if (!f.full) water_surface_.written = false;
+                colors[0] = &water_surface_;
+                z = shader_test ? nullptr : d.plane;
+            }
+        } else if (frag == composite && !z && (st_.color.blend_enable & 1) && f.surface && input->serial == f.surface &&
+                   c->width == f.w && c->height == f.h) {
+            d.composite = true;
+            if (f.full) d.sample = &water_surface_;
+            else if (f.before) {
+                d.resolve = true;
+                fs = &water_shader_;
+            }
+        }
+    }
+
     void Draw(const DrawParams& p) {
         phase_timing_ = (drawn_ & 7) == 0;
         Phase(-1);
@@ -7965,7 +8364,7 @@ private:
                 if (Projection2D(&sx, &sy) && std::fabs(sx - 2.0f / 1280.0f) < 1e-6f && std::fabs(sy + 2.0f / 720.0f) < 1e-6f)
                     why = "a HUD draw";
             }
-            if (!why && only && st_.program[1])
+            if (!why && only && st_.program[1] && sharp_use_.MustLook())
                 for (uint32_t slot = 0; slot < 32 && !why; slot++) {
                     if (!((fs->info.texture_mask | fs->info.shadow_mask) >> slot & 1)) continue;
                     BoundTexture bt = st_.textures[1][slot];
@@ -8002,6 +8401,16 @@ private:
             }
         }
 
+        WaterDraw water;
+        const int water_mode = dsr::GetRuntime().config.enhanced_water;
+        if (!sharp_src && !debug_fx) PrepareWater(water_mode, p, colors, depth, fs, shader_depth_test, water);
+        if (water.skip) {
+            ++reflection_draws_skipped_;
+            reflection_indices_skipped_ += uint64_t(p.count) * p.instances;
+            drawn_++;  // keeps the phase timing's one in 8 draws even
+            return;
+        }
+
         Phase(1);
         // ---- textures (uploads and layout changes happen outside rendering) ---------------------------------
         std::vector<TexWrite>& tex_writes = scratch_tex_writes_;  // members: no allocation per draw
@@ -8014,18 +8423,24 @@ private:
                 if (!plain && !shadow) continue;
                 BoundTexture bt = st_.textures[stage][slot];
                 Image* img = nullptr;
-                if (shader_depth_test && stage == 1 && slot == 31 && depth) {
+                if (water.resolve && stage == 1 && (slot == 1 || slot == 2)) {
+                    bt = BoundTexture{};
+                    for (int k = 0; k < 4; k++) bt.texture.tex.swizzle[k] = uint8_t(2 + k);
+                    bt.sampler.min_filter = bt.sampler.mag_filter = 0;
+                    img = slot == 1 ? &water_before_ : water.plane;
+                } else if (shader_depth_test && stage == 1 && slot == 31 && (depth || water.full)) {
                     // The depth copy the shader tests against (TranslateOptions::depth_test_func).
                     bt = BoundTexture{};
                     bt.valid = true;
                     bt.texture = st_.rts[size_t(st_.num_rt)];
                     for (int k = 0; k < 4; k++) bt.texture.tex.swizzle[k] = uint8_t(2 + k);
-                    img = DepthSnapshot(*depth, st_.rts[size_t(st_.num_rt)]);
+                    img = water.full ? water.plane : DepthSnapshot(*depth, st_.rts[size_t(st_.num_rt)]);
                     if (!img) return Skip("no depth copy for the shader depth test");
                     shader_depth_draws_++;
                 } else {
                     if (!bt.valid) bt = HandleFromUniforms(stage, slot);
-                    img = bt.valid ? GetImage(bt.texture, true) : nullptr;
+                    img = stage == 1 && slot == 0 && water.sample ? water.sample :
+                          bt.valid ? GetImage(bt.texture, true) : nullptr;
                 }
                 if (!img) {
                     // Missing or unsupported texture: draw with a white stand-in rather than dropping the
@@ -8048,13 +8463,15 @@ private:
                     }
                 for (Image* c : colors)
                     if (c == img) return Skip("texture is also a render target");
-                if (img != depth && IsDepthFormat(img->nvn_format) && (dsr::GetRuntime().config.hole_test & 16)) {
+                if (img != depth && IsDepthFormat(img->nvn_format) && (dsr::GetRuntime().config.hole_test & 16) &&
+                    !water.resolve && !water.full) {
                     // `hole_test` 16 (square holes): depth textures are read from a copy made after their last
                     // render pass, instead of directly.
                     Image* copy = SampledCopy(*img, bt.texture);
                     if (copy) img = copy;
                 }
-                if (img->store_key) DepthStoreUsed(*img, true);  // read as a texture
+                if (img->store_key)
+                    DepthStoreUsed(*img, true, depth == img ? "snapshot" : "sample", __LINE__, int(slot), stage);
                 if (depth == img) {
                     // Sampling the bound depth buffer (soft particles, fog): read a snapshot copy instead.
                     img = DepthSnapshot(*depth, st_.rts[size_t(st_.num_rt)]);
@@ -8140,7 +8557,7 @@ private:
                                            view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
             }
         }
-        if (manual_filter && st_.program[1]) {
+        if (manual_filter && !water.resolve && st_.program[1]) {
             // The variant of the pixel shader that filters those slots itself: same resources, same layout.
             shader::TranslateOptions mopt = fopt;
             mopt.manual_filter_mask = manual_filter;
@@ -8196,6 +8613,7 @@ private:
                 tex_writes.push_back({uint32_t(stage), 96 + slot, {VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL}});
             }
         }
+        water::ClipProgram::Inputs clip_inputs;
         Phase(2);
         // ---- uniform data ------------------------------------------------------------------------------------
         const bool dyn_stage[2] = {DynamicUniforms(vs->info), DynamicUniforms(fs->info)};
@@ -8222,6 +8640,10 @@ private:
                     else
                         size = 0;
                 }
+                if (water.mirror && !stage && vs->reflection_clip) {
+                    if (n == 3) clip_inputs.c3 = {src, size};
+                    if (n == kCompilerConstants) clip_inputs.c1 = {src, size};
+                }
                 VkDescriptorBufferInfo bi{stream_, zero_offset_, kMaxUniformRange};
                 if (src && size) {
                     // Pad to 16 bytes from guest memory when possible (the shader reads whole vec4s).
@@ -8247,7 +8669,20 @@ private:
                         }
                         exposure_last_ = ge;
                     }
-                    if (scale_exposure) {
+                    // The water material uses fs c3[164] for screen coordinates. Only
+                    // replace a matching dimensions tuple in this draw's private upload.
+                    if (water.full && stage == 1 && n == 3 && size >= 165 * 16) {
+                        off = StreamAlloc(padded, ubo_align);
+                        if (off != VK_WHOLE_SIZE) {
+                            memset(stream_ptr_ + off, 0, padded);
+                            memcpy(stream_ptr_ + off, src, size);
+                            auto* tuple = stream_ptr_ + off + 164 * 16;
+                            float dims[4];
+                            memcpy(dims, tuple, sizeof dims);
+                            if (water::ScaleSurface(dims, water.original.width, water.original.height))
+                                memcpy(tuple, dims, sizeof dims);
+                        }
+                    } else if (scale_exposure) {
                         off = StreamAlloc(padded, ubo_align);
                         if (off != VK_WHOLE_SIZE) {
                             memset(stream_ptr_ + off, 0, padded);
@@ -8307,6 +8742,8 @@ private:
         // the GPU applies the base vertex. Needs u16/u32 indices (or none), a topology Vulkan has, and bound
         // vertex buffers of a reasonable size. Otherwise indices are scanned and rewritten (slow path).
         std::vector<uint32_t> expanded;  // converted index list (slow path)
+        ReflectionCheck reflection_check;  // program < 0: no query wanted
+        bool predicted_outside = false;
         const uint64_t geo_resets_before = geo_resets_;
         VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         bool use_indices = false, fast = false;
@@ -8387,6 +8824,11 @@ private:
                         index_buf = stream_;
                     }
                     if (index_off == VK_WHOLE_SIZE) return Skip("index data too large");
+                    if (water.mirror && geo_resets_ == geo_resets_before && geo_buf_ &&
+                        index_buf == geo_buf_ && vb_bufs[0] == geo_buf_ &&
+                        CullReflection(p, vin, *vs, *fs, clip_inputs, vmin, vmax, isz, vb_offsets[0], index_off,
+                                       reflection_check, predicted_outside))
+                        return;
                 }
                 fast_draws_++;
             }
@@ -8531,7 +8973,7 @@ private:
         Phase(5);
         // ---- queue the draw: the recorder thread builds its descriptor sets and records it --------------------
         first_draw_ = {&p, fs, modes, depth != nullptr, shader_depth_test};
-        const bool rendering_ok = EnsureRendering(colors, depth, &extent);
+        const bool rendering_ok = EnsureRendering(colors, depth, &extent, water.mirror);
         first_draw_ = {};
         if (!rendering_ok) return Skip("no render target");
         if (depth && fs->info.writes_depth && st_.depth.depth_write) depth->depth_exported = depth->fragdepth_written = true;
@@ -8541,7 +8983,7 @@ private:
         d.set_layouts[0] = vsl;
         d.set_layouts[1] = fsl;
         // sharp_hud: viewport, scissor and HUD box worked out for the frame's own size, then scaled to the sharp image.
-        const VkExtent2D dyn_extent = sharp_src ? VkExtent2D{uint32_t(sharp_rw_), uint32_t(sharp_rh_)} : extent;
+        const VkExtent2D dyn_extent = water.original.width ? water.original : sharp_src ? VkExtent2D{uint32_t(sharp_rw_), uint32_t(sharp_rh_)} : extent;
         DynamicState(dyn_extent, modes, &d.dyn);
         // Other aspect ratios (aspect_ratio): the game lays its HUD and menus out for 1280x720 and stretches that
         // over the whole (wider or narrower) frame. Every draw made with that 1280x720 2D projection (several
@@ -8607,8 +9049,9 @@ private:
                            VkExtent2D{uint32_t(game_w_),
                                       uint32_t(game_h_)},
                            hud_boxed_now, &d.dyn);
-        if (sharp_src) {
-            const float kx = float(extent.width) / float(sharp_rw_), ky = float(extent.height) / float(sharp_rh_);
+        if (sharp_src || water.original.width) {
+            const float kx = float(extent.width) / float(dyn_extent.width);
+            const float ky = float(extent.height) / float(dyn_extent.height);
             d.dyn.vp.x *= kx;
             d.dyn.vp.width *= kx;
             d.dyn.vp.y *= ky;
@@ -8635,19 +9078,27 @@ private:
         for (const VkVertexInputBindingDescription& b : vin.bindings)
             instanced |= b.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
         d.base_instance = instanced ? 0 : uint32_t(p.base_instance);
-        if (occ_query && recording_) {
+        if ((occ_query || reflection_check.program >= 0) && recording_) {
             Slot& osl = slots_[slot_];
-            if (osl.occ && osl.occ_used < kOccQueries) {
+            if (osl.occ && osl.occ_used < osl.occ_capacity) {
                 d.occ_pool = osl.occ;
                 d.occ_q = osl.occ_used++;
-                osl.occ_keys.push_back(occ_key);
-                occ_queried_++;
+                if (reflection_check.program >= 0) {
+                    osl.reset_probe = true;
+                    osl.reflection_checks.push_back(reflection_check);
+                    NoteReflectionCheck(reflection_check);
+                } else {
+                    osl.occ_keys.push_back(occ_key);
+                    occ_queried_++;
+                }
             }
         }
         if (occ_query && d.occ_pool == VK_NULL_HANDLE) occ_state_[occ_key].veto = true;  // drawn without a query
         if (capture_active_ && query_pool_ && query_pass_.size() < kMaxQueries) {
             d.query = uint32_t(query_pass_.size());
             query_pass_.push_back(capture_pass_);
+            reflection_queries_[d.query] = water.mirror ?
+                ReflectionQuery{st_.program[0]->hash, uint64_t(p.count) * p.instances, predicted_outside} : ReflectionQuery{};
         }
         if (capture_active_ && capture_draws_logged_ < 1500) {
             capture_draws_logged_++;
@@ -8837,6 +9288,24 @@ private:
                     CaptureImage(im);
                 }
             }
+        }
+        if (water.mirror) {
+            ++reflection_stats_.draws;
+            if (p.count >= 10000) {
+                ++reflection_stats_.large;
+                reflection_stats_.large_indices += uint64_t(p.count) * p.instances;
+            }
+            reflection_stats_.indices += uint64_t(p.count) * p.instances;
+        }
+        if (water.surface) {
+            water_.surface = water.surface;
+            water_.full = water.full;
+            if (water.sample) ++water_mirrors_;
+        }
+        if (water.composite) {
+            if (water.resolve) ++water_edges_;
+            if (water.sample) ++water_full_;
+            water_ = {};
         }
         drawn_++;
         pass_draws_++;
@@ -10247,9 +10716,270 @@ private:
         return h;
     }
     // Offset of the range in geo_buf_ (content checked), or VK_WHOLE_SIZE if it cannot be cached.
+    static uint64_t GeoKey(uint64_t addr, size_t bytes) {
+        return (addr * 0x9E3779B97F4A7C15ull) ^ uint64_t(bytes);
+    }
+
+    // Only consider the three static reflection vertex programs from Firelink.
+    // No decisions from last frame's visibility alone. Check current clip bounds,
+    // and require GPU confirmation for the same geometry and projection.
+    struct ReflectionBounds {
+        water::ClipProgram::Groups groups;
+        bool too_many = false;
+    };
+    std::unordered_map<uint64_t, ReflectionBounds> reflection_bounds_;
+    std::unordered_map<uint64_t, water::Proof> reflection_proofs_;
+    uint64_t reflection_build_frame_ = UINT64_MAX, reflection_probe_frame_ = UINT64_MAX;
+
+    // A check was attached to a draw being recorded.
+    void NoteReflectionCheck(const ReflectionCheck& c) {
+        auto& ps = reflection_stats_.programs[c.program];
+        if (c.kind == water::CheckKind::Control) {
+            ++ps.control;
+            return;
+        }
+        ++ps.issued;
+        if (reflection_coverage_.Mark(c.key, present_count_)) ++ps.fresh;
+        if (c.kind != water::CheckKind::Proof) return;
+        reflection_probe_frame_ = present_count_;
+        auto& proof = reflection_proofs_[c.proof];
+        proof.pending = true;
+        proof.tested = present_count_;
+    }
+    // Samples feed the counters only. Just a Proof check may touch the proofs that allow a skip.
+    void ReflectionResult(const ReflectionCheck& c, bool ready, uint64_t samples) {
+        auto& ps = reflection_stats_.programs[c.program];
+        if (c.kind == water::CheckKind::Proof) {
+            auto it = reflection_proofs_.find(c.proof);
+            if (it != reflection_proofs_.end()) {
+                if (ready) it->second.Result(samples != 0);
+                else reflection_proofs_.erase(it);
+            }
+        }
+        if (!ready) {
+            ++reflection_stats_.lost;
+            return;
+        }
+        if (c.kind == water::CheckKind::Control) {
+            if (samples) ++ps.control_visible;
+            return;
+        }
+        ++(samples ? ps.visible : ps.empty);
+        if (!water::Contradicts(c.kind, samples != 0)) return;
+        // Skipping is off for the session from here on. Checking goes on: more cases help find the cause.
+        reflection_cull_disabled_ = true;
+        if (reflection_contradiction_logs_ < 24) {
+            ++reflection_contradiction_logs_;
+            LOGW(kTag, "water reflection: a draw predicted outside was visible (%llu samples): vs %016llx, %d indices, "
+                       "view %016llx, frame %llu, %s check",
+                 (unsigned long long)samples, (unsigned long long)water::kProgramHash[c.program], c.count,
+                 (unsigned long long)c.key, (unsigned long long)c.frame,
+                 c.kind == water::CheckKind::Proof ? "proof" : "sample");
+        }
+    }
+    static double NsSince(std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t).count();
+    }
+    bool CullReflection(const DrawParams& p, const VertexInput& vin, const Shader& vs, const Shader& fs,
+                        const water::ClipProgram::Inputs& inputs, int64_t first, int64_t last,
+                        uint32_t isz, VkDeviceSize voff, VkDeviceSize ioff,
+                        ReflectionCheck& check, bool& predicted_outside) {
+        const auto& cfg = dsr::GetRuntime().config;
+        if (!ReflectionControls().cull_check || cfg.skip_hidden || !slots_[slot_].occ || p.count < 10000) return false;
+        auto& cost = reflection_stats_.total;
+        const bool timed = cost.Next(kReflectionCostEvery);
+        if (!timed) return CheckReflection(p, vin, vs, fs, inputs, first, last, isz, voff, ioff, false, check, predicted_outside);
+        // Building a mesh's groups is timed on its own (rare, and far longer): not part of a normal check.
+        const double built = reflection_stats_.group.ns;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool skip = CheckReflection(p, vin, vs, fs, inputs, first, last, isz, voff, ioff, true, check, predicted_outside);
+        cost.Add(std::max(0.0, NsSince(t0) - (reflection_stats_.group.ns - built)));
+        return skip;
+    }
+    bool CheckReflection(const DrawParams& p, const VertexInput& vin, const Shader& vs, const Shader& fs,
+                         const water::ClipProgram::Inputs& inputs, int64_t first, int64_t last,
+                         uint32_t isz, VkDeviceSize voff, VkDeviceSize ioff, bool timed,
+                         ReflectionCheck& check, bool& predicted_outside) {
+        auto& stats = reflection_stats_;
+        if (p.instances != 1 || p.base_instance ||
+            (p.mode != 4 && p.mode != 5) || !st_.depth.depth_test || !st_.depth.depth_write ||
+            st_.depth.depth_func != 4 || st_.depth.stencil_test || st_.color.blend_enable ||
+            vs.info.texture_mask || vs.info.shadow_mask || vs.info.image_mask || fs.info.image_mask ||
+            (vs.info.cbuf_mask & ~((1u << 3) | (1u << kCompilerConstants))) || !(vs.info.cbuf_mask & 8) ||
+            vin.bindings.size() != 1 || vin.attributes.empty() || first < 0 || last < first) {
+            ++stats.state;
+            return false;
+        }
+        const uint64_t shader = st_.program[0]->hash;
+        const int program = water::ProgramIndex(shader);
+        if (!vs.reflection_clip || program < 0) {
+            ++stats.no_program;
+            return false;
+        }
+        auto& ps = stats.programs[program];
+        const auto& attr = vin.attributes[0];
+        const auto& b = vin.bindings[0];
+        if (b.binding || b.inputRate != VK_VERTEX_INPUT_RATE_VERTEX || (b.stride != 32 && b.stride != 40) ||
+            attr.location || attr.binding || attr.offset || attr.format != VK_FORMAT_R32G32B32_SFLOAT ||
+            vin.extent[0] < 12 || vin.extent[0] > b.stride) {
+            ++stats.layout;
+            return false;
+        }
+        unsigned offset = 0, width = 0;
+        if (vs.reflection_clip->IndexedTransform()) {
+            // Location 1.x is an unsigned integer, not a normalized byte or a float.
+            for (const auto& a : vin.attributes) {
+                if (a.location != 1) continue;
+                if (a.binding != 0) break;
+                offset = a.offset;
+                switch (a.format) {
+                case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT:
+                case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_R8G8B8A8_UINT: width = 1; break;
+                case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16_UINT:
+                case VK_FORMAT_R16G16B16_UINT: case VK_FORMAT_R16G16B16A16_UINT: width = 2; break;
+                case VK_FORMAT_R32_UINT: case VK_FORMAT_R32G32_UINT:
+                case VK_FORMAT_R32G32B32_UINT: case VK_FORMAT_R32G32B32A32_UINT: width = 4; break;
+                default: break;
+                }
+                break;
+            }
+            if (!width || width > vin.extent[0] || offset > vin.extent[0] - width) {
+                ++stats.layout;
+                return false;
+            }
+        }
+        // Look up only ranges already verified for this draw by GeoCached.
+        auto verified = [&](uint64_t addr, size_t size, VkDeviceSize off) -> const GeoEntry* {
+            const auto* e = geo_.Find(GeoKey(addr, size));
+            if (!e || e->off != off || e->changes || e->stale || !GeoLive(*e) || e->checked_list != geo_token_ ||
+                e->size != size || uint64_t(uintptr_t(e->src)) != addr) return nullptr;
+            return e;
+        };
+        const auto* vb = verified(st_.vertex_buffers[0].address + first * b.stride,
+                                  size_t(last - first) * b.stride + vin.extent[0], voff);
+        const auto* ib = verified(p.index_address, size_t(p.count) * isz, ioff);
+        if (!vb || !ib || vb->size > (4u << 20)) {
+            ++stats.unverified;
+            return false;
+        }
+        Key64 k;
+        k.Add(vb->hash);
+        k.Add(vb->size);
+        k.Add(b.stride);
+        k.Add(offset);
+        k.Add(width);
+        ++stats.lookups;
+        auto it = reflection_bounds_.find(k.h);
+        if (it != reflection_bounds_.end()) {
+            ++stats.hits;
+        } else {
+            if (reflection_build_frame_ == present_count_) {  // one mesh a frame
+                ++stats.build_wait;
+                return false;
+            }
+            reflection_build_frame_ = present_count_;
+            if (reflection_bounds_.size() >= 256) {
+                reflection_bounds_.clear();
+                ++stats.resets;
+            }
+            it = reflection_bounds_.try_emplace(k.h).first;
+            ++stats.builds;
+            const bool time_build = stats.group.Next(kReflectionCostEvery ? 1 : 0);
+            const auto t0 = time_build ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            water::ClipProgram::GroupVertices(it->second.groups, vb->src, vb->size, b.stride, offset, width,
+                                              &it->second.too_many);
+            if (time_build) stats.group.Add(NsSince(t0));
+        }
+        if (it->second.groups.empty()) {
+            ++(it->second.too_many ? stats.group_limit : stats.bad_data);
+            return false;
+        }
+        ++stats.checked;
+        ++ps.checked;
+        uint64_t projection = 0;
+        ++stats.test.calls;
+        const auto t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const auto result = vs.reflection_clip->Test(it->second.groups, inputs, projection);
+        if (timed) stats.test.Add(NsSince(t0));
+        if (result == water::ClipProgram::Unsupported) {
+            ++stats.uniforms;
+            return false;
+        }
+        const bool room = slots_[slot_].occ_used < slots_[slot_].occ_capacity;
+        if (result != water::ClipProgram::Outside) {
+            if (!capture_active_ && room && reflection_budget_.Control(present_count_))
+                check = {water::CheckKind::Control, program, 0, 0, p.count, present_count_};
+            return false;
+        }
+        ++stats.outside;
+        ++ps.outside;
+        ps.outside_indices += uint64_t(p.count);
+        // Captures always draw and compare against the existing query per draw.
+        predicted_outside = true;
+        if (capture_active_) return false;
+        k.Add(shader);
+        k.Add(st_.program[1] ? st_.program[1]->hash : 0);
+        k.Add(ib->hash);
+        k.Add(p.count);
+        k.Add(p.base_vertex);
+        k.Add(first);
+        k.Add(isz);
+        k.Add(p.mode);
+        k.Add(reflection_source_);
+        k.Add(vs.module);
+        const uint64_t mesh = k.h;
+        k.Add(projection);
+        if (!k.h) return false;
+        const auto change = reflection_motion_.See(mesh, projection, present_count_);
+        if (ReflectionProof(k.h, change, p.count, room, check)) return true;
+        if (check.kind == water::CheckKind::Proof) {
+            check.program = program;
+            return false;
+        }
+        // Not a proof: a sample for the counters, also while the camera moves.
+        if (!reflection_coverage_.Due(k.h, present_count_)) ++stats.repeats;
+        else if (!room || !reflection_budget_.Outside(present_count_)) ++stats.over_budget;
+        else check = {water::CheckKind::Outside, program, k.h, 0, p.count, present_count_};
+        return false;
+    }
+    // The rules for really skipping: true = skip the draw. May ask for a Proof check of this view.
+    bool ReflectionProof(uint64_t key, water::Motion::Change change, int count, bool room, ReflectionCheck& check) {
+        auto& stats = reflection_stats_;
+        if (reflection_cull_disabled_) {
+            ++stats.visible;
+            return false;
+        }
+        if (reflection_proofs_.size() >= 512) reflection_proofs_.clear();
+        auto& proof = reflection_proofs_[key];
+        proof.Observe(present_count_);
+        switch (proof.Blocked()) {
+        case water::Proof::Visible: ++stats.visible; return false;
+        case water::Proof::Pending: ++stats.pending; return false;
+        case water::Proof::Warming: ++stats.warming; return false;
+        case water::Proof::NewView:
+            ++(change == water::Motion::NewMesh ? stats.new_mesh : change == water::Motion::Gap ? stats.gap : stats.moved);
+            return false;
+        case water::Proof::Free: break;
+        }
+        if (proof.CanSkip(present_count_)) {
+            ++stats.would_skip;
+            stats.would_save += uint64_t(count);
+            if (!ReflectionControls().cull_skip) return false;
+            ++stats.culled;
+            stats.saved += uint64_t(count);
+            return true;
+        }
+        // Moving views never get here. Even a still one gets one proof check per four frames, and a proven draw is
+        // checked again every two seconds at 60 Hz.
+        if (reflection_probe_frame_ != UINT64_MAX && present_count_ - reflection_probe_frame_ < 4) ++stats.cooldown;
+        else if (!room) ++stats.no_slot;
+        else check = {water::CheckKind::Proof, -1, key, key, count, present_count_};
+        return false;
+    }
+
     VkDeviceSize GeoCached(const uint8_t* src, size_t size) {
         if (size == 0 || size > (16u << 20) || !EnsureGeo()) return VK_WHOLE_SIZE;
-        const uint64_t key = (uint64_t(reinterpret_cast<uintptr_t>(src)) * 0x9E3779B97F4A7C15ull) ^ uint64_t(size);
+        const uint64_t key = GeoKey(uint64_t(reinterpret_cast<uintptr_t>(src)), size);
         GeoEntry* it = geo_.Find(key);
         if (it && it->changes >= 2) {
             geo_volatile_++;
@@ -10719,9 +11449,12 @@ private:
         stat_lists_ = list_counter_;
         if (sharp_w_)
             LOGI(kTag, "sharp_hud: last 10 s: %llu draws into the sharp image, %llu frames enlarged again after a clear / "
-                 "copy, %llu copied back for a draw needing the depth buffer, %llu copied back in all",
+                 "copy, %llu copied back for a draw needing the depth buffer, %llu copied back in all; %llu draws looked for "
+                 "sharp images among their textures, %llu did not need to",
                  (unsigned long long)sharp_draws_, (unsigned long long)sharp_restarts_, (unsigned long long)sharp_dropped_,
-                 (unsigned long long)sharp_resolved_);
+                 (unsigned long long)sharp_resolved_, (unsigned long long)sharp_use_.looked,
+                 (unsigned long long)sharp_use_.skipped);
+        sharp_use_.looked = sharp_use_.skipped = 0;
         sharp_draws_ = sharp_restarts_ = sharp_dropped_ = sharp_resolved_ = 0;
         if (dsr::hud::Active()) {
             LOGI(kTag, "hud layout: last 10 s: %llu draws moved (zones tl %llu, tr %llu, bl %llu, br %llu, bc %llu seen); "
@@ -10812,6 +11545,70 @@ private:
              "in the shader",
              (unsigned long long)clears_deferred_, (unsigned long long)clears_in_pass_, (unsigned long long)clears_flushed_,
              (unsigned long long)pass_barriers_, (unsigned long long)lrz_touches_, (unsigned long long)shader_depth_draws_);
+        if (watched_ || dependencies_) {
+            LOGI(kTag, "R2A STORE simulation (10 s): watched=%u eligible=%u dependencies=%u conflicts=%u uploads=%u",
+                 watched_, candidates_, dependencies_, conflicts_, reflection_uploads_);
+            watched_ = candidates_ = dependencies_ = conflicts_ = reflection_uploads_ = 0;
+        }
+        if (reflection_stats_.draws || reflection_stats_.culled) {
+            const auto& s = reflection_stats_;
+            LOGI(kTag, "water reflection (10 s): %u passes, %u depth stores skipped, %u draws (%u large), "
+                       "%llu indices (%llu in large draws), %u bounds checked, %u outside, %u culled (%llu indices saved), "
+                       "R3 veto %d",
+                 s.passes, s.drops, s.draws, s.large, (unsigned long long)s.indices, (unsigned long long)s.large_indices,
+                 s.checked, s.outside, s.culled, (unsigned long long)s.saved, int(reflection_cull_disabled_));
+            uint64_t outside_indices = 0;
+            for (int i = 0; i < water::kPrograms; ++i) {
+                const auto& v = s.programs[i];
+                outside_indices += v.outside_indices;
+                if (!v.checked && !v.issued && !v.empty && !v.visible) continue;
+                LOGI(kTag, "R3F vs %016llx (10 s): %u checked, %u outside (%llu indices); GPU checks %u (%u of views not "
+                           "checked before): %u empty, %u visible; control draws %u, %u visible",
+                     (unsigned long long)water::kProgramHash[i], v.checked, v.outside, (unsigned long long)v.outside_indices,
+                     v.issued, v.fresh, v.empty, v.visible, v.control, v.control_visible);
+            }
+            if (s.checked) {
+                LOGI(kTag, "R3F saving (10 s): predicted outside %u draws, %llu indices; allowed by the skip rules %u draws, "
+                           "%llu indices. Held back by: new mesh %u, back after a gap %u, moved %u, warming up %u, "
+                           "result pending %u, seen visible %u, cooldown %u, no query left %u",
+                     s.outside, (unsigned long long)outside_indices, s.would_skip, (unsigned long long)s.would_save,
+                     s.new_mesh, s.gap, s.moved, s.warming, s.pending, s.visible, s.cooldown, s.no_slot);
+                LOGI(kTag, "R3F coverage (10 s): not sampled: %u repeats, %u over budget; %u results lost, %zu views checked "
+                           "this session. Large draws not compared: draw state %u, not in the geometry cache %u, waiting for "
+                           "a build %u, vertex layout %u, over 16 groups %u, bad vertex data %u, no shader trace %u, "
+                           "uniforms %u",
+                     s.repeats, s.over_budget, s.lost, reflection_coverage_.Size(), s.state, s.unverified, s.build_wait,
+                     s.layout, s.group_limit, s.bad_data, s.no_program, s.uniforms);
+                if (reflection_clock_ns_ < 0) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int i = 0; i < 256; ++i) (void)std::chrono::steady_clock::now();
+                    reflection_clock_ns_ = NsSince(t0) / 256;
+                }
+                // Frames of the window: the presents since the last report.
+                const double frames = double(std::max<uint64_t>(1, present_count_ - reflection_report_frame_));
+                auto each = [](const water::CostSample& c) { return c.samples ? c.ns / double(c.samples) / 1000 : 0; };
+                LOGI(kTag, "R3F CPU (10 s, %.0f frames): whole check %.2f us each (%llu timed of %llu), %.1f us a frame; clip "
+                           "test in it %.2f us each (%llu timed of %llu), %.1f us a frame; group builds %u, %.1f us each, "
+                           "%.1f us a frame; bounds cache %u of %u hits, %u resets; reading the clock %.0f ns",
+                     frames, each(s.total), (unsigned long long)s.total.samples, (unsigned long long)s.total.calls,
+                     s.total.TotalNs() / 1000 / frames, each(s.test), (unsigned long long)s.test.samples,
+                     (unsigned long long)s.test.calls, s.test.TotalNs() / 1000 / frames, s.builds, each(s.group),
+                     s.group.TotalNs() / 1000 / frames, s.hits, s.lookups, s.resets, reflection_clock_ns_);
+            }
+            reflection_stats_ = {};
+        }
+        reflection_report_frame_ = present_count_;
+        if (reflections_blank_) {
+            LOGI(kTag, "reflections off (10 s): %u left out; %u draws and %llu indices not drawn", reflections_blank_,
+                 reflection_draws_skipped_, (unsigned long long)reflection_indices_skipped_);
+            reflections_blank_ = reflection_draws_skipped_ = 0;
+            reflection_indices_skipped_ = 0;
+        }
+        if (dsr::GetRuntime().config.enhanced_water) {
+            LOGI(kTag, "enhanced water: mode %d, planes %u, depth resolves %u, full surfaces %u, larger reflections %u",
+                 dsr::GetRuntime().config.enhanced_water, water_planes_, water_edges_, water_full_, water_mirrors_);
+            water_planes_ = water_edges_ = water_full_ = water_mirrors_ = 0;
+        }
         clears_deferred_ = clears_in_pass_ = clears_flushed_ = pass_barriers_ = lrz_touches_ = shader_depth_draws_ = 0;
         if (late_depth_reads_ || late_depth_copies_)
             LOGI(kTag, "late_depth: %llu draws read the depth copied at a pass end, %llu copies made there",
@@ -11814,6 +12611,7 @@ private:
     };
     std::unordered_map<uint64_t, SharpEntry> sharp_imgs_;  // by the source image's serial
     uint64_t sharp_draws_ = 0, sharp_dropped_ = 0, sharp_restarts_ = 0;
+    SharpUse sharp_use_;
     int sharp_diag_ = 0;  // diagnostics: images that went sharp, logged so far
     std::set<std::string> sharp_diag_keys_;
     // The sharp image of src, if in use this frame.
@@ -11881,6 +12679,7 @@ private:
         SharpEntry& e = sharp_imgs_[src.serial];
         if (e.started) sharp_restarts_++;  // the image changed after it went sharp this frame
         e.active = e.started = true;
+        sharp_use_.Start();
         return sh;
     }
     // ---- touch controls drawn on the GPU (settings touch_gpu) ---------------------------------------------------
@@ -12843,6 +13642,18 @@ private:
     }
     // The results of a finished submission's queries (its fence has signalled): render thread.
     void CollectOcclusion(Slot& sl) {
+        // The reflection's own queries: that pool is never shared with skip_hidden.
+        if (!sl.reflection_checks.empty()) {
+            for (size_t i = 0; i < sl.reflection_checks.size(); ++i) {
+                uint64_t res[2]{};
+                const bool ready = sl.occ && vkGetQueryPoolResults(device_, sl.occ, uint32_t(i), 1, sizeof res, res,
+                    sizeof res, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) == VK_SUCCESS && res[1];
+                ReflectionResult(sl.reflection_checks[i], ready, res[0]);
+            }
+            sl.reflection_checks.clear();
+            sl.occ_used = 0;
+            return;
+        }
         const uint32_t n = std::min<uint32_t>(sl.occ_used, uint32_t(sl.occ_keys.size()));
         sl.occ_used = 0;
         if (!sl.occ || !n) {
@@ -12881,6 +13692,7 @@ private:
     // A new frame: no sharp image in use; what the HUD start learnt this frame becomes the previous frame's.
     void SharpFrameEnd() {
         for (auto& [serial, e] : sharp_imgs_) e.active = e.started = false;
+        sharp_use_.FrameEnd();
         for (auto it = hud_start_.begin(); it != hud_start_.end();) {
             HudStart& h = it->second;
             if (!h.seen) {
@@ -13011,6 +13823,8 @@ private:
     std::vector<Image*> pass_written_;
     std::string pass_tex_desc_, pass_ubo_desc_, pass_state_desc_;
     static constexpr uint32_t kMaxQueries = 2048;
+    struct ReflectionQuery { uint64_t vs = 0, indices = 0; bool predicted_outside = false; };
+    ReflectionQuery reflection_queries_[kMaxQueries]{};
     VkQueryPool query_pool_ = VK_NULL_HANDLE;
     static constexpr uint32_t kMaxTimestamps = 256;
     VkQueryPool ts_pool_ = VK_NULL_HANDLE;
@@ -13195,7 +14009,9 @@ private:
         std::vector<Readback> readbacks;
         VkQueryPool ts = VK_NULL_HANDLE;  // GPU time of the submission (start, end)
         VkQueryPool occ = VK_NULL_HANDLE;  // skip_hidden: occlusion queries of the submission's draws
-        uint32_t occ_used = 0;
+        bool reset_probe = true;
+        uint32_t occ_used = 0, occ_capacity = 0;
+        std::vector<ReflectionCheck> reflection_checks;  // one per query used, never together with skip_hidden
         std::vector<uint64_t> occ_keys;    // the draw key of each query
         bool ts_written = false;
         VkDescriptorPool pool = VK_NULL_HANDLE;
