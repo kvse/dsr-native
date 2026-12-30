@@ -236,8 +236,15 @@ public final class FpsCounter {
         if (lp.x == x && lp.y == y) return;
         lp.x = x;
         lp.y = y;
+        send(activity, v);
+        // Android sometimes loses a move right after a window is added (the labels then overlapped): asked again.
+        for (int ms : new int[] {300, 1000, 2500}) sHandler.postDelayed(() -> send(activity, v), ms);
+    }
+
+    private static void send(Activity activity, View v) {
+        if (v != sRoot && v != sTemp) return;  // removed since
         try {
-            activity.getWindowManager().updateViewLayout(v, lp);
+            activity.getWindowManager().updateViewLayout(v, v.getLayoutParams());
         } catch (Exception ignored) {
             // the window is already gone
         }
