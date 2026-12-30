@@ -2232,6 +2232,9 @@ public final class SettingsMenu {
                 new String[] {"16:9", "auto", "4:3", "21:9"},
                 new String[] {"16:9 " + Strings.t("default_mark"), Strings.t("aspect_fill"), "4:3", "21:9"}, "16:9");
         toggle("docked", Strings.t("docked_t"), Strings.t("docked_n"), "1", "0", "0");
+        String[] sizes = {"100", "110", "120", "130"}, sizeNames = {"100%", "110%", "120%", "130%"};
+        choice("text_size", Strings.t("textsize_t"), Strings.t("textsize_n"), sizes, sizeNames, "100");
+        choice("subtitle_size", Strings.t("subsize_t"), null, sizes, sizeNames, "100");
         // The game's own light adaptation works now (it never did before: 1.37 made up for it), so 1.0 is the default.
         choice("exposure", Strings.t("bright_t"), null, new String[] {"1.0", "1.37"},
                 new String[] {Strings.t("bright_def"), Strings.t("bright_more")}, "1.0");
