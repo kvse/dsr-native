@@ -1,5 +1,5 @@
-// Why a render pass was split to copy its depth for a shader, and whether that could have been avoided. Only counts:
-// nothing here decides how anything is drawn. A split pass is stored and, when it goes on, loaded again, which is dear
+// Why a render pass was split to copy its depth for a shader, and whether that could have been avoided. The reason
+// also decides whether the pass is remembered for a copy before its start (early_depth.h). A split pass is stored and, when it goes on, loaded again, which is dear
 // on tile-based GPUs (all phones).
 #pragma once
 

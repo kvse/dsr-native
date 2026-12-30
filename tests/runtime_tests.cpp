@@ -2297,6 +2297,7 @@ int RunSharpUseTests();  // sharp_use_tests.cpp
 int RunDrawLookupTests();  // draw_lookup_tests.cpp
 int RunDriverCostTests();  // driver_cost_tests.cpp
 int RunDepthSplitTests();  // depth_split_tests.cpp
+int RunEarlyDepthTests();  // early_depth_tests.cpp
 
 int main() {
     TestWater();
@@ -2369,6 +2370,11 @@ int main() {
         const int failed = RunDepthSplitTests();
         g_failures += failed;
         printf("%-20s %s\n", "depth_split", failed ? "FAILED" : "ok");
+    }
+    {
+        const int failed = RunEarlyDepthTests();
+        g_failures += failed;
+        printf("%-20s %s\n", "early_depth", failed ? "FAILED" : "ok");
     }
 #if !defined(__aarch64__)
     printf("%-20s skipped (not arm64)\n", "abi_arm64");

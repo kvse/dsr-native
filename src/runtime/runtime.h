@@ -182,6 +182,9 @@ struct RuntimeConfig {
     // early_depth = 1 (settings.txt, default): a depth copy a shader needs mid-pass is made at that pass's start when
     // nothing writes depth before the read (no pass split). 0 = copied where needed (splits the pass).
     bool early_depth = true;
+    // early_depth_multi = 1 (settings.txt, default): several passes of a frame are remembered for each depth image
+    // (early_depth.h); 0 = one, as before, to compare.
+    bool early_depth_multi = true;
     // driver_lean = 1 (settings.txt, default): on Qualcomm's own driver, render passes start from objects made once
     // instead of dynamic rendering, which costs much more there (hle/nvn/pass_method.h). 0 = as before.
     bool driver_lean = true;
