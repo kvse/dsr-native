@@ -42,9 +42,19 @@ precision mediump float;
 layout(set = 0, binding = 0) uniform FSR_SAMPLER uTex;
 layout(push_constant) uniform PC { uvec4 con0; uvec4 con1; uvec4 con2; uvec4 con3; } pc;
 layout(location = 0) out vec4 outColor;
+#ifdef FSR_OPTIMIZED
+// texelFetch ignores sampler address modes. Replicate CLAMP_TO_EDGE explicitly.
+vec3 loadRGB(ivec2 p, ivec2 hi) {
+    return texelFetch(uTex, clamp(p, ivec2(0), hi), 0).rgb;
+}
+float luma2(vec3 rgb) {
+    return rgb.b * 0.5 + (rgb.r * 0.5 + rgb.g);
+}
+#else
 vec4 FsrEasuRF(highp vec2 p) { return textureGather(uTex, p, 0); }
 vec4 FsrEasuGF(highp vec2 p) { return textureGather(uTex, p, 1); }
 vec4 FsrEasuBF(highp vec2 p) { return textureGather(uTex, p, 2); }
+#endif
 // Filtering for a given tap for the scalar.
 void fsrEasuTapFloat(
     FFX_PARAMETER_INOUT FfxFloat32x3 accumulatedColor,   // Accumulated color, with negative lobe.
@@ -56,6 +66,10 @@ void fsrEasuTapFloat(
     FFX_PARAMETER_IN FfxFloat32 clippingPoint,           // Clipping point.
     FFX_PARAMETER_IN FfxFloat32x3 color)                 // Tap color.
 {
+#ifdef FSR_OPTIMIZED
+    // The caller has already rotated and stretched the grid.
+    vec2 rotatedOffset = pixelOffset;
+#else
     // Rotate offset by direction.
     FfxFloat32x2 rotatedOffset;
     rotatedOffset.x = (pixelOffset.x * (gradientDirection.x)) + (pixelOffset.y * gradientDirection.y);
@@ -63,6 +77,7 @@ void fsrEasuTapFloat(
 
     // Anisotropy.
     rotatedOffset *= length;
+#endif
 
     // Compute distance^2.
     FfxFloat32 distanceSquared = rotatedOffset.x * rotatedOffset.x + rotatedOffset.y * rotatedOffset.y;
@@ -173,6 +188,34 @@ void ffxFsrEasuFloat(
     //  e f g h
     //  i j k l
     //    n o
+#ifdef FSR_OPTIMIZED
+    ivec2 base = ivec2(fp);
+    ivec2 hi = textureSize(uTex, 0) - ivec2(1);
+    vec2 ppf = pp;
+    vec3 f = loadRGB(base, hi);
+    vec3 g = loadRGB(base + ivec2(1, 0), hi);
+    vec3 j = loadRGB(base + ivec2(0, 1), hi);
+    vec3 k = loadRGB(base + ivec2(1, 1), hi);
+    vec3 min4 = min(min(f, g), min(j, k));
+    vec3 max4 = max(max(f, g), max(j, k));
+    // The final deringing clamp already forces this exact colour, even at an edge.
+    if (all(equal(min4, max4))) {
+        pix = min4;
+        return;
+    }
+    vec3 b = loadRGB(base + ivec2( 0, -1), hi);
+    vec3 c = loadRGB(base + ivec2( 1, -1), hi);
+    vec3 e = loadRGB(base + ivec2(-1,  0), hi);
+    vec3 h = loadRGB(base + ivec2( 2,  0), hi);
+    vec3 i = loadRGB(base + ivec2(-1,  1), hi);
+    vec3 l = loadRGB(base + ivec2( 2,  1), hi);
+    vec3 n = loadRGB(base + ivec2( 0,  2), hi);
+    vec3 o = loadRGB(base + ivec2( 1,  2), hi);
+    float bL = luma2(b), cL = luma2(c);
+    float eL = luma2(e), fL = luma2(f), gL = luma2(g), hL = luma2(h);
+    float iL = luma2(i), jL = luma2(j), kL = luma2(k), lL = luma2(l);
+    float nL = luma2(n), oL = luma2(o);
+#else
     // Gather 4 ordering.
     //  a b
     //  r g
@@ -223,6 +266,7 @@ void ffxFsrEasuFloat(
     FfxFloat32 gL = klhgL.w;
     FfxFloat32 oL = zzonL.z;
     FfxFloat32 nL = zzonL.w;
+#endif
 
     // Accumulate for bilinear interpolation.
     FfxFloat32x2 dir = ffxBroadcast2(0.0);
@@ -260,6 +304,7 @@ void ffxFsrEasuFloat(
     // Set distance^2 clipping point to the end of the adjustable window.
     FfxFloat32 clp = ffxApproximateReciprocal(lob);
 
+#ifndef FSR_OPTIMIZED
     // Accumulation mixed with min/max of 4 nearest.
     //    b c
     //  e f g h
@@ -271,9 +316,32 @@ void ffxFsrEasuFloat(
     FfxFloat32x3 max4 =
         max(ffxMax3(FfxFloat32x3(ijfeR.z, ijfeG.z, ijfeB.z), FfxFloat32x3(klhgR.w, klhgG.w, klhgB.w), FfxFloat32x3(ijfeR.y, ijfeG.y, ijfeB.y)), FfxFloat32x3(klhgR.x, klhgG.x, klhgB.x));
 
+#endif
     // Accumulation.
     FfxFloat32x3 aC = ffxBroadcast3(0.0);
     FfxFloat32  aW = FfxFloat32(0.0);
+#ifdef FSR_OPTIMIZED
+    // The rotated, stretched offset is linear in x and y. Reuse its two
+    // basis vectors and the four centre offsets, keeping the original tap order.
+    vec2 dx = vec2(dir.x, -dir.y) * len2;
+    vec2 dy = vec2(dir.y,  dir.x) * len2;
+    vec2 atF = -ppf.x * dx - ppf.y * dy;
+    vec2 atG = atF + dx;
+    vec2 atJ = atF + dy;
+    vec2 atK = atG + dy;
+    fsrEasuTapFloat(aC, aW, atF - dy, dir, len2, lob, clp, b);
+    fsrEasuTapFloat(aC, aW, atG - dy, dir, len2, lob, clp, c);
+    fsrEasuTapFloat(aC, aW, atJ - dx, dir, len2, lob, clp, i);
+    fsrEasuTapFloat(aC, aW, atJ,      dir, len2, lob, clp, j);
+    fsrEasuTapFloat(aC, aW, atF,      dir, len2, lob, clp, f);
+    fsrEasuTapFloat(aC, aW, atF - dx, dir, len2, lob, clp, e);
+    fsrEasuTapFloat(aC, aW, atK,      dir, len2, lob, clp, k);
+    fsrEasuTapFloat(aC, aW, atK + dx, dir, len2, lob, clp, l);
+    fsrEasuTapFloat(aC, aW, atG + dx, dir, len2, lob, clp, h);
+    fsrEasuTapFloat(aC, aW, atG,      dir, len2, lob, clp, g);
+    fsrEasuTapFloat(aC, aW, atK + dy, dir, len2, lob, clp, o);
+    fsrEasuTapFloat(aC, aW, atJ + dy, dir, len2, lob, clp, n);
+#else
     fsrEasuTapFloat(aC, aW, FfxFloat32x2(0.0, -1.0) - ppf, dir, len2, lob, clp, FfxFloat32x3(bczzR.x, bczzG.x, bczzB.x));  // b
     fsrEasuTapFloat(aC, aW, FfxFloat32x2(1.0, -1.0) - ppf, dir, len2, lob, clp, FfxFloat32x3(bczzR.y, bczzG.y, bczzB.y));  // c
     fsrEasuTapFloat(aC, aW, FfxFloat32x2(-1.0, 1.0) - ppf, dir, len2, lob, clp, FfxFloat32x3(ijfeR.x, ijfeG.x, ijfeB.x));  // i
@@ -287,6 +355,7 @@ void ffxFsrEasuFloat(
     fsrEasuTapFloat(aC, aW, FfxFloat32x2(1.0, 2.0) - ppf, dir, len2, lob, clp, FfxFloat32x3(zzonR.z, zzonG.z, zzonB.z));   // o
     fsrEasuTapFloat(aC, aW, FfxFloat32x2(0.0, 2.0) - ppf, dir, len2, lob, clp, FfxFloat32x3(zzonR.w, zzonG.w, zzonB.w));   // n
 
+#endif
     // Normalize and dering.
     pix = ffxMin(max4, max(min4, aC * ffxBroadcast3(ffxReciprocal(aW))));
 }

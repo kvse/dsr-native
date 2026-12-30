@@ -95,6 +95,7 @@ struct RuntimeConfig {
     // fsr_half: FSR 1 in half precision (colours and weights at 16 bits, positions at 32: up to twice as fast on
     // Mali and Adreno); 0 = the full-precision shaders.
     bool fsr_half = true;
+    bool fsr_optimized = false;  // experimental EASU texel fetches and shared tap offsets, either precision
     // shadow_quality: 0 = no shadows (the shadow map pass is not drawn, lookups say "lit"), 1 = 512, 2 = 1024,
     // 3 = the game's 2048 (1024 with performance_mode).
     int shadow_quality = 3;
@@ -172,8 +173,9 @@ struct RuntimeConfig {
     // mali_barriers = 1 (PR #13): narrow layout-transition barriers (destination = the stages that use the image) and
     // render targets made readable when their pass ends, so a tile-based GPU (Mali) can overlap passes. Off by default.
     bool mali_barriers = false;
-    // pvr_safe = 1 (settings.txt): plainer SPIR-V (dsr::spv::g_safe_spirv), no pipeline cache, the first pipelines
+    // pvr_safe = 1 (settings.txt): plainer SPIR-V (dsr::spv::g_safe_spirv), no driver binary cache, first pipelines
     // logged as they are built. For PowerVR drivers that crash compiling the first pipeline.
+    // With async_pipelines and pipeline_preload, replay vk_preload_pvr_<driver>.bin one job at a time.
     bool pvr_safe = false;
     // depth_discard = 1 (settings.txt; off by default, experimental): a pass's depth is not stored when what comes next never reads it
     // (learned per pass over 30 frames; see vk_backend DepthStoreOp). Saves tile-based GPUs (Mali, Adreno) memory

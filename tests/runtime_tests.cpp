@@ -22,6 +22,8 @@
 #include "hle/nvn/draw_bindings.h"
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
+#include "hle/nvn/pvr_tuning.h"
+#include <deque>
 #include "hle/nvn/depth_pass.h"
 #include "platform/android/pause_state.h"
 #include "hle/nvn/state.h"
@@ -1284,6 +1286,40 @@ static void TestDepthPass() {
     CHECK(parked.Begin(100, 42, true) == (100ull << 16) + 1);
 }
 
+static void TestPvrTuning() {
+    using namespace dsr::hle::nvn;
+    struct Job { bool blocking = false; };
+    Job a, b, c, running;
+    std::deque<Job*> q{&a, &b, &c};
+    CHECK(!PromoteBlockingPipeline(q, &running));
+    CHECK(!running.blocking && q.size() == 3);
+    CHECK(PromoteBlockingPipeline(q, &c));
+    CHECK(q.front()->blocking && q[0] == &c && q[1] == &a && q[2] == &b);
+    q.pop_front();
+    CHECK(!PromoteBlockingPipeline(q, &c));
+    CHECK(PromoteBlockingPipeline(q, &a) && a.blocking && !b.blocking);
+
+    PvrTimestampCalibration clock;
+    for (int i = 0; i < 5; ++i) clock.Observe(10010, 10000, 300, 0);
+    CHECK(clock.ratio == 1);
+    clock.Observe(19000, 10000, 300, 0);
+    clock.Observe(19000, 10000, 300, 1);
+    clock.Observe(19000, 10000, 40, 0);
+    clock.Observe(38000, 20000, 300, 0);
+    clock.Observe(15000, 10000, 300, 0);
+    clock.Observe(18990, 10000, 300, 0);
+    clock.Observe(19010, 10000, 300, 0);
+    CHECK(clock.ratio == 1);
+    clock.Observe(19000, 10000, 300, 0);
+    CHECK(std::abs(clock.ratio - 1.9) < 0.001);
+    clock.Observe(5000, 10000, 120, 0);
+    CHECK(clock.ratio > 1);
+    clock.Observe(18900, 10000, 300, 0);
+    clock.Observe(10000, 10000, 300, 0);
+    clock.Observe(10000, 10000, 300, 0);
+    CHECK(clock.ratio == 1);
+}
+
 static void TestGeometrySpill() {
     using dsr::hle::nvn::GeometrySpill;
     GeometrySpill spill;
@@ -2359,6 +2395,7 @@ int main() {
         {"mailbox_feedback", TestMailboxFeedback},
         {"mailbox_predictive", TestMailboxPredictive},
         {"android_pause_reasons", TestAndroidPauseReasons},
+        {"pvr_tuning", TestPvrTuning},
         {"geometry_spill", TestGeometrySpill},
         {"depth_pass", TestDepthPass},
         {"hud_markers", TestHudMarkers},
