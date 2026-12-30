@@ -3,6 +3,8 @@ package com.dsrnative.app;
 import android.app.Activity;
 import android.app.Presentation;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.ColorMatrix;
@@ -592,7 +594,7 @@ final class Companion {
                 if (bm != null) {
                     int pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
                     if (pct < 0 || pct > 100) pct = -1;
-                    boolean charging = bm.isCharging();
+                    boolean charging = pluggedIn(bm);
                     if (pct != mBatteryPct || charging != mCharging) dirty = true;
                     mBatteryPct = pct;
                     mCharging = charging;
@@ -601,6 +603,21 @@ final class Companion {
             }
             mAnimating = animating(now);
             if (dirty || mAnimating) invalidate();
+        }
+
+        /**
+         * A charger is connected. Not BatteryManager.isCharging(): under 90 % that stays false until the level has gone
+         * up and 15 more minutes have passed, and turns false again when the game uses more than the charger gives.
+         */
+        private boolean pluggedIn(BatteryManager bm) {
+            try {
+                // The last battery broadcast, kept by Android: no receiver stays registered.
+                Intent b = getContext().registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                if (b != null) return b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
+            } catch (Exception ignored) {
+                // asked the other way
+            }
+            return bm.isCharging();
         }
 
         private boolean mAnimating;
