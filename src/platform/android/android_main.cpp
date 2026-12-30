@@ -672,7 +672,9 @@ std::string g_custom_game_dir;  // settings.txt `game_dir`: a game folder the pl
     "# touch_controls: 1 = on, 0 = off. touch_opacity: 0.1 to 1. touch_camera_speed: the camera sensitivity\n" \
     "# (1 = normal, 2 = twice as fast). touch_camera_invert: 1 = up looks down.\n"                             \
     "# touch_camera_mode: swipe (default: the camera follows the thumb's movement and stops when it stops), or\n" \
-    "# stick (a camera stick appears where you touch).\n"
+    "# stick (a camera stick appears where you touch).\n"                                                       \
+    "# touch_tap_attack: 1 = a tap on the right side is a light attack (R), a double tap a heavy one (ZR); 0 = off\n" \
+    "# (default). touch_tap_ms: how long the first tap waits for the second (200).\n"
 #define TOUCH_DEFAULTS "touch_controls = 1\ntouch_opacity = 0.7\ntouch_camera_speed = 1.0\ntouch_camera_invert = 0\n"
 
 #define DEPTH_DISCARD_HELP                                                                                \

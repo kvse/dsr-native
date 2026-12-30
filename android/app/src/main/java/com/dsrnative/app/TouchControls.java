@@ -45,6 +45,8 @@ import java.util.Map;
  * The D-pad can be split the same way (entry `dsplit`, groups `up` `down` `left` `right`).
  * settings.txt touch_haptic = 1: a short vibration each time a button is pressed (touch_haptic_ms its length,
  * touch_haptic_mode both / vib / sys how); touch_stick_dynamic = 1: the left stick starts under the finger.
+ * touch_tap_attack = 1: a tap on the camera side is a light attack (R), a double tap a heavy one (ZR); touch_tap_ms
+ * is how long a first tap waits for the second (TapAttack).
  */
 public final class TouchControls extends View implements InputManager.InputDeviceListener {
     // nn::hid button bits (src/hle/input.h).
@@ -216,7 +218,25 @@ public final class TouchControls extends View implements InputManager.InputDevic
     /** One log line with what this build read from settings.txt (proves which version is running). */
     static void logSettings() {
         touchLog("touch controls: haptic " + sHaptic + " (mode " + sHapticMode + ", " + sHapticMs
-                + " ms), dynamic stick " + sDynStick + ", layout entries " + sLayout.size());
+                + " ms), dynamic stick " + sDynStick + ", tap attacks " + sTapAttack + " (" + sTapMs
+                + " ms), layout entries " + sLayout.size());
+    }
+
+    /** settings.txt touch_tap_ms: how long a first tap waits for a second one. */
+    static void setTapMs(String v) {
+        int ms = 200;
+        try {
+            if (v != null) ms = Integer.parseInt(v.trim());
+        } catch (NumberFormatException ignored) {
+            // the default
+        }
+        sTapMs = Math.max(120, Math.min(400, ms));
+    }
+
+    /** Settings menu: tap attacks were turned on or off. */
+    static void setTapAttack(boolean on) {
+        sTapAttack = on;
+        if (sView != null) sView.endTaps();
     }
 
     static void setHapticMode(String v) {
@@ -544,6 +564,79 @@ public final class TouchControls extends View implements InputManager.InputDevic
 
     private final List<Button> mButtons = new ArrayList<>();
 
+    // ---- tap attacks (settings.txt touch_tap_attack) ---------------------------------------------------------------
+    // One tap on the camera side presses R (light attack), two press ZR (heavy attack), for TAP_PRESS_MS: long enough
+    // for the game to see it at 20 fps. The button on screen lights up with it. Taps just beside a button are a missed
+    // button, not an attack.
+    static volatile boolean sTapAttack = false;
+    static volatile int sTapMs = 200;
+    private static final long TAP_PRESS_MS = 100;
+    private static final float TAP_SLOP_DP = 12f, TAP_BUTTON_MARGIN = 0.5f;  // the margin in layout units
+    private final TapAttack mTaps = new TapAttack();
+    private Button mTapButton;  // held down by a tap right now
+    private final Runnable mTapTick = new Runnable() {
+        @Override
+        public void run() {
+            snapshot();
+            tapAttack(mTaps.tick(android.os.SystemClock.uptimeMillis()));
+            waitForTap();
+            sendState();
+            logButtons();
+            invalidateChanges();
+        }
+    };
+    private final Runnable mTapRelease = new Runnable() {
+        @Override
+        public void run() {
+            if (mTapButton == null) return;
+            snapshot();
+            letGoTap();
+            sendState();
+            logButtons();
+            invalidateChanges();
+        }
+    };
+
+    private void letGoTap() {
+        mHandler.removeCallbacks(mTapRelease);
+        if (mTapButton != null) mTapButton.pressCount--;
+        mTapButton = null;
+    }
+
+    private void endTaps() {
+        mTaps.reset();
+        mHandler.removeCallbacks(mTapTick);
+        if (mTapButton != null) mTapRelease.run();
+    }
+
+    private void waitForTap() {
+        mHandler.removeCallbacks(mTapTick);
+        final long at = mTaps.nextTick();
+        if (at >= 0) mHandler.postAtTime(mTapTick, at);
+    }
+
+    /** A finger came down: it may be a tap where it would otherwise only turn the camera. */
+    private void tapDown(int id, float x, float y, long t) {
+        if (!sTapAttack || id < 0 || id >= 16 || x <= getWidth() * 0.5f) return;
+        if (mKind[id] != K_RSTICK && mKind[id] != K_NONE) return;
+        for (Button b : mButtons)
+            if (b.hit(x, y, TAP_BUTTON_MARGIN * mU)) return;
+        tapAttack(mTaps.down(id, x, y, t));
+    }
+
+    /** Presses the attack's button; the caller sends the state and redraws. */
+    private void tapAttack(int what) {
+        if (what == TapAttack.NONE) return;
+        final Button b = find(what == TapAttack.HEAVY ? ZR : R);
+        if (b == null) return;
+        letGoTap();
+        mTapButton = b;
+        b.pressCount++;
+        if (sHaptic) haptic(mActivity);
+        mHandler.postDelayed(mTapRelease, TAP_PRESS_MS);
+        touchLog(what == TapAttack.HEAVY ? "double tap: heavy attack" : "tap: light attack");
+    }
+
     // Per finger (pointer id 0..15): what it does.
     private final int[] mKind = new int[16];
     private final Button[] mOn = new Button[16];
@@ -587,6 +680,8 @@ public final class TouchControls extends View implements InputManager.InputDevic
                 sPointerTurn = turn;
                 up(id);
                 down(id, x, y);
+                mTaps.forget(id);
+                tapDown(id, x, y, mFreshAt[id]);
                 return true;
             }
         }
@@ -901,6 +996,9 @@ public final class TouchControls extends View implements InputManager.InputDevic
     }
 
     private void releaseAll() {
+        mTaps.reset();
+        mHandler.removeCallbacks(mTapTick);
+        letGoTap();
         for (int i = 0; i < 16; i++) {
             mKind[i] = K_NONE;
             mOn[i] = null;
@@ -1442,6 +1540,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
                 }
                 down(id, x, y);
                 logTouch(e, i, "down");
+                tapDown(id, x, y, e.getEventTime());
                 break;
             }
             case MotionEvent.ACTION_MOVE:
@@ -1449,6 +1548,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
                     int id = e.getPointerId(i);
                     if (checkFreshPointer(id, e.getX(i), e.getY(i))) continue;
                     move(id, e.getX(i), e.getY(i));
+                    tapAttack(mTaps.move(id, e.getX(i), e.getY(i), TAP_SLOP_DP * mDensity));
                 }
                 break;
             case MotionEvent.ACTION_UP:
@@ -1457,6 +1557,9 @@ public final class TouchControls extends View implements InputManager.InputDevic
                 logTouch(e, i, "up");
                 if (e.getPointerId(i) >= 0 && e.getPointerId(i) < 16) mFresh[e.getPointerId(i)] = false;
                 up(e.getPointerId(i));
+                final boolean dropped = android.os.Build.VERSION.SDK_INT >= 33 && (e.getFlags() & 0x20) != 0;  // a palm
+                tapAttack(dropped ? mTaps.cancel(e.getPointerId(i))
+                        : mTaps.up(e.getPointerId(i), e.getEventTime(), sTapMs));
                 break;
             }
             case MotionEvent.ACTION_CANCEL:
@@ -1466,6 +1569,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
             default:
                 break;
         }
+        waitForTap();
         sendState();
         logButtons();
         invalidateChanges();

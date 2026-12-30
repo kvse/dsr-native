@@ -154,6 +154,8 @@ public final class SettingsMenu {
         TouchControls.setHapticMs(v.get("touch_haptic_ms"));
         TouchControls.setHapticMode("both");  // the vibration method setting is gone: motor and Android's feedback
         TouchControls.sDynStick = !"0".equals(v.get("touch_stick_dynamic"));  // on unless turned off
+        TouchControls.sTapAttack = "1".equals(v.get("touch_tap_attack"));
+        TouchControls.setTapMs(v.get("touch_tap_ms"));
         TouchControls.setLayout(v.get("touch_layout"));
         TouchControls.prepareSkinsDir(settingsPath);
         TouchControls.setSkin(activity, v.get("touch_skin"), settingsPath);
@@ -2940,6 +2942,9 @@ public final class SettingsMenu {
                         Strings.t("speed_faster")}, "1.0");
         toggle("touch_camera_invert", Strings.t("invert_t"), null, "1", "0", "0");
         toggle("touch_camera_recenter", Strings.t("drift_t"), Strings.t("drift_n"), "0", "1", "1");
+        toggle("touch_tap_attack", Strings.t("tapatk_t"), Strings.t("tapatk_n"), "1", "0", "0");
+        choice("touch_tap_ms", Strings.t("tapms_t"), Strings.t("tapms_n"), new String[] {"150", "200", "250", "300"},
+                new String[] {"150 ms", "200 ms", "250 ms", "300 ms"}, "200");
 
         section(Strings.t("sec_rumble"));
         toggle("rumble", Strings.t("rumble_t"), Strings.t("rumble_n"), "1", "0", "1");
@@ -4549,6 +4554,12 @@ public final class SettingsMenu {
             else if (key.equals("touch_haptic_ms")) TouchControls.setHapticMs(value);
             else TouchControls.setHapticMode(value);
             if (TouchControls.sHaptic) TouchControls.haptic(mA);  // felt right away
+            now = true;
+        } else if (key.equals("touch_tap_attack")) {
+            TouchControls.setTapAttack("1".equals(value));
+            now = true;
+        } else if (key.equals("touch_tap_ms")) {
+            TouchControls.setTapMs(value);
             now = true;
         } else if (key.equals("touch_camera_recenter")) {
             TouchControls.sRecenter = !"0".equals(value);
