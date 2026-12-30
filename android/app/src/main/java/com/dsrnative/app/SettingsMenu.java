@@ -2293,8 +2293,6 @@ public final class SettingsMenu {
         toggle("performance_mode", Strings.t("perf_t"), Strings.t("perf_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
         toggle("fsr", Strings.t("fsr_t"), Strings.t("fsr_n") + " " + Strings.t("changes_next"), "1", "0", "0");
-        toggle("fsr_optimized", Strings.t("easu_t"), Strings.t("easu_n") + " " + Strings.t("changes_next"),
-                "1", "0", easuDefault());
         toggle("sharp_hud", Strings.t("sharp_t"), Strings.t("sharp_n") + " " + Strings.t("changes_next"), "1", "0", "0");
         toggle("lighter_post_fx", Strings.t("post_t"), Strings.t("post_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
@@ -2305,6 +2303,8 @@ public final class SettingsMenu {
         TextView gpuHeader = mStyle == STYLE_CLASSIC ? subsection(Strings.t("sec_gpu")) : null;
         toggle("texture_mip_skip", Strings.t("mip_t"), Strings.t("mip_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
+        toggle("fsr_optimized", Strings.t("easu_t"), Strings.t("easu_n") + " " + Strings.t("changes_next"),
+                "1", "0", "1");
         choice("geo_cache_mb", Strings.t("geo_t"), Strings.t("geo_n") + " " + Strings.t("changes_next"),
                 new String[] {"192", "128", "96", "64"}, new String[] {"192 MB", "128 MB", "96 MB", "64 MB"}, "192");
         // Used by every GPU without BC textures (not only Mali): with the general GPU options.
@@ -4302,12 +4302,6 @@ public final class SettingsMenu {
     }
 
     // ---- building blocks ----------------------------------------------------------------------------------------
-
-    /** Optimized EASU when it was never chosen: on in PowerVR safe mode only (UseOptimizedEasu in pvr_tuning.h). */
-    private String easuDefault() {
-        String safe = mValues.get("pvr_safe");
-        return safe == null || same(safe, "0") ? "0" : "1";
-    }
 
     private static boolean same(String a, String b) {
         if (a == null || b == null) return false;

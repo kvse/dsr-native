@@ -13382,8 +13382,7 @@ private:
 #ifdef DSR_HAVE_FSR1
         {
             const bool half = dsr::GetRuntime().config.fsr_half;
-            const int easu_setting = dsr::GetRuntime().config.fsr_optimized;
-            const bool optimized = UseOptimizedEasu(easu_setting, pvr_safe_);
+            const bool optimized = dsr::GetRuntime().config.fsr_optimized;
             auto easu = [&](const auto& bytes) { return module(bytes, sizeof bytes, &post_fs_[kPostEasu]); };
             fsr_ready_ = module(kFsr1VertSpv, sizeof kFsr1VertSpv, &post_fsr_vs_) &&
                          (optimized ? (half ? easu(kFsr1EasuOptSpv) : easu(kFsr1EasuOptFullSpv))
@@ -13393,7 +13392,7 @@ private:
             if (fsr_ready_ && dsr::GetRuntime().config.fsr)
                 LOGI(kTag, "FSR 1 shaders: %s, EASU %s (fsr_optimized %d)",
                      half ? "half precision (fsr_half 1)" : "full precision (fsr_half 0)",
-                     optimized ? "optimized" : "original", easu_setting);
+                     optimized ? "optimized" : "original", int(optimized));
         }
 #endif
         VkDescriptorSetLayoutBinding bind{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,

@@ -17,10 +17,6 @@ bool PromoteBlockingPipeline(Queue& queue, const Job& job) {
     return true;
 }
 
-// settings.txt fsr_optimized: 0 = original EASU, 1 = optimized, -1 = not chosen. On the PowerVR BXM-8-256 the
-// optimized one took 4.3 ms instead of 15.3 (#182), so it is the default in safe mode. Elsewhere it is not proven.
-inline bool UseOptimizedEasu(int setting, bool pvr_safe) { return setting < 0 ? pvr_safe : setting != 0; }
-
 // Estimate a timestamp rate error from the enclosing GPU span, NOT the sum
 // of potentially overlapping submissions. A span can be short due to idle time.
 // Only correct persistent over-reporting in busy, roughly ten-second windows.
