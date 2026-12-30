@@ -236,8 +236,15 @@ public final class FpsCounter {
         if (lp.x == x && lp.y == y) return;
         lp.x = x;
         lp.y = y;
+        send(activity, v);
+        // Android sometimes loses a move right after a window is added (the labels then overlapped): asked again.
+        for (int ms : new int[] {300, 1000, 2500}) sHandler.postDelayed(() -> send(activity, v), ms);
+    }
+
+    private static void send(Activity activity, View v) {
+        if (v != sRoot && v != sTemp) return;  // removed since
         try {
-            activity.getWindowManager().updateViewLayout(v, lp);
+            activity.getWindowManager().updateViewLayout(v, v.getLayoutParams());
         } catch (Exception ignored) {
             // the window is already gone
         }
@@ -249,7 +256,8 @@ public final class FpsCounter {
         t.setTypeface(Typeface.DEFAULT_BOLD);
         t.setTextColor(0xFFF2E3B6);
         t.setGravity(Gravity.CENTER);
-        t.setSingleLine(true);
+        // Not setSingleLine: a single-line, centred label that is a whole window of its own showed no text.
+        t.setMaxLines(1);
         t.setPadding(Math.round(8 * dp), Math.round(2 * dp), Math.round(8 * dp), Math.round(2 * dp));
         return t;
     }
@@ -338,6 +346,10 @@ public final class FpsCounter {
             sView = t;
             sGraph = graph;
             sStats = stats;
+            if (sTemp != null) {  // windows stack in the order they are added: the temperature belongs on top
+                removeTemp(activity);
+                addTemp(activity, 0);
+            }
             place(activity);
             // Its size changes with the numbers: the temperature follows.
             root.addOnLayoutChangeListener((v, l, tp, r, b, ol, ot, or, ob) -> {
@@ -438,13 +450,10 @@ public final class FpsCounter {
             final float[] s = mScreenN > 0 ? mScreen : mGame;
             final int n = mScreenN > 0 ? mScreenN : mGameN;
             int spikes = 0;
-            float worst = 0;
-            for (int i = 0; i < n; i++) {
+            for (int i = 0; i < n; i++)
                 if (s[i] > 1.5f * mTarget) spikes++;
-                worst = Math.max(worst, s[i]);
-            }
-            return String.format(Locale.ROOT, "%.0f FPS · %.1f ms · %d stutter%s · worst %.0f ms", fps, mTarget,
-                    spikes, spikes == 1 ? "" : "s", worst);
+            return String.format(Locale.ROOT, "%.0f FPS · %.1f ms · %d stutter%s", fps, mTarget,
+                    spikes, spikes == 1 ? "" : "s");
         }
 
         @Override
