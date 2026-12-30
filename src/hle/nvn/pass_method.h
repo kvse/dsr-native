@@ -15,12 +15,21 @@ enum class PassMethod {
     Qualcomm,     // dynamic rendering works, but each pass costs much more to start (driver_lean)
 };
 
-// `dynamic`: the driver offers dynamic rendering. Turnip reports Qualcomm's vendor id too, its name tells it apart.
-inline PassMethod ChoosePasses(bool dynamic, uint32_t vendor, const char* name, bool setting, bool lean) {
+// Qualcomm's own driver? Turnip reports Qualcomm's vendor id too, and not every build has "Turnip" in its name (V39 on
+// the Adreno 810). `driver_id`: VkDriverId, 0 = not known. Qualcomm's versions start at 512, Turnip's are Mesa's.
+inline bool QualcommDriver(uint32_t vendor, uint32_t driver_id, uint32_t version, const char* name) {
+    constexpr uint32_t kQualcommProprietary = 8;  // VK_DRIVER_ID_QUALCOMM_PROPRIETARY
+    return vendor == 0x5143 && (!driver_id || driver_id == kQualcommProprietary) && (version >> 22) >= 512 &&
+           !strstr(name, "Turnip");
+}
+
+// `dynamic`: the driver offers dynamic rendering.
+inline PassMethod ChoosePasses(bool dynamic, uint32_t vendor, uint32_t driver_id, uint32_t version, const char* name,
+                               bool setting, bool lean) {
     if (!dynamic) return PassMethod::Unsupported;
     if (setting) return PassMethod::Setting;
     if (vendor == 0x144D || strstr(name, "Xclipse")) return PassMethod::Xclipse;
-    if (lean && vendor == 0x5143 && !strstr(name, "Turnip")) return PassMethod::Qualcomm;
+    if (lean && QualcommDriver(vendor, driver_id, version, name)) return PassMethod::Qualcomm;
     return PassMethod::Dynamic;
 }
 

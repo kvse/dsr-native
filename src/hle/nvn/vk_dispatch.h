@@ -12,6 +12,7 @@
     X(vkEnumeratePhysicalDevices)                 \
     X(vkDestroyInstance)                          \
     X(vkGetPhysicalDeviceProperties)              \
+    X(vkGetPhysicalDeviceProperties2)             \
     X(vkGetPhysicalDeviceFeatures2)               \
     X(vkGetPhysicalDeviceFormatProperties)        \
     X(vkGetPhysicalDeviceImageFormatProperties)   \

@@ -3343,6 +3343,16 @@ private:
         LOGI(kTag, "GPU: %s, Vulkan %u.%u.%u, driver 0x%x (%u.%u)", props_.deviceName, VK_VERSION_MAJOR(props_.apiVersion),
              VK_VERSION_MINOR(props_.apiVersion), VK_VERSION_PATCH(props_.apiVersion), props_.driverVersion,
              VK_VERSION_MAJOR(props_.driverVersion), VK_VERSION_MINOR(props_.driverVersion));
+        // Which driver it is, from the driver itself: the GPU's name does not always tell.
+        uint32_t driver_id = 0;
+        if (props_.apiVersion >= VK_API_VERSION_1_2 && app.apiVersion >= VK_API_VERSION_1_2 && vkGetPhysicalDeviceProperties2) {
+            VkPhysicalDeviceDriverProperties dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            p2.pNext = &dp;
+            vkGetPhysicalDeviceProperties2(phys_, &p2);
+            driver_id = uint32_t(dp.driverID);
+            LOGI(kTag, "driver: %.*s, id %u", int(sizeof(dp.driverName)), dp.driverName, driver_id);
+        }
         // Adreno (OnePlus 6T, Adreno 630, 2026-12-08): skip_hidden cost about 2.5 ms of GPU time a frame (its checks;
         // the depth-only pass took 8-14 ms with them, 2-5 ms without) and left almost nothing out while moving;
         // skip_prepass saved 1-2 ms at most (the colour pass then shades the overdraw the pre-pass rejected). Both are
@@ -3501,8 +3511,8 @@ private:
         // so fog, ambient occlusion and lighting were wrong over the rest. Render pass objects fix it (tester).
         // Qualcomm's own driver: vkCmdBeginRendering took 42 us a pass where Turnip takes 3 (Adreno 740, Thor,
         // 2026-12-26: 1.9 of the recorder's 4.9 ms a frame).
-        const PassMethod passes = ChoosePasses(en13.dynamicRendering, props_.vendorID, props_.deviceName,
-                                               dsr::GetRuntime().config.render_pass_objects,
+        const PassMethod passes = ChoosePasses(en13.dynamicRendering, props_.vendorID, driver_id, props_.driverVersion,
+                                               props_.deviceName, dsr::GetRuntime().config.render_pass_objects,
                                                dsr::GetRuntime().config.driver_lean);
         if (passes == PassMethod::Setting)
             LOGI(kTag, "settings render_pass_objects = 1: render pass objects instead of the driver's dynamic rendering");
