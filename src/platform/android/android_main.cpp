@@ -612,7 +612,13 @@ AAssetManager* g_assets = nullptr;       // the app's assets (button icon sets)
 // Controls > Controller > Button icons: the chosen set's patch (APK assets/button_icons, made by
 // tools/button_icons/convert.py: the set's icons only), in its face_buttons variant, goes to the renderer, which lays
 // it over the game's own atlas; "default": the game's own icons.
+//
+// The touch controls' A / B / X / Y follow the icons the game shows: with a set in its "position" variant the game shows
+// A for the Switch's B (and X for Y), so the touch button marked A must send B (#184: it sent A, which did what the
+// game calls B). The game's own icons never change, so with them touch stays by label.
+std::atomic<bool> g_touch_face_swap{false};
 void ApplyButtonIcons() {
+    g_touch_face_swap = false;
     if (g_button_icons != "playstation" && g_button_icons != "x360") {
         dsr::hle::nvn::SetButtonIcons({});
         return;
@@ -630,6 +636,7 @@ void ApplyButtonIcons() {
     AAsset_close(a);
     if (!ok) blob.clear();
     LOGI(kTag, "button icons: %s (%s, %zu bytes)", g_button_icons.c_str(), asset.c_str(), blob.size());
+    g_touch_face_swap = ok && g_face_by_position;
     dsr::hle::nvn::SetButtonIcons(std::move(blob));
 }
 // Touch controls settings (see TOUCH_HELP).
@@ -1445,7 +1452,9 @@ void CheckCaptureCombo(const char* source) {
 void JNICALL TouchNativeState(JNIEnv*, jclass, jint buttons, jfloat lx, jfloat ly, jfloat rx, jfloat ry) {
     g_touch_buttons = uint64_t(uint32_t(buttons));
     CheckCaptureCombo("touch");
-    dsr::input::SetTouch(uint64_t(uint32_t(buttons)), lx, ly, rx, g_touch.camera_invert ? -ry : ry);
+    uint64_t held = uint64_t(uint32_t(buttons));
+    if (g_touch_face_swap) held = dsr::input::SwapFaceButtons(held);
+    dsr::input::SetTouch(held, lx, ly, rx, g_touch.camera_invert ? -ry : ry);
 }
 void JNICALL TouchNativeVisible(JNIEnv*, jclass, jboolean visible) {
     g_touch_visible = visible != JNI_FALSE;

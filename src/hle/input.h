@@ -13,6 +13,11 @@ enum Button : uint64_t {
     kLeft = 1ull << 12, kUp = 1ull << 13, kRight = 1ull << 14, kDown = 1ull << 15,
 };
 
+// A <-> B and X <-> Y; the other buttons stay.
+constexpr uint64_t SwapFaceButtons(uint64_t b) {
+    return (b & ~uint64_t(kA | kB | kX | kY)) | ((b & (kA | kX)) << 1) | ((b & (kB | kY)) >> 1);
+}
+
 struct PadState {
     uint64_t buttons = 0;
     int32_t lx = 0, ly = 0, rx = 0, ry = 0;  // -32767..32767, +y = up
