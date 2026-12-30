@@ -276,6 +276,23 @@ final class Strings {
                 "가벼운 효과, 작은 그림자, 75% 렌더 배율.",
                 "更轻的特效、更小的阴影和 75% 渲染比例。",
                 "更輕的特效、更小的陰影和 75% 渲染比例。");
+        put("textsize_t", "Text size", "Taille du texte", "Textgröße", "Dimensione del testo", "Tamaño del texto",
+                "Tamanho do texto", "Размер текста", "文字サイズ", "글자 크기", "文字大小", "文字大小");
+        put("textsize_n",
+                "Makes the game's menus, item descriptions and messages larger. A few long texts may not fit at 130%.",
+                "Agrandit les menus, les descriptions d'objets et les messages du jeu. Quelques longs textes peuvent dépasser à 130 %.",
+                "Vergrößert Menüs, Gegenstandsbeschreibungen und Meldungen des Spiels. Einige lange Texte passen bei 130 % eventuell nicht.",
+                "Ingrandisce menu, descrizioni degli oggetti e messaggi del gioco. Alcuni testi lunghi potrebbero non entrare al 130%.",
+                "Agranda los menús, las descripciones de objetos y los mensajes del juego. Algunos textos largos pueden no caber al 130 %.",
+                "Aumenta os menus, as descrições de itens e as mensagens do jogo. Alguns textos longos podem não caber em 130%.",
+                "Увеличивает меню, описания предметов и сообщения игры. Некоторые длинные тексты могут не поместиться при 130%.",
+                "ゲームのメニュー、アイテムの説明、メッセージを大きくします。130% では長い文章がはみ出すことがあります。",
+                "게임의 메뉴, 아이템 설명, 메시지를 크게 표시합니다. 130%에서는 일부 긴 글이 넘칠 수 있습니다.",
+                "放大游戏的菜单、物品说明和消息。130% 时少数长文本可能放不下。",
+                "放大遊戲的選單、物品說明和訊息。130% 時少數長文字可能放不下。");
+        put("subsize_t", "Subtitle size", "Taille des sous-titres", "Untertitelgröße", "Dimensione dei sottotitoli",
+                "Tamaño de los subtítulos", "Tamanho das legendas", "Размер субтитров", "字幕サイズ", "자막 크기",
+                "字幕大小", "字幕大小");
         put("fps_simple", "Simple");
         put("fps_detailed", "Detailed");
         put("fpsgraph_n",

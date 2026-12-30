@@ -34,6 +34,7 @@
 #include "runtime/builtin_cheats.h"
 #include "runtime/hud_hide.h"
 #include "runtime/runtime.h"
+#include "runtime/text_size.h"
 #include "arch/arch.h"
 #include "common/platform.h"
 #include "runtime/trophy_guard.h"
@@ -1552,6 +1553,7 @@ void InstallGameHooks() {
                  rt.config.frame_width, rt.config.frame_height);
     }
     if (rt.config.docked || g_dock.possible) ApplyDockedMsaaOff(rt);
+    InstallTextSize(rt);
     ApplyFxClusterFix(rt);
     ApplyFileRequestFix(rt);
     if (rt.config.skip_intro) SkipIntroLogos(rt, b);
