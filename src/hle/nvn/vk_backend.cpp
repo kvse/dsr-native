@@ -71,6 +71,7 @@
 #include "runtime/runtime.h"
 #include "hle/nvn/layout.h"
 #include "hle/nvn/hud_layout.h"
+#include "hle/nvn/shader_cache_path.h"
 #include "hle/nvn/sharp_use.h"
 #include "hle/nvn/lookup_memo.h"
 #include "hle/nvn/geo_timing.h"
@@ -3758,15 +3759,19 @@ private:
         static bool logged = false;
         if (dir.empty()) return;
         shader::ShaderDiskCache& c = shader::DiskCache();
-        // Stamped with the translator's version (CMake: a hash of its sources), not the build: test builds and
-        // updates that leave the translator alone keep their translated shaders (and so their pipeline preloads).
-        const bool ok = c.Open(dir + "/shaders_spirv.bin", DSR_TRANSLATOR_ID, dsr::spv::g_safe_spirv ? 1u : 0u);
+        // One file per translator version (CMake: a hash of its sources), not per build: test builds and updates that
+        // leave the translator alone keep their translated shaders (and so their pipeline preloads), and trying a
+        // build with another translator does not empty this one's file.
+        const uint32_t flags = dsr::spv::g_safe_spirv ? 1u : 0u;
+        const std::string path = ShaderCachePath(dir, DSR_TRANSLATOR_ID, flags);
+        if (!logged) PrepareShaderCache(dir, DSR_TRANSLATOR_ID, flags);  // once: a new renderer finds it open
+        const bool ok = c.Open(path, DSR_TRANSLATOR_ID, flags);
         if (!logged) {
             logged = true;
-            if (!ok) LOGW(kTag, "shader disk cache: %s/shaders_spirv.bin cannot be opened: shaders translated each session",
-                          dir.c_str());
-            else LOGI(kTag, "shader disk cache: %zu translated shaders on disk%s", c.Entries(),
-                      c.StartedOver() ? " (started over: written by another shader translator version or setting)" : "");
+            if (!ok) LOGW(kTag, "shader disk cache: %s cannot be opened: shaders translated each session", path.c_str());
+            else LOGI(kTag, "shader disk cache: %zu translated shaders on disk%s (%s)", c.Entries(),
+                      c.StartedOver() ? " (started over: the file was damaged or full)" : "",
+                      path.c_str() + dir.size() + 1);
         }
     }
     // New translations written on a background thread (with the 10 s report).
