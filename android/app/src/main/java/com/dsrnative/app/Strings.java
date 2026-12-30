@@ -1379,20 +1379,18 @@ final class Strings {
                 "平衡可平滑邊緣，高以場景解析度繪製水面。極高還會改善反射並增加 GPU 負載。");
         put("refl_t", "Water reflections", "Reflets de l'eau", "Wasserspiegelungen", "Riflessi dell'acqua",
                 "Reflejos del agua", "Reflexos da água", "Отражения в воде", "水面の反射", "물 반사", "水面反射", "水面反射");
-        put("refl_half", "Every 2nd frame", "Une image sur 2", "Jedes 2. Bild", "Un frame su 2", "1 de cada 2 cuadros",
-                "1 a cada 2 quadros", "Через кадр", "2フレームに1回", "2프레임마다", "每2帧一次", "每2幀一次");
         put("refl_n",
-                "Every 2nd frame costs less, but reflections can lag slightly when the camera moves. Off is the fastest.",
-                "Une image sur 2 coûte moins, mais les reflets peuvent être un peu en retard quand la caméra bouge. Désactivé est le plus rapide.",
-                "Jedes 2. Bild kostet weniger, aber Spiegelungen können bei Kamerabewegungen leicht nachhängen. Aus ist am schnellsten.",
-                "Un frame su 2 pesa meno, ma i riflessi possono restare un po' indietro quando la telecamera si muove. No è il più veloce.",
-                "1 de cada 2 cuadros cuesta menos, pero los reflejos pueden ir algo retrasados al mover la cámara. No es lo más rápido.",
-                "1 a cada 2 quadros custa menos, mas os reflexos podem atrasar um pouco quando a câmera se move. Desligado é o mais rápido.",
-                "«Через кадр» снижает нагрузку, но отражения могут слегка отставать при движении камеры. «Выкл» — самый быстрый вариант.",
-                "2フレームに1回は負荷が下がりますが、カメラを動かすと反射が少し遅れることがあります。オフが最も高速です。",
-                "2프레임마다는 부하가 줄지만 카메라를 움직이면 반사가 약간 늦을 수 있습니다. 끄기가 가장 빠릅니다.",
-                "每2帧一次可降低负载，但镜头移动时反射可能略有延迟。关闭最快。",
-                "每2幀一次可降低負載，但鏡頭移動時反射可能略有延遲。關閉最快。");
+                "Off is faster in areas with water, but the water shows no reflections.",
+                "Désactivé est plus rapide dans les zones avec de l'eau, mais l'eau n'a plus de reflets.",
+                "Aus ist in Gebieten mit Wasser schneller, aber das Wasser zeigt keine Spiegelungen.",
+                "\"No\" è più veloce nelle zone con acqua, ma l'acqua non mostra riflessi.",
+                "\"No\" es más rápido en zonas con agua, pero el agua no muestra reflejos.",
+                "Desligado é mais rápido em áreas com água, mas a água não mostra reflexos.",
+                "«Выкл» быстрее в местах с водой, но вода не показывает отражений.",
+                "オフにすると水のある場所で高速になりますが、水面に反射が映りません。",
+                "끄기는 물이 있는 지역에서 더 빠르지만 물에 반사가 보이지 않습니다.",
+                "关闭后在有水的区域更快，但水面不显示反射。",
+                "關閉後在有水的區域更快，但水面不顯示反射。");
         put("shq_t",
                 "Shadow quality",
                 "Qualité des ombres",

@@ -99,7 +99,7 @@ struct RuntimeConfig {
     // 3 = the game's 2048 (1024 with performance_mode).
     int shadow_quality = 3;
     int reflection_optimizations = 0;  // diagnostics, settings.txt bit 1: depth stores, bit 2: static mesh culling
-    int reflections = 0;     // the water's: 0 every frame, 1 every second frame, 2 off (reflection_refresh.h)
+    int reflections = 0;     // the water's: 0 as the game draws them, 2 off
     int enhanced_water = 1;  // 0 original, 1 depth-aware, 2 full surface, 3 full surface + larger reflections
     // skip_prepass (experimental, for Mali): the game's depth-only world pass is left out and the colour pass writes
     // the depth instead (vk_backend.cpp, PrepassStat). 1 = all of it; 2 = only its alpha-tested draws (foliage,

@@ -957,7 +957,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "fsr")) cfg->fsr = v != 0;
             else if (!strcmp(key, "fsr_half")) cfg->fsr_half = v != 0;
             else if (!strcmp(key, "reflection_optimizations")) cfg->reflection_optimizations = std::clamp(v, 0, 3);
-            else if (!strcmp(key, "reflections")) cfg->reflections = std::clamp(v, 0, 2);
+            else if (!strcmp(key, "reflections")) cfg->reflections = v == 2 ? 2 : 0;
             else if (!strcmp(key, "enhanced_water")) cfg->enhanced_water = std::clamp(v, 0, 3);
             else if (!strcmp(key, "shadow_quality")) cfg->shadow_quality = std::clamp(v, 0, 3);
             else if (!strcmp(key, "skip_prepass")) cfg->skip_prepass = std::clamp(v, 0, 2);
