@@ -1123,9 +1123,40 @@ static void TestTextSize() {
     std::copy(std::begin(kLetterScaleCode), std::end(kLetterScaleCode), text.begin() + 7);
     CHECK(FindLetterScale(text.data(), text.size()) == -1);  // twice: not known which
 
-    // 100% is exactly the game's own arithmetic.
-    CHECK(LetterScale(24, 50, 1) == 1.0f / 50 * 24);
-    CHECK(LetterScale(24, 56, 1.25f) == 1.0f / 56 * 24 * 1.25f);
+    // The text styles as the game has them, names relocated.
+    std::vector<uint8_t> data(1024);
+    for (int s = 0; s < 13; s++) {
+        const uint64_t name = 0x7123456780ull + s * 18;
+        const int32_t kind = s == 12 ? 2 : 1;
+        const float scale = float(10 + 2 * s) / 24;
+        const float f[3] = {24.0f, s == 12 ? 1.5f : scale, s == 12 ? 1.5833334f : scale};
+        memcpy(&data[0x90 + s * 24], &name, 8);
+        memcpy(&data[0x90 + s * 24 + 8], &kind, 4);
+        memcpy(&data[0x90 + s * 24 + 12], f, 12);
+    }
+    CHECK(FindTextStyles(data.data(), data.size()) == 0x90);
+    CHECK(FindTextStyles(data.data(), 0x90 + 13 * 24 - 1) == -1);  // cut off
+    const std::vector<uint8_t> before = data;
+    MarkTitleStyles(data.data() + 0x90);
+    for (int s = 0; s < 13; s++) {
+        float size;
+        memcpy(&size, &data[0x90 + s * 24 + 12], 4);
+        CHECK(size == (s >= 9 && s <= 11 ? kTitleStyleSize : 24.0f));  // 28, 30 and 32pt; not the subtitles
+        memcpy(&data[0x90 + s * 24 + 12], &before[0x90 + s * 24 + 12], 4);
+    }
+    CHECK(data == before);  // nothing else changed
+    data[0x90 + 5 * 24 + 8] = 3;
+    CHECK(FindTextStyles(data.data(), data.size()) == -1);
+    std::vector<uint8_t> twice = before;
+    twice.insert(twice.end(), before.begin(), before.end());
+    CHECK(FindTextStyles(twice.data(), twice.size()) == -1);
+
+    // 100% is exactly the game's own arithmetic; the titles' factor only moves titles.
+    CHECK(LetterScale(24, 50, 1, 1) == 1.0f / 50 * 24);
+    CHECK(LetterScale(24, 56, 1.25f, 1) == 1.0f / 56 * 24 * 1.25f);
+    CHECK(LetterScale(24, 50, 1, 1.2f) == 1.0f / 50 * 24);
+    CHECK(LetterScale(kTitleStyleSize, 50, 1, 1.2f) == 1.0f / 50 * kTitleStyleSize * 1.2f);
+    CHECK(LetterScale(kTitleStyleSize, 50, 1.1f, 1.2f) == 1.0f / 50 * kTitleStyleSize * (1.1f * 1.2f));
 }
 
 static void TestChipTemps() {
