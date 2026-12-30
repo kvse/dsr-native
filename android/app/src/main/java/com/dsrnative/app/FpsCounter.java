@@ -241,19 +241,17 @@ public final class FpsCounter {
         final int fw = sRoot == null ? 0 : sRoot.getWidth(), tw = sTemp == null ? 0 : sTemp.getWidth();
         int fx = 0, tx = 0, ty = top;
         if (sStats != null) {
-            android.widget.LinearLayout.LayoutParams sp = (android.widget.LinearLayout.LayoutParams) sStats.getLayoutParams();
-            if (sp.leftMargin != tw) {
-                sp.leftMargin = tw;
-                sStats.setLayoutParams(sp);
-            }
-            sideways(sStats, tw > 0 ? 0 : 8, 8, dp);
+            // The room for the temperature is part of the line, so the two are centred together.
+            final int l = tw > 0 ? tw : Math.round(8 * dp);
+            if (sStats.getPaddingLeft() != l)
+                sStats.setPadding(l, sStats.getPaddingTop(), sStats.getPaddingRight(), sStats.getPaddingBottom());
             if (sLastNs != 0) fitGraph();  // before that the lines are not filled in
         }
         if (sTemp != null) sideways(sTemp, 8, sStats != null ? 4 : 8, dp);  // before the "·" of the box's line
         if (sTemp != null) sTemp.setBackground(sGraph != null ? null : background(dp));
         if (fw > 0 && tw > 0) {
             if (sGraph != null) {
-                tx = -(fw - tw) / 2 + sRoot.getPaddingLeft();
+                tx = -(fw - tw) / 2 + sStats.getLeft();
                 ty = top + sStats.getTop();
             } else {
                 fx = -(tw + gap) / 2;
@@ -270,7 +268,7 @@ public final class FpsCounter {
      */
     private static void fitGraph() {
         if (sGraph == null || sStats == null) return;
-        final int want = Math.max(lineWidth(sView), lineWidth(sStats) + (sTemp == null ? 0 : sTemp.getWidth()));
+        final int want = Math.max(lineWidth(sView), lineWidth(sStats));
         final ViewGroup.LayoutParams lp = sGraph.getLayoutParams();
         final float slack = 16 * sGraph.getResources().getDisplayMetrics().density;
         if (want <= lp.width && want >= lp.width - slack) return;
@@ -383,10 +381,9 @@ public final class FpsCounter {
             box.setGravity(Gravity.CENTER_HORIZONTAL);
             box.setPadding(Math.round(6 * dp), Math.round(2 * dp), Math.round(6 * dp), Math.round(4 * dp));
             box.setBackground(bg);
-            // Both lines start at the left edge, the first one with room for the longest numbers.
             final android.widget.LinearLayout.LayoutParams line = new android.widget.LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            line.gravity = Gravity.START;
+            line.gravity = Gravity.CENTER_HORIZONTAL;
             box.addView(t, line);
             stats = label(activity, dp);
             stats.setPadding(Math.round(8 * dp), stats.getPaddingTop(), stats.getPaddingRight(), stats.getPaddingBottom());
@@ -409,7 +406,11 @@ public final class FpsCounter {
                 addTemp(activity, 0);
             }
             place(activity);
-            // Its size changes with the numbers: the temperature follows.
+            // Its size and the second line's place change with the numbers: the temperature follows.
+            if (stats != null)
+                stats.addOnLayoutChangeListener((v, l, tp, r, b, ol, ot, or, ob) -> {
+                    if (sTemp != null && (l != ol || tp != ot)) v.post(() -> place(activity));
+                });
             root.addOnLayoutChangeListener((v, l, tp, r, b, ol, ot, or, ob) -> {
                 if (sTemp != null && (r - l != or - ol || b - tp != ob - ot)) v.post(() -> place(activity));
             });

@@ -2233,6 +2233,8 @@ public final class SettingsMenu {
                 new String[] {"16:9", "auto", "4:3", "21:9"},
                 new String[] {"16:9 " + Strings.t("default_mark"), Strings.t("aspect_fill"), "4:3", "21:9"}, "16:9");
         toggle("docked", Strings.t("docked_t"), Strings.t("docked_n"), "1", "0", "0");
+        String[] sizes = {"100", "110", "120", "130"}, sizeNames = {"100%", "110%", "120%", "130%"};
+        choice("text_size", Strings.t("textsize_t"), Strings.t("textsize_n"), sizes, sizeNames, "100");
         // The game's own light adaptation works now (it never did before: 1.37 made up for it), so 1.0 is the default.
         choice("exposure", Strings.t("bright_t"), null, new String[] {"1.0", "1.37"},
                 new String[] {Strings.t("bright_def"), Strings.t("bright_more")}, "1.0");
@@ -4242,6 +4244,7 @@ public final class SettingsMenu {
             final String code = Strings.CODES[i];
             final TextView row = chip(Strings.NAMES[i], false);
             row.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            row.setTextDirection(View.TEXT_DIRECTION_LTR);  // a right-to-left name starts on the left like the others
             row.setSelected(i == curIndex);
             row.setOnClickListener(v -> {
                 if (row.isSelected()) return;

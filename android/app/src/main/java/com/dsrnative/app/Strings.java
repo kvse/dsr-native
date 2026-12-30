@@ -11,10 +11,13 @@ import java.util.Map;
 final class Strings {
     private Strings() {}
 
-    /** The game's languages: settings.txt code and name in the language itself. Same order as the columns below. */
-    static final String[] CODES = {"en-US", "fr", "de", "it", "es", "pt", "ru", "ja", "ko", "zh-CN", "zh-TW"};
+    /**
+     * The game's languages: settings.txt code and name in the language itself. Same order as the columns below. Then the
+     * ones the app adds (ExtraLanguage): the menu has no column for them and stays English.
+     */
+    static final String[] CODES = {"en-US", "fr", "de", "it", "es", "pt", "ru", "ja", "ko", "zh-CN", "zh-TW", "fa"};
     static final String[] NAMES = {"English", "Français", "Deutsch", "Italiano", "Español", "Português", "Русский",
-            "日本語", "한국어", "简体中文", "繁體中文"};
+            "日本語", "한국어", "简体中文", "繁體中文", "فارسی"};
 
     private static int sLang = 0;
 
@@ -276,6 +279,20 @@ final class Strings {
                 "가벼운 효과, 작은 그림자, 75% 렌더 배율.",
                 "更轻的特效、更小的阴影和 75% 渲染比例。",
                 "更輕的特效、更小的陰影和 75% 渲染比例。");
+        put("textsize_t", "Text size", "Taille du texte", "Textgröße", "Dimensione del testo", "Tamaño del texto",
+                "Tamanho do texto", "Размер текста", "文字サイズ", "글자 크기", "文字大小", "文字大小");
+        put("textsize_n",
+                "Makes the game's menus, item descriptions, messages and subtitles larger. A few long texts may not fit at 130%.",
+                "Agrandit les menus, les descriptions d'objets, les messages et les sous-titres du jeu. Quelques longs textes peuvent dépasser à 130 %.",
+                "Vergrößert Menüs, Gegenstandsbeschreibungen, Meldungen und Untertitel des Spiels. Einige lange Texte passen bei 130 % eventuell nicht.",
+                "Ingrandisce menu, descrizioni degli oggetti, messaggi e sottotitoli del gioco. Alcuni testi lunghi potrebbero non entrare al 130%.",
+                "Agranda los menús, las descripciones de objetos, los mensajes y los subtítulos del juego. Algunos textos largos pueden no caber al 130 %.",
+                "Aumenta os menus, as descrições de itens, as mensagens e as legendas do jogo. Alguns textos longos podem não caber em 130%.",
+                "Увеличивает меню, описания предметов, сообщения и субтитры игры. Некоторые длинные тексты могут не поместиться при 130%.",
+                "ゲームのメニュー、アイテムの説明、メッセージ、字幕を大きくします。130% では長い文章がはみ出すことがあります。",
+                "게임의 메뉴, 아이템 설명, 메시지, 자막을 크게 표시합니다. 130%에서는 일부 긴 글이 넘칠 수 있습니다.",
+                "放大游戏的菜单、物品说明、消息和字幕。130% 时少数长文本可能放不下。",
+                "放大遊戲的選單、物品說明、訊息和字幕。130% 時少數長文字可能放不下。");
         put("fps_simple", "Simple");
         put("fps_detailed", "Detailed");
         put("fpsgraph_n",

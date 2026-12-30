@@ -59,6 +59,7 @@
 #include "runtime/builtin_cheats.h"
 #include "runtime/hud_hide.h"
 #include "runtime/runtime.h"
+#include "runtime/text_size.h"
 #include "runtime/cheats.h"
 
 namespace {
@@ -593,6 +594,13 @@ void LogDeviceInfo() {
 
 bool g_touch_gpu_setting = true;  // settings touch_gpu (read by the touch controls before the game's config is set)
 bool g_face_by_position = false;  // `face_buttons` setting (see KeyToButton)
+// A language the game does not have (`language` setting): the app's files for it take the place of the English ones.
+std::string g_extra_language;
+bool IsExtraLanguage(const char* code) {
+    for (const char* k : {"fa"})
+        if (!strcmp(code, k)) return true;
+    return false;
+}
 std::string g_button_icons = "default";  // `button_icons` setting: default, playstation or x360
 AAssetManager* g_assets = nullptr;       // the app's assets (button icon sets)
 
@@ -843,7 +851,12 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                                                          "zh-CN", "zh-TW", "en-GB", "fr-CA", "es-419"};
                 bool known = false;
                 for (const char* code : kLanguages) known = known || !strcmp(code, value);
+                g_extra_language.clear();
                 if (known) cfg->language = value;
+                else if (IsExtraLanguage(value)) {  // replaces the English files (ExtraLanguage.java)
+                    g_extra_language = value;
+                    cfg->language = "en-US";
+                }
                 else LOGW(kTag, "settings: unknown language '%s': using %s", value, cfg->language.c_str());
             }
             else if (!strcmp(key, "bc_etc2")) cfg->bc_etc2 = v != 0;
@@ -943,6 +956,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "skip_hidden")) cfg->skip_hidden = std::clamp(v, 0, 2);
             else if (!strcmp(key, "performance_mode")) cfg->performance_mode = v != 0;
             else if (!strcmp(key, "docked")) cfg->docked = v != 0;
+            else if (!strcmp(key, "text_size")) cfg->text_size = std::clamp(v, 50, 200);
             else if (!strcmp(key, "texture_mip_skip")) cfg->texture_mip_skip = std::clamp(v, 0, 1);
             else if (!strcmp(key, "pass_load_skip")) cfg->pass_load_skip = v != 0;
             else if (!strcmp(key, "staging_memory")) cfg->staging_memory = value;
@@ -1622,6 +1636,9 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
             }
     } else if (key == "docked") {
         now = dsr::RequestDocked(value == "1");
+    } else if (key == "text_size") {
+        c.text_size = std::clamp(atoi(value.c_str()), 50, 200);
+        now = dsr::SetTextSize(c.text_size);
     } else if (key == "restart_renderer") {
         dsr::hle::nvn::RequestRendererRestart();
         now = true;
@@ -1953,6 +1970,41 @@ std::string TakeGameFolder(android_app* app) {
     if (env->ExceptionCheck()) env->ExceptionClear();
     return r;
 }
+// The folder with the files of g_extra_language, made on the first start (GameActivity.prepareLanguage). Empty = none:
+// the game stays English. Called on the game's start-up thread; the first time takes a few seconds.
+std::string PrepareLanguage(const dsr::RuntimeConfig& cfg) {
+    android_app* app = g_app_for_files;
+    if (g_extra_language.empty() || !app) return "";
+    JavaVM* vm = app->activity->vm;
+    JNIEnv* env = nullptr;
+    if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return "";
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string r;
+    jobject activity = app->activity->clazz;
+    jclass cls = env->GetObjectClass(activity);
+    jmethodID m = env->GetMethodID(cls, "prepareLanguage",
+                                   "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+    if (m && !env->ExceptionCheck()) {
+        jstring code = env->NewStringUTF(g_extra_language.c_str());
+        jstring game = env->NewStringUTF(cfg.game_dir.c_str());
+        jstring cache = env->NewStringUTF(cfg.cache_dir.c_str());
+        r = JString(env, static_cast<jstring>(env->CallObjectMethod(activity, m, code, game, cache)));
+    }
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        r.clear();
+    }
+    vm->DetachCurrentThread();
+    const int ms = int(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    if (r.empty() || r[0] == '!') {
+        LOGE(kTag, "language %s: its files could not be made (%s): English instead", g_extra_language.c_str(),
+             r.empty() ? "no answer" : r.c_str() + 1);
+        return "";
+    }
+    LOGI(kTag, "language %s: files in %s (%d ms)", g_extra_language.c_str(), r.c_str(), ms);
+    return r;
+}
 // Shows the "game files not found" dialog, whose button opens the system folder picker.
 void AskGameFolder(android_app* app, const std::string& title, const std::string& message) {
     JNIEnv* env = GlueEnv(app);
@@ -2200,9 +2252,10 @@ void StartGame(android_app* app) {
     StartTouchControls(app);
     StartRumble(app);
     StartSettingsMenu(app, base, cfg);
-    const dsr::RuntimeConfig run_cfg = cfg;
+    dsr::RuntimeConfig run_cfg = cfg;
     StartThermalWatch();
-    std::thread([run_cfg] {
+    std::thread([run_cfg]() mutable {
+        run_cfg.lang_dir = PrepareLanguage(run_cfg);
         std::string err;
         if (!dsr::LoadGame(run_cfg, &err)) {
             LOGE(kTag, "LoadGame failed: %s", err.c_str());
