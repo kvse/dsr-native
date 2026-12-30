@@ -101,7 +101,6 @@ struct RuntimeConfig {
     // shadow_quality: 0 = no shadows (the shadow map pass is not drawn, lookups say "lit"), 1 = 512, 2 = 1024,
     // 3 = the game's 2048 (1024 with performance_mode).
     int shadow_quality = 3;
-    int reflection_optimizations = 0;  // diagnostics, settings.txt bit 1: depth stores, bit 2: static mesh culling
     // texture_memo = 1 (settings.txt, default): within a frame, a texture used again is not looked up again
     // (vk_backend.cpp, tex_memo_). 0 only to compare.
     bool texture_memo = true;
