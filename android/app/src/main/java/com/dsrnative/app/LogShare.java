@@ -38,6 +38,9 @@ final class LogShare {
     private static final int RUNS = 4;  // this session and the three before it
     private static final Pattern RUN_LOG = Pattern.compile("dsr_\\d{8}_\\d{6}\\.txt");
 
+    private static final Pattern REFLECTION = Pattern.compile(
+            "_r3d_(a083e92aa5b4c639|b4279ed4401fd029|3d9395ce1628a935)_[0-9a-f]{16}\\.spv");
+
     interface Done {
         void result(boolean ok, String message);
     }
@@ -80,7 +83,14 @@ final class LogShare {
                         for (String log : logs.subList(0, Math.min(RUNS, logs.size()))) {
                             runs++;
                             String base = log.substring(0, log.length() - 4);
-                            for (String n : Arrays.asList(log, base + "_logcat.txt")) {
+                            List<String> files = new ArrayList<>(Arrays.asList(log, base + "_logcat.txt"));
+                            if (names != null) for (String n : names) {
+                                if (files.size() >= 14) break; // two logs and up to four variants per shader
+                                if (!n.startsWith(base) || !REFLECTION.matcher(n.substring(base.length())).matches()) continue;
+                                long bytes = new File(dir, n).length();
+                                if (bytes >= 20 && bytes <= 1048576 && bytes % 4 == 0) files.add(n);
+                            }
+                            for (String n : files) {
                                 File f = new File(dir, n);
                                 if (!f.isFile()) continue;
                                 z.putNextEntry(new ZipEntry(n));

@@ -2030,11 +2030,20 @@ static void TestReflection() {
     CHECK(clip.Test(box, buffers, key) == ClipProgram::Keep);
     c3[17] = NAN;
     CHECK(clip.Test(box, buffers, key) == ClipProgram::Unsupported);
-    CHECK(!clip.Compile(make(0x90).spirv));  // second attribute not in bounds
+    std::string report;
+    CHECK(clip.Compile(translated.spirv, &report));
+    CHECK(!clip.Compile(make(0x90).spirv, &report));  // second attribute not in bounds
+    CHECK(report.find("X:") != std::string::npos && report.find("location=1") != std::string::npos);
+    CHECK(report.find("OpAccessChain") != std::string::npos);
+    auto branch = translated.spirv;
+    branch.insert(branch.begin() + 5, {(2u << 16) | SpvOpBranch, 1u});
+    CHECK(!clip.Compile(branch, &report));
+    CHECK(report.find("word=5") != std::string::npos && report.find("OpBranch") != std::string::npos);
     CHECK(clip.Test(box, buffers, key) == ClipProgram::Unsupported);
     translated.spirv.pop_back();
     translated.spirv.push_back(0);
-    CHECK(!clip.Compile(translated.spirv));
+    CHECK(!clip.Compile(translated.spirv, &report));
+    CHECK(report.find("instruction length") != std::string::npos);
     points[4] = NAN;
     CHECK(!box.Build(reinterpret_cast<const uint8_t*>(points), sizeof points, 16));
 

@@ -8,7 +8,9 @@
 #include <vector>
 
 #include "hle/nvn/water.h"
+#define SPV_ENABLE_UTILITY_CODE
 #include "hle/nvn/shader/spirv_builder.h"
+#undef SPV_ENABLE_UTILITY_CODE
 
 namespace dsr::hle::nvn::water {
 
@@ -44,9 +46,26 @@ public:
         return offsets;
     }
 
-    bool Compile(const std::vector<uint32_t>& words) {
+    // The first hard failure, or the first unresolved dependency per clip component.
+    // Word offsets refer to the exact exported module, including its five-word header.
+    bool Compile(const std::vector<uint32_t>& words, std::string* report = nullptr) {
+        if (report) report->clear();
+        unsigned at = 0, recognized = 0;
+        auto fail = [&](const char* reason) {
+            if (report) {
+                auto& out = *report;
+                out += std::string(reason) + " nodes=" + std::to_string(recognized);
+                if (at && at < words.size()) {
+                    out += " word=" + std::to_string(at) + " opcode=" + std::to_string(words[at] & 65535) +
+                           "/" + SpvOpToString(SpvOp(words[at] & 65535)) + " args=";
+                    for (unsigned k = 1; k < std::min(9u, words[at] >> 16) && at+k < words.size(); ++k)
+                        out += std::to_string(words[at+k]) + ",";
+                }
+            }
+            return false;
+        };
         ops_.clear();
-        if (words.size() < 5 || words[0] != SpvMagicNumber || words[3] < 2 || words[3] > 65536) return false;
+        if (words.size() < 5 || words[0] != SpvMagicNumber || words[3] < 2 || words[3] > 65536) return fail("header");
         const unsigned bound = words[3];
         struct Id {
             uint32_t value = 0, location = ~0u, binding = ~0u, storage = ~0u;
@@ -54,22 +73,36 @@ public:
         };
         std::vector<Id> ids(bound);
         std::vector<Node> nodes(1);
+        // Preserve the defining instruction of unknown leaves through register stores,
+        // loads and bitcasts. Only use actual result IDs, never decoration operands.
+        std::vector<unsigned> definition(report ? bound : 0);
+        auto unknown = [&](unsigned id) {
+            if (!report || id >= bound || !definition[id]) return 0u;
+            nodes.push_back({Unknown, definition[id], id});
+            return unsigned(nodes.size() - 1);
+        };
         uint32_t position = 0, glsl = 0, output[4]{};
         unsigned labels = 0;
         for (size_t pc = 5; pc < words.size();) {
+            at = unsigned(pc);
             const auto* w = words.data() + pc;
             const auto op = SpvOp(w[0] & 65535);
             const unsigned n = w[0] >> 16;
-            if (!n || n > words.size() - pc) return false;
+            if (!n || n > words.size() - pc) return fail("instruction length");
             pc += n;
-            auto val = [&](unsigned i) -> unsigned { return i < n && w[i] < bound ? ids[w[i]].value : 0; };
+            auto val = [&](unsigned i) -> unsigned {
+                if (i >= n || w[i] >= bound) return 0;
+                auto& id = ids[w[i]];
+                if (report && !id.value) id.value = unknown(w[i]);
+                return id.value;
+            };
             auto literal = [&](unsigned i) -> unsigned {
                 auto x = nodes[val(i)];
                 return x.kind == Literal ? x.a : ~0u;
             };
-            if (op == SpvOpLabel && ++labels != 1) return false;
+            if (op == SpvOpLabel && ++labels != 1) return fail("extra label");
             if (op == SpvOpBranch || op == SpvOpBranchConditional || op == SpvOpSwitch ||
-                op == SpvOpFunctionCall || op == SpvOpCopyMemory || op == SpvOpCopyMemorySized) return false;
+                op == SpvOpFunctionCall || op == SpvOpCopyMemory || op == SpvOpCopyMemorySized) return fail("control flow or memory copy");
             if (op == SpvOpExtInstImport && n == 6 && !std::memcmp(w+2, "GLSL.std.450", 13)) glsl = w[1];
             if (op == SpvOpDecorate && n == 4 && w[1] < bound) {
                 if (w[2] == SpvDecorationBuiltIn && w[3] == SpvBuiltInPosition) position = w[1];
@@ -79,12 +112,17 @@ public:
             if (op == SpvOpStore && n >= 3 && w[1] < bound) {
                 auto& ptr = ids[w[1]];
                 if (ptr.component >= 0) output[ptr.component] = val(2);
-                else if (w[1] == position) return false;
+                else if (w[1] == position) return fail("whole position store");
                 else if (ptr.storage == SpvStorageClassFunction) ptr.value = val(2);
                 continue;
             }
             if (n < 3 || w[2] >= bound) continue;
             auto& dst = ids[w[2]];
+            if (report) {
+                bool result, typed;
+                SpvHasResultAndType(op, &result, &typed);
+                if (result && typed) definition[w[2]] = at;
+            }
             Node node;
             switch (op) {
             case SpvOpConstant:
@@ -95,9 +133,9 @@ public:
                 if (dst.storage == SpvStorageClassFunction) dst.value = val(4);
                 break;
             case SpvOpAccessChain:
-                if (n < 5 || w[3] >= bound) return false;
+                if (n < 5 || w[3] >= bound) return fail("access chain");
                 if (w[3] == position) {
-                    if (n != 5 || literal(4) >= 4) return false;
+                    if (n != 5 || literal(4) >= 4) return fail("position index");
                     dst.component = int(literal(4));
                 } else if (ids[w[3]].storage == SpvStorageClassInput && ids[w[3]].location == 0 &&
                            n == 5 && literal(4) < 4) {
@@ -123,27 +161,50 @@ public:
             if (node.kind != Unknown) {
                 dst.value = unsigned(nodes.size());
                 nodes.push_back(node);
+                ++recognized;
             }
         }
-        if (!position || labels != 1) return false;
+        at = 0;
+        if (report) *report = "position=" + std::to_string(position) + " labels=" + std::to_string(labels) + " ";
+        if (!position || labels != 1) return fail(!position ? "missing position" : "missing label");
         // Compact only the live operations. Index zero denotes an unknown input.
         std::vector<uint32_t> index(nodes.size());
         std::vector<Node> live(1);
+        const char* reason = nullptr;
         auto emit = [&](auto& self, unsigned i, unsigned depth) -> unsigned {
-            if (!i || depth >= Limit) return 0;
+            if (!i || depth >= Limit) {
+                reason = !i ? "missing value" : "expression depth limit";
+                return 0;
+            }
             if (index[i]) return index[i];
             Node x = nodes[i];
+            if (x.kind == Unknown) {
+                at = x.a;
+                reason = "unresolved dependency";
+                if (report && (words[at] & 65535) == SpvOpAccessChain) {
+                    const auto& base = ids[words[at+3]];
+                    *report += "storage=" + std::to_string(base.storage) + " binding=" + std::to_string(base.binding)
+                             + " location=" + std::to_string(base.location) + " ";
+                }
+                return 0;
+            }
             if (x.kind >= Neg && !(x.a = self(self, x.a, depth+1))) return 0;
             if (x.kind >= Add && !(x.b = self(self, x.b, depth+1))) return 0;
             if (x.kind == Fma && !(x.c = self(self, x.c, depth+1))) return 0;
-            if (live.size() >= Limit) return 0;
+            if (live.size() >= Limit) { reason = "live node limit"; return 0; }
             live.push_back(x);
             return index[i] = unsigned(live.size() - 1);
         };
         for (unsigned j = 0; j < 3; ++j) {
             roots_[j] = emit(emit, output[j == 2 ? 3 : j], 0);
-            if (!roots_[j]) return false;
+            if (!roots_[j]) {
+                if (!report) return false;
+                *report += std::string(" ") + "XYW"[j] + ":";
+                fail(reason);
+                at = 0;
+            }
         }
+        if (!roots_[0] || !roots_[1] || !roots_[2]) return false;
         ops_.swap(live);
         return true;
     }

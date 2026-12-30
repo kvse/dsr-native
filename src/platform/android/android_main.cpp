@@ -368,7 +368,15 @@ int ReportAchievementImpl(int index) {
     return result;
 }
 
+tm g_log_time{};
 int CreateUserFileImpl(const char* name, const char* mime_type) {
+    // Match only reflection diagnostics to the run log, including cache hits after startup.
+    char run[32];
+    std::string scoped;
+    if (!strncmp(name, "r3d_", 4) && strftime(run, sizeof(run), "dsr_%Y%m%d_%H%M%S_", &g_log_time)) {
+        scoped = std::string(run) + name;
+        name = scoped.c_str();
+    }
     if (!g_app_for_files) return -1;
     std::string why;
     if (!g_log_dir.empty()) {
@@ -382,7 +390,6 @@ int CreateUserFileImpl(const char* name, const char* mime_type) {
 }
 
 // The run log's start time (names the logcat file) and whether it went through MediaStore (Download/DSRNative/logs).
-tm g_log_time{};
 bool g_log_via_media_store = false;
 
 // After the settings are read (detailed_logs, see RuntimeConfig). Always: the logcat mirror is started (its file named
@@ -486,6 +493,7 @@ void SetupLogFile(android_app* app) {
     localtime_r(&now, &t);
     char name[64];
     strftime(name, sizeof(name), "dsr_%Y%m%d_%H%M%S.txt", &t);
+    g_log_time = t;
 
     // The run log goes into the app folder's logs/. Not chosen yet (first start of this version, or its files are
     // being moved): the lines are kept until StartGame knows the folder (OpenPendingLog).
@@ -493,7 +501,6 @@ void SetupLogFile(android_app* app) {
     if (app_folder.empty()) {
         dsr::StartLogBuffer();
         g_log_pending_name = name;
-        g_log_time = t;
         return;
     }
     if (app_folder != kDownloadsDir) {
@@ -501,7 +508,6 @@ void SetupLogFile(android_app* app) {
         MakeDirs(dir);
         if (dsr::OpenLogFile((dir + "/" + name).c_str())) {
             g_log_dir = dir;
-            g_log_time = t;
             g_log_via_media_store = false;
             LOGI(kTag, "log file: %s/%s", dir.c_str(), name);
             return;
@@ -515,7 +521,6 @@ void SetupLogFile(android_app* app) {
     if (fd >= 0) {
         dsr::SetLogFileFd(fd);
         LOGI(kTag, "log file: Download/DSRNative/logs/%s (via MediaStore)", name);
-        g_log_time = t;
         g_log_via_media_store = true;
         return;
     }

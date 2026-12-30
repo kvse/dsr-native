@@ -620,6 +620,9 @@ struct Image {
     uint64_t store_key = 0;
     DepthPass depth_pass;
     bool store_dropped = false, reflection_drop = false;
+    // State follows the image across command lists and parked image reuse.
+    bool reflection_watch = false, reflection_candidate = false;
+    int reflection_end = 0;
     // Ever had depth written by a fragment shader (gl_FragDepth): depth tests against it are done in the shader.
     bool fragdepth_written = false;
     BcKind bc = BcKind::None;  // block-compressed texture converted on upload (GPU without BC support)
@@ -6258,10 +6261,12 @@ private:
             vkCmdPipelineBarrier(cb, src_stages, dst_stages, 0, 0, nullptr, 0, nullptr, 1, &b);
         });
     }
-    void Transition(Image& img, VkImageLayout to) {
+    void Transition(Image& img, VkImageLayout to, int caller = __builtin_LINE()) {
         // Sampled, copied, cleared by a command...: anything but a pass on it reads (or may read) the depth left.
         if (img.store_key && to != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL && !img.clear_pending)
-            DepthStoreUsed(img, true);
+            DepthStoreUsed(img, true, to == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ? "transfer-src" :
+                                      to == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ? "transfer-dst" : "transition",
+                           caller, int(to));
         if (img.clear_pending) FlushClear(img);
         if (img.layout == to) return;
         RawBarrier(img.image, img.aspect, img.layout, to, uint32_t(img.levels), uint32_t(img.layers));
@@ -6320,7 +6325,8 @@ private:
         // depth_discard: a clear of the whole image (every aspect; one level and layer) overwrites the depth the last
         // pass left without reading it (the game clears its main depth buffer this way about once a frame).
         if (img.store_key)
-            DepthStoreUsed(img, !(img.clear_aspect == img.aspect && img.levels == 1 && img.layers == 1));
+            DepthStoreUsed(img, !(img.clear_aspect == img.aspect && img.levels == 1 && img.layers == 1),
+                           "flush-clear", __LINE__, why);
         img.clear_pending = false;
         // Predicts the next clear of this image: done early (EarlyClear) only if this one cost a pass. A clear done
         // separately with no pass open costs nothing extra, and predicting from it made the prediction stick: the
@@ -6454,6 +6460,12 @@ private:
             return;
         }
         EndRendering();
+        if (img->reflection_watch && reflection_copy_logs_ < 24) {
+            ++reflection_copy_logs_;
+            const TexRef& target = st_.rts[size_t(st_.num_rt)];
+            LOGI(kTag, "R2A direct clear image=%llu aspects=%x level=%u layer=%u",
+                 (unsigned long long)img->serial, unsigned(a), SubLevel(*img, target.level), SubLayer(*img, target.layer));
+        }
         Transition(*img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkClearDepthStencilValue v{std::clamp(c.depth, 0.0f, 1.0f), uint32_t(c.stencil)};
         const TexRef& ref = st_.rts[size_t(st_.num_rt)];
@@ -6496,6 +6508,12 @@ private:
                  sw0, sh0, sr0.x, sr0.y, src.width, src.height, src.nvn_format, (unsigned long long)src.addr, dw0, dh0,
                  dr0.x, dr0.y, dst.width, dst.height, dst.nvn_format, (unsigned long long)dst.addr);
         if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+        if ((src.reflection_watch || dst.reflection_watch) && reflection_copy_logs_ < 24) {
+            ++reflection_copy_logs_;
+            LOGI(kTag, "R2A copy src=%llu region=%d,%d %dx%d dst=%llu region=%d,%d %dx%d",
+                 (unsigned long long)src.serial, s2.x, s2.y, sw, sh,
+                 (unsigned long long)dst.serial, d2.x, d2.y, dw, dh);
+        }
         Transition(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         Transition(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         const bool can_blit = (src.features & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
@@ -6863,6 +6881,7 @@ private:
             pass_breaks_[line]++;
             ended_key_ = rendering_key_;
             ended_line_ = line;
+            if (pass_depth_ && pass_depth_->reflection_watch) pass_depth_->reflection_end = line;
             if (mali_barriers_)
                 for (size_t i = 0; i < pass_color_count_; i++) {
                     Image* c = pass_colors_[i];
@@ -6944,7 +6963,33 @@ private:
     uint64_t depth_stores_ = 0, depth_unneeded_ = 0, depth_dropped_ = 0, depth_mispredicted_ = 0;
     double depth_dropped_mb_ = 0, depth_unneeded_mb_ = 0;
     static double DepthMb(const Image& img) { return double(img.width) * img.height * 4.0 / (1024.0 * 1024.0); }
-    void DepthStoreUsed(Image& img, bool needed) {
+    // Diagnostic build only. The existing two comparison bits still gate each experiment.
+    static constexpr bool kReflectionDiagnostics = true;
+    unsigned watched_ = 0, candidates_ = 0, dependencies_ = 0, conflicts_ = 0;
+    unsigned dependency_logs_ = 0, conflict_logs_ = 0, reflection_copy_logs_ = 0;
+    void DepthStoreUsed(Image& img, bool needed, const char* use, int caller, int detail = -1, int stage = -1) {
+        if (img.reflection_watch) {
+            img.reflection_watch = false;
+            if (needed) {
+                ++dependencies_;
+                if (img.reflection_candidate) ++conflicts_;
+                // Reserve a separate budget for conflicts after the 60-pass warmup.
+                unsigned& logged = img.reflection_candidate ? conflict_logs_ : dependency_logs_;
+                if (logged < 24) {
+                    ++logged;
+                    const auto& p = img.depth_pass;
+                    LOGI(kTag, "R2A candidate=%d image=%llu %dx%d fmt=%d aspects=%x key=%llx frame=%llu->%llu "
+                               "pass=%u segment=%u end=%d active=%d use=%s caller=%d layout=%d detail=%d "
+                               "clear=%x level=%d layer=%d stage=%d shader=%016llx",
+                         int(img.reflection_candidate), (unsigned long long)img.serial, img.width, img.height,
+                         int(img.vk_format), unsigned(img.aspect), (unsigned long long)img.store_key,
+                         (unsigned long long)p.frame, (unsigned long long)present_count_, p.count, p.segment,
+                         img.reflection_end, int(rendering_ && pass_depth_ == &img), use, caller, int(img.layout),
+                         detail, unsigned(img.clear_aspect), int(img.clear_level), int(img.clear_layer), stage,
+                         (unsigned long long)(stage >= 0 && st_.program[stage] ? st_.program[stage]->hash : 0));
+                }
+            }
+        }
         DepthSlot& sl = depth_slots_[img.store_key];
         if (needed) {
             if (img.store_dropped) {
@@ -6982,12 +7027,23 @@ private:
         const bool targeted = reflection && (cfg.reflection_optimizations & 1);
         if ((!targeted && !cfg.depth_discard) || capture_active_ || depth.depth_exported)
             return VK_ATTACHMENT_STORE_OP_STORE;
+        if (targeted && kReflectionDiagnostics) {
+            depth.reflection_watch = true;
+            depth.reflection_end = 0;
+            depth.reflection_candidate = false;
+            ++watched_;
+        }
         auto it = depth_slots_.find(key);
         if (it == depth_slots_.end() || it->second.never) return VK_ATTACHMENT_STORE_OP_STORE;
         if (targeted) {
             if (reflection_depth_disabled_ || depth.levels != 1 || depth.layers != 1 ||
                 !water::DiscardDepth(it->second.unneeded_run, it->second.misses, clear, begin_resumed_))
                 return VK_ATTACHMENT_STORE_OP_STORE;
+            if (kReflectionDiagnostics) {
+                depth.reflection_candidate = true;
+                ++candidates_;
+                return VK_ATTACHMENT_STORE_OP_STORE;
+            }
             depth.reflection_drop = true;
             ++reflection_stats_.drops;
         } else if (it->second.unneeded_run < (30u << (2 * it->second.misses))) {
@@ -7153,7 +7209,9 @@ private:
                 da.clearValue = depth->clear_value;
             }
             // depth_discard: the depth the last pass on this image left: needed if this pass loads it.
-            if (depth->store_key) DepthStoreUsed(*depth, da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
+            if (depth->store_key)
+                DepthStoreUsed(*depth, da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD,
+                               begin_resumed_ ? "resume" : "attachment", __LINE__, int(da.loadOp));
             da.storeOp = DepthStoreOp(*depth, reflection, da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
             NoteWritten(depth);
             depth->written = true;
@@ -7278,6 +7336,33 @@ private:
         j.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         j.done.store(true, std::memory_order_release);
     }
+    // Limit variants per shader, so one program cannot crowd out the others.
+    std::map<uint64_t, std::set<uint64_t>> reflection_modules_;
+    void ExportReflection(uint64_t hash, const std::vector<uint32_t>& words, const std::string& report) {
+        auto& variants = reflection_modules_[hash];
+        if (variants.size() >= 4) return;
+        uint64_t id = 14695981039346656037ull;
+        for (uint32_t w : words) id = (id ^ w) * 1099511628211ull;
+        if (!variants.insert(id).second) return;
+        char name[80];
+        snprintf(name, sizeof(name), "r3d_%016llx_%016llx.spv", (unsigned long long)hash, (unsigned long long)id);
+        LOGI(kTag, "R3D %s words=%zu %s", name, words.size(), report.c_str());
+        if (words.empty() || words.size() > 262144) {
+            LOGW(kTag, "R3D invalid export size: %s", name);
+            return;
+        }
+        int fd = dsr::platform::CreateUserFile(name, "application/octet-stream");
+        size_t left = words.size() * sizeof(uint32_t);
+        const char* data = reinterpret_cast<const char*>(words.data());
+        while (fd >= 0 && left) {
+            ssize_t n = write(fd, data, left);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            data += n;
+            left -= size_t(n);
+        }
+        if (fd < 0 || close(fd) != 0 || left) LOGW(kTag, "R3D export failed: %s", name);
+    }
     void MakeModule(const ShaderCode& code, Shader& s, const shader::TranslateResult& r) {
         if (!r.ok) {
             s.error = r.error;
@@ -7297,7 +7382,12 @@ private:
         if (r.info.stage == shader::Stage::Vertex && water::ReflectionProgram(code.hash) &&
             (dsr::GetRuntime().config.reflection_optimizations & 2)) {
             auto clip = std::make_shared<water::ClipProgram>();
-            if (clip->Compile(r.spirv)) s.reflection_clip = clip;
+            std::string report;
+            if (clip->Compile(r.spirv, kReflectionDiagnostics ? &report : nullptr)) s.reflection_clip = clip;
+            if (kReflectionDiagnostics) {
+                report += " inputs=" + std::to_string(r.info.input_mask) + " cbuffers=" + std::to_string(r.info.cbuf_mask);
+                ExportReflection(code.hash, r.spirv, report);
+            }
             LOGI(kTag, "water reflection VS %016llx: %s (%u nodes), uniform byte offsets:%s",
                  (unsigned long long)code.hash, s.reflection_clip ? "traced clip coordinates" : "unsupported, always draw",
                  unsigned(clip->Size()), clip->UniformOffsets().c_str());
@@ -8276,7 +8366,8 @@ private:
                     Image* copy = SampledCopy(*img, bt.texture);
                     if (copy) img = copy;
                 }
-                if (img->store_key) DepthStoreUsed(*img, true);  // read as a texture
+                if (img->store_key)
+                    DepthStoreUsed(*img, true, depth == img ? "snapshot" : "sample", __LINE__, int(slot), stage);
                 if (depth == img) {
                     // Sampling the bound depth buffer (soft particles, fog): read a snapshot copy instead.
                     img = DepthSnapshot(*depth, st_.rts[size_t(st_.num_rt)]);
@@ -10538,7 +10629,7 @@ private:
                         uint32_t isz, VkDeviceSize voff, VkDeviceSize ioff,
                         uint64_t& probe, bool& predicted_outside) {
         const auto& cfg = dsr::GetRuntime().config;
-        if (reflection_cull_disabled_ || !(cfg.reflection_optimizations & 2) || cfg.skip_hidden ||
+        if (kReflectionDiagnostics || reflection_cull_disabled_ || !(cfg.reflection_optimizations & 2) || cfg.skip_hidden ||
             !slots_[slot_].occ || p.count < 10000 || p.instances != 1 || p.base_instance ||
             (p.mode != 4 && p.mode != 5) || !st_.depth.depth_test || !st_.depth.depth_write ||
             st_.depth.depth_func != 4 || st_.depth.stencil_test || st_.color.blend_enable ||
@@ -11183,6 +11274,11 @@ private:
              "in the shader",
              (unsigned long long)clears_deferred_, (unsigned long long)clears_in_pass_, (unsigned long long)clears_flushed_,
              (unsigned long long)pass_barriers_, (unsigned long long)lrz_touches_, (unsigned long long)shader_depth_draws_);
+        if (watched_ || dependencies_) {
+            LOGI(kTag, "R2A STORE simulation (10 s): watched=%u eligible=%u dependencies=%u conflicts=%u",
+                 watched_, candidates_, dependencies_, conflicts_);
+            watched_ = candidates_ = dependencies_ = conflicts_ = 0;
+        }
         if (reflection_stats_.draws || reflection_stats_.culled) {
             const auto& s = reflection_stats_;
             LOGI(kTag, "water reflection (10 s): %u passes, %u depth stores skipped, %u draws (%u large), "
