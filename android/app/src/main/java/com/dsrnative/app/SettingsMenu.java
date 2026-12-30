@@ -2294,7 +2294,7 @@ public final class SettingsMenu {
                 "0");
         toggle("fsr", Strings.t("fsr_t"), Strings.t("fsr_n") + " " + Strings.t("changes_next"), "1", "0", "0");
         toggle("fsr_optimized", Strings.t("easu_t"), Strings.t("easu_n") + " " + Strings.t("changes_next"),
-                "1", "0", "0");
+                "1", "0", easuDefault());
         toggle("sharp_hud", Strings.t("sharp_t"), Strings.t("sharp_n") + " " + Strings.t("changes_next"), "1", "0", "0");
         toggle("lighter_post_fx", Strings.t("post_t"), Strings.t("post_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
@@ -4302,6 +4302,12 @@ public final class SettingsMenu {
     }
 
     // ---- building blocks ----------------------------------------------------------------------------------------
+
+    /** Optimized EASU when it was never chosen: on in PowerVR safe mode only (UseOptimizedEasu in pvr_tuning.h). */
+    private String easuDefault() {
+        String safe = mValues.get("pvr_safe");
+        return safe == null || same(safe, "0") ? "0" : "1";
+    }
 
     private static boolean same(String a, String b) {
         if (a == null || b == null) return false;

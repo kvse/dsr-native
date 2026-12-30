@@ -1299,6 +1299,11 @@ static void TestPvrTuning() {
     CHECK(!PromoteBlockingPipeline(q, &c));
     CHECK(PromoteBlockingPipeline(q, &a) && a.blocking && !b.blocking);
 
+    // Not chosen (-1): on in PowerVR safe mode only. A choice counts everywhere.
+    CHECK(UseOptimizedEasu(-1, true) && !UseOptimizedEasu(-1, false));
+    CHECK(!UseOptimizedEasu(0, true) && !UseOptimizedEasu(0, false));
+    CHECK(UseOptimizedEasu(1, true) && UseOptimizedEasu(1, false));
+
     PvrTimestampCalibration clock;
     for (int i = 0; i < 5; ++i) clock.Observe(10010, 10000, 300, 0);
     CHECK(clock.ratio == 1);

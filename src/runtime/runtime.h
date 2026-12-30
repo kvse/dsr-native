@@ -95,7 +95,9 @@ struct RuntimeConfig {
     // fsr_half: FSR 1 in half precision (colours and weights at 16 bits, positions at 32: up to twice as fast on
     // Mali and Adreno); 0 = the full-precision shaders.
     bool fsr_half = true;
-    bool fsr_optimized = false;  // experimental EASU texel fetches and shared tap offsets, either precision
+    // fsr_optimized: EASU with texel fetches and shared tap offsets, either precision. 1 = on, 0 = off,
+    // -1 (not in settings.txt) = on with pvr_safe only.
+    int fsr_optimized = -1;
     // shadow_quality: 0 = no shadows (the shadow map pass is not drawn, lookups say "lit"), 1 = 512, 2 = 1024,
     // 3 = the game's 2048 (1024 with performance_mode).
     int shadow_quality = 3;
