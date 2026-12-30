@@ -45,6 +45,8 @@ static int g_failures = 0;
 #include "runtime/cheat_vm.h"
 #include "runtime/hud_markers.h"
 #include "runtime/render_size.h"
+#include "common/chip_temps.h"
+#include <sys/stat.h>
 #include "runtime/docked_msaa.h"
 #include "runtime/docked_images.h"
 
@@ -1108,6 +1110,39 @@ static void TestDockedMsaa() {
     CHECK(find() == -1);
 }
 
+static void TestChipTemps() {
+    using namespace dsr::platform;
+    for (const char* t : {"cpu-1-7", "cpuss-0", "cpu-0-0-usr", "mtktscpu", "cpu-big-core0", "BIG", "MID", "LITTLE"})
+        CHECK(ChipOfZone(t) == Chip::kCpu);
+    for (const char* t : {"gpuss-7", "gpu", "gpuss-0-usr", "mtktsgpu", "G3D"}) CHECK(ChipOfZone(t) == Chip::kGpu);
+    for (const char* t : {"battery", "pa", "ddr", "socd", "pm8550b-bcl-lvl0", "cpu-max-step", "gpu-lowf", "ocp_gpu",
+                          "VIRTUAL-SKIN-CPU", "xo-therm", "mdmss-0", "vbat"})
+        CHECK(ChipOfZone(t) == Chip::kNone);
+    CHECK(ZoneDegrees(56400) == 56.4f && ZoneDegrees(48) == 48 && ZoneDegrees(0) == 0 && ZoneDegrees(-40960) == 0);
+    CHECK(ZoneDegrees(200000) == 0);
+
+    char dir[] = "/tmp/dsr_zones_XXXXXX";
+    CHECK(mkdtemp(dir));
+    const std::string root = std::string(dir) + "/thermal_zone";
+    const char* zones[][2] = {{"pa", "99000"}, {"cpu-1-0", "52800"}, {"cpu-1-5", "56400"}, {"gpuss-4", "43200"},
+                              {"gpuss-5", "-273000"}, {"cpu-0-0", nullptr}, {"battery", "25000"}};
+    for (int i = 0; i < 7; i++) {
+        const std::string d = root + std::to_string(i);
+        mkdir(d.c_str(), 0700);
+        for (int k = 0; k < 2; k++)
+            if (zones[i][k])
+                if (FILE* f = fopen((d + (k ? "/temp" : "/type")).c_str(), "w")) {
+                    fprintf(f, "%s\n", zones[i][k]);
+                    fclose(f);
+                }
+    }
+    float cpu = -1, gpu = -1;
+    ChipTemps(root).Read(&cpu, &gpu);
+    CHECK(cpu == 56.4f && gpu == 43.2f);
+    ChipTemps(root + "_none").Read(&cpu, &gpu);
+    CHECK(cpu == 0 && gpu == 0);
+}
+
 static void TestDockedImages() {
     std::vector<uint32_t> text(256, 0xD503201F);
     auto surface = [&](size_t i, uint32_t a, uint32_t b) {
@@ -2021,6 +2056,7 @@ int main() {
         {"hud_markers", TestHudMarkers},
         {"render_size", TestRenderSize},
         {"docked_msaa", TestDockedMsaa},
+        {"chip_temps", TestChipTemps},
         {"docked_images", TestDockedImages},
         {"bc_decode_rows", TestBcDecodeRows},
         {"tex_disk_cache", TestTexDiskCache},
