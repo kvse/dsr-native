@@ -72,6 +72,7 @@
 #include "runtime/runtime.h"
 #include "hle/nvn/layout.h"
 #include "hle/nvn/hud_layout.h"
+#include "hle/nvn/sharp_use.h"
 #include "hle/os/os.h"
 #include "hle/os/write_watch.h"
 #include "hle/nvn/shader/spirv_builder.h"
@@ -5927,6 +5928,30 @@ private:
                      busy * 100.0, ms / 1000.0, submit_ms);
         }
     }
+    // GPU load (platform::SetGpuLoad), about once a second: the time covered by our submissions over the time that
+    // passed, both on the GPU's own clock. Overlapping submissions count once, and a driver whose timestamps run fast
+    // (PowerVR BXM-8-256: 1.9 times, #182) still gives the right share.
+    uint64_t load_from_ = 0, load_end_ = 0, load_busy_ = 0;
+    std::chrono::steady_clock::time_point load_at_{};
+    void NoteGpuLoad(uint64_t begin, uint64_t end) {
+        const auto now = std::chrono::steady_clock::now();
+        // Start over at first, after a pause, or if the GPU's clock went back (it was reset).
+        if (!load_end_ || now - load_at_ > std::chrono::seconds(3) || end < load_from_) {
+            load_from_ = load_end_ = end;
+            load_busy_ = 0;
+            load_at_ = now;
+            return;
+        }
+        if (end > load_end_) {
+            load_busy_ += end - std::max(begin, load_end_);
+            load_end_ = end;
+        }
+        if (now - load_at_ < std::chrono::seconds(1) || load_end_ <= load_from_) return;
+        dsr::platform::SetGpuLoad(float(double(load_busy_) / double(load_end_ - load_from_)));
+        load_from_ = load_end_;
+        load_busy_ = 0;
+        load_at_ = now;
+    }
     void CollectGpuTime(Slot& sl) {
         if (!sl.ts || !sl.ts_written) return;
         sl.ts_written = false;
@@ -5936,6 +5961,7 @@ private:
                                  ? double(t[1] - t[0]) * props_.limits.timestampPeriod / 1e6 : 0.0);
         if (qr == VK_SUCCESS && t[1] > t[0]) {
             const double ms = double(t[1] - t[0]) * props_.limits.timestampPeriod / 1e6;
+            NoteGpuLoad(t[0], t[1]);
             gpu_busy_ms_ += ms;
             split_gpu_ms_ += ms;
             // A list split into several submissions (split_submit): its parts' time goes with its last part, so a
@@ -8352,7 +8378,7 @@ private:
                 if (Projection2D(&sx, &sy) && std::fabs(sx - 2.0f / 1280.0f) < 1e-6f && std::fabs(sy + 2.0f / 720.0f) < 1e-6f)
                     why = "a HUD draw";
             }
-            if (!why && only && st_.program[1])
+            if (!why && only && st_.program[1] && sharp_use_.MustLook())
                 for (uint32_t slot = 0; slot < 32 && !why; slot++) {
                     if (!((fs->info.texture_mask | fs->info.shadow_mask) >> slot & 1)) continue;
                     BoundTexture bt = st_.textures[1][slot];
@@ -11437,9 +11463,12 @@ private:
         stat_lists_ = list_counter_;
         if (sharp_w_)
             LOGI(kTag, "sharp_hud: last 10 s: %llu draws into the sharp image, %llu frames enlarged again after a clear / "
-                 "copy, %llu copied back for a draw needing the depth buffer, %llu copied back in all",
+                 "copy, %llu copied back for a draw needing the depth buffer, %llu copied back in all; %llu draws looked for "
+                 "sharp images among their textures, %llu did not need to",
                  (unsigned long long)sharp_draws_, (unsigned long long)sharp_restarts_, (unsigned long long)sharp_dropped_,
-                 (unsigned long long)sharp_resolved_);
+                 (unsigned long long)sharp_resolved_, (unsigned long long)sharp_use_.looked,
+                 (unsigned long long)sharp_use_.skipped);
+        sharp_use_.looked = sharp_use_.skipped = 0;
         sharp_draws_ = sharp_restarts_ = sharp_dropped_ = sharp_resolved_ = 0;
         if (dsr::hud::Active()) {
             LOGI(kTag, "hud layout: last 10 s: %llu draws moved (zones tl %llu, tr %llu, bl %llu, br %llu, bc %llu seen); "
@@ -12598,6 +12627,7 @@ private:
     };
     std::unordered_map<uint64_t, SharpEntry> sharp_imgs_;  // by the source image's serial
     uint64_t sharp_draws_ = 0, sharp_dropped_ = 0, sharp_restarts_ = 0;
+    SharpUse sharp_use_;
     int sharp_diag_ = 0;  // diagnostics: images that went sharp, logged so far
     std::set<std::string> sharp_diag_keys_;
     // The sharp image of src, if in use this frame.
@@ -12665,6 +12695,7 @@ private:
         SharpEntry& e = sharp_imgs_[src.serial];
         if (e.started) sharp_restarts_++;  // the image changed after it went sharp this frame
         e.active = e.started = true;
+        sharp_use_.Start();
         return sh;
     }
     // ---- touch controls drawn on the GPU (settings touch_gpu) ---------------------------------------------------
@@ -13677,6 +13708,7 @@ private:
     // A new frame: no sharp image in use; what the HUD start learnt this frame becomes the previous frame's.
     void SharpFrameEnd() {
         for (auto& [serial, e] : sharp_imgs_) e.active = e.started = false;
+        sharp_use_.FrameEnd();
         for (auto it = hud_start_.begin(); it != hud_start_.end();) {
             HudStart& h = it->second;
             if (!h.seen) {

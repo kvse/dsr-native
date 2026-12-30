@@ -11,10 +11,13 @@ import java.util.Map;
 final class Strings {
     private Strings() {}
 
-    /** The game's languages: settings.txt code and name in the language itself. Same order as the columns below. */
-    static final String[] CODES = {"en-US", "fr", "de", "it", "es", "pt", "ru", "ja", "ko", "zh-CN", "zh-TW"};
+    /**
+     * The game's languages: settings.txt code and name in the language itself. Same order as the columns below. Then the
+     * ones the app adds (ExtraLanguage): the menu has no column for them and stays English.
+     */
+    static final String[] CODES = {"en-US", "fr", "de", "it", "es", "pt", "ru", "ja", "ko", "zh-CN", "zh-TW", "fa"};
     static final String[] NAMES = {"English", "Français", "Deutsch", "Italiano", "Español", "Português", "Русский",
-            "日本語", "한국어", "简体中文", "繁體中文"};
+            "日本語", "한국어", "简体中文", "繁體中文", "فارسی"};
 
     private static int sLang = 0;
 
@@ -276,20 +279,49 @@ final class Strings {
                 "가벼운 효과, 작은 그림자, 75% 렌더 배율.",
                 "更轻的特效、更小的阴影和 75% 渲染比例。",
                 "更輕的特效、更小的陰影和 75% 渲染比例。");
+        put("textsize_t", "Text size", "Taille du texte", "Textgröße", "Dimensione del testo", "Tamaño del texto",
+                "Tamanho do texto", "Размер текста", "文字サイズ", "글자 크기", "文字大小", "文字大小");
+        put("textsize_n",
+                "Makes the game's menus, item descriptions, messages and subtitles larger. A few long texts may not fit at 130%.",
+                "Agrandit les menus, les descriptions d'objets, les messages et les sous-titres du jeu. Quelques longs textes peuvent dépasser à 130 %.",
+                "Vergrößert Menüs, Gegenstandsbeschreibungen, Meldungen und Untertitel des Spiels. Einige lange Texte passen bei 130 % eventuell nicht.",
+                "Ingrandisce menu, descrizioni degli oggetti, messaggi e sottotitoli del gioco. Alcuni testi lunghi potrebbero non entrare al 130%.",
+                "Agranda los menús, las descripciones de objetos, los mensajes y los subtítulos del juego. Algunos textos largos pueden no caber al 130 %.",
+                "Aumenta os menus, as descrições de itens, as mensagens e as legendas do jogo. Alguns textos longos podem não caber em 130%.",
+                "Увеличивает меню, описания предметов, сообщения и субтитры игры. Некоторые длинные тексты могут не поместиться при 130%.",
+                "ゲームのメニュー、アイテムの説明、メッセージ、字幕を大きくします。130% では長い文章がはみ出すことがあります。",
+                "게임의 메뉴, 아이템 설명, 메시지, 자막을 크게 표시합니다. 130%에서는 일부 긴 글이 넘칠 수 있습니다.",
+                "放大游戏的菜单、物品说明、消息和字幕。130% 时少数长文本可能放不下。",
+                "放大遊戲的選單、物品說明、訊息和字幕。130% 時少數長文字可能放不下。");
         put("fps_simple", "Simple");
         put("fps_detailed", "Detailed");
         put("fpsgraph_n",
-                "Detailed adds a frame time graph. Spikes are stutters.",
-                "Détaillé ajoute un graphique des temps d'image. Les pics sont des saccades.",
-                "Detailliert zeigt ein Diagramm der Frame-Zeiten. Spitzen sind Ruckler.",
-                "Dettagliato aggiunge un grafico dei tempi dei frame. I picchi sono scatti.",
-                "Detallado añade un gráfico de tiempos de fotograma. Los picos son tirones.",
-                "Detalhado adiciona um gráfico do tempo dos quadros. Picos são travadas.",
-                "Подробно добавляет график времени кадров. Пики — это рывки.",
-                "詳細: フレーム時間のグラフを表示します。山はカクつきです。",
-                "상세: 프레임 시간 그래프를 표시합니다. 튀는 부분이 끊김입니다.",
-                "详细：显示帧时间图表。尖峰就是卡顿。",
-                "詳細：顯示畫格時間圖表。尖峰就是卡頓。");
+                "Detailed adds CPU and GPU temperatures where the device allows it, the GPU load and a frame time graph. Spikes are stutters.",
+                "Détaillé ajoute les températures du CPU et du GPU si l'appareil le permet, la charge du GPU et un graphique des temps d'image. Les pics sont des saccades.",
+                "Detailliert zeigt CPU- und GPU-Temperatur, wenn das Gerät es erlaubt, die GPU-Last und ein Diagramm der Frame-Zeiten. Spitzen sind Ruckler.",
+                "Dettagliato aggiunge le temperature di CPU e GPU se il dispositivo lo permette, il carico della GPU e un grafico dei tempi dei frame. I picchi sono scatti.",
+                "Detallado añade las temperaturas de la CPU y la GPU si el dispositivo lo permite, la carga de la GPU y un gráfico de tiempos de fotograma. Los picos son tirones.",
+                "Detalhado adiciona as temperaturas da CPU e da GPU se o aparelho permitir, a carga da GPU e um gráfico do tempo dos quadros. Picos são travadas.",
+                "Подробно добавляет температуру CPU и GPU, если устройство это позволяет, загрузку GPU и график времени кадров. Пики — это рывки.",
+                "詳細: CPU と GPU の温度 (端末が許可する場合)、GPU 使用率、フレーム時間のグラフを表示します。山はカクつきです。",
+                "상세: CPU와 GPU 온도(기기가 허용하는 경우), GPU 사용률, 프레임 시간 그래프를 표시합니다. 튀는 부분이 끊김입니다.",
+                "详细：显示 CPU 和 GPU 温度（设备允许时）、GPU 占用和帧时间图表。尖峰就是卡顿。",
+                "詳細：顯示 CPU 和 GPU 溫度（裝置允許時）、GPU 使用率和畫格時間圖表。尖峰就是卡頓。");
+        put("battemp_t", "Battery temperature", "Température de la batterie", "Akkutemperatur",
+                "Temperatura della batteria", "Temperatura de la batería", "Temperatura da bateria",
+                "Температура батареи", "バッテリー温度", "배터리 온도", "电池温度", "電池溫度");
+        put("battemp_n",
+                "Shows the battery's temperature at the top of the screen. Tap it in game to switch between °C and °F. The CPU and GPU can be hotter.",
+                "Affiche la température de la batterie en haut de l'écran. Touchez-la en jeu pour passer de °C à °F. Le CPU et le GPU peuvent être plus chauds.",
+                "Zeigt die Akkutemperatur oben am Bildschirm. Im Spiel antippen, um zwischen °C und °F zu wechseln. CPU und GPU können heißer sein.",
+                "Mostra la temperatura della batteria in alto sullo schermo. Toccala in gioco per passare da °C a °F. CPU e GPU possono essere più calde.",
+                "Muestra la temperatura de la batería en la parte superior. Tócala en el juego para cambiar entre °C y °F. La CPU y la GPU pueden estar más calientes.",
+                "Mostra a temperatura da bateria no topo da tela. Toque nela durante o jogo para alternar entre °C e °F. A CPU e a GPU podem estar mais quentes.",
+                "Показывает температуру батареи вверху экрана. Нажмите на неё в игре, чтобы переключить °C и °F. Процессор и видеочип могут быть горячее.",
+                "画面上部にバッテリーの温度を表示します。ゲーム中にタップすると °C と °F が切り替わります。CPU や GPU はもっと熱い場合があります。",
+                "화면 위쪽에 배터리 온도를 표시합니다. 게임 중에 누르면 °C와 °F가 바뀝니다. CPU와 GPU는 더 뜨거울 수 있습니다.",
+                "在屏幕顶部显示电池温度。游戏中点按它可切换 °C 和 °F。CPU 和 GPU 可能更热。",
+                "在螢幕頂端顯示電池溫度。遊戲中點按它可切換 °C 和 °F。CPU 和 GPU 可能更熱。");
         put("pacing_t", "Frame pacing");
         put("pacing_n",
                 "Synced times frames to your screen. Classic is the simpler v0.5.0 limiter.");

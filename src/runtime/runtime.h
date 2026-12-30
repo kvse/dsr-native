@@ -17,6 +17,7 @@ struct RuntimeConfig {
     std::string cheats_dir;   // cheat files (<build id>.txt, runtime/cheats.h); empty = no cheats
     std::string mods_dir;     // mods (runtime/mods.h); empty = no mods
     std::string mods_order, mods_off;  // settings.txt: mod ids first-wins / turned off, '|'-separated
+    std::string lang_dir;     // files of a language the game does not have, by path inside its archives; empty = none
     bool dry_run = false;     // map + relocate + bind only, never execute guest code
     bool abort_on_unimplemented = false;
     bool docked = false;      // nn::oe::GetOperationMode: false = handheld (720p), true = console
@@ -79,6 +80,7 @@ struct RuntimeConfig {
     // Aspect ratio of the game's handheld (720p) output: "16:9" (the game's own), "auto" (the screen's, from
     // screen_aspect) or "W:H". Experimental: widens the display resolution the game sets up (main+0x716170).
     std::string aspect_ratio = "16:9";
+    int text_size = 100;      // percent of the game's own text size (runtime/text_size.h)
     float screen_aspect = 0;  // width / height of the screen (Android: the window), 0 = unknown
     bool hud_box = true;      // other aspect ratios: keep the HUD and menus in a centred 16:9 box
     int screen_height = 0;    // the screen's shorter side in pixels (Android: the window), 0 = unknown

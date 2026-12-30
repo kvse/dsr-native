@@ -70,6 +70,8 @@ public final class SettingsMenu {
     static native void nativeScreenOff(boolean off);
     /** Frames shown on screen so far (the FPS counter). */
     static native long nativeFrames();
+    static native int nativeGpuLoad();  // percent, -1 = not known
+    static native void nativeChipTemps(int[] out);  // {CPU, GPU}, tenths of a degree Celsius, 0 = not known
     static native int nativeFrameGraph(int series, float[] out);  // 0: game frames, 1: on screen (ms, oldest first)
 
     /** 1: the GPU samples BC textures itself, 0: it does not (converted on the CPU), -1: not known yet. */
@@ -157,6 +159,7 @@ public final class SettingsMenu {
         TouchControls.setSkin(activity, v.get("touch_skin"), settingsPath);
         TouchControls.logSettings();
         FpsCounter.apply(activity, FpsCounter.mode(v.get("fps_counter")));
+        FpsCounter.applyBattery(activity, "1".equals(v.get("battery_temp")), v.get("battery_temp_unit"));
         Companion.configure(activity, v);
         if (!"0".equals(v.get("keep_alive"))) {  // on unless turned off
             KeepAliveService.apply(activity, true);
@@ -2230,11 +2233,14 @@ public final class SettingsMenu {
                 new String[] {"16:9", "auto", "4:3", "21:9"},
                 new String[] {"16:9 " + Strings.t("default_mark"), Strings.t("aspect_fill"), "4:3", "21:9"}, "16:9");
         toggle("docked", Strings.t("docked_t"), Strings.t("docked_n"), "1", "0", "0");
+        String[] sizes = {"100", "110", "120", "130"}, sizeNames = {"100%", "110%", "120%", "130%"};
+        choice("text_size", Strings.t("textsize_t"), Strings.t("textsize_n"), sizes, sizeNames, "100");
         // The game's own light adaptation works now (it never did before: 1.37 made up for it), so 1.0 is the default.
         choice("exposure", Strings.t("bright_t"), null, new String[] {"1.0", "1.37"},
                 new String[] {Strings.t("bright_def"), Strings.t("bright_more")}, "1.0");
         choice("fps_counter", Strings.t("fpscounter_t"), Strings.t("fpsgraph_n"), new String[] {"0", "1", "2"},
                 new String[] {Strings.t("off"), Strings.t("fps_simple"), Strings.t("fps_detailed")}, "0");
+        toggle("battery_temp", Strings.t("battemp_t"), Strings.t("battemp_n"), "1", "0", "0");
 
         section(Strings.t("sec_hud"));
         note(Strings.t("hud_n"));
@@ -4244,6 +4250,7 @@ public final class SettingsMenu {
             final String code = Strings.CODES[i];
             final TextView row = chip(Strings.NAMES[i], false);
             row.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            row.setTextDirection(View.TEXT_DIRECTION_LTR);  // a right-to-left name starts on the left like the others
             row.setSelected(i == curIndex);
             row.setOnClickListener(v -> {
                 if (row.isSelected()) return;
@@ -4515,6 +4522,10 @@ public final class SettingsMenu {
         if (key.equals("update_popup")) return;
         if (key.equals("fps_counter")) {
             FpsCounter.apply(mA, FpsCounter.mode(value));
+            now = true;
+        } else if (key.equals("battery_temp")) {
+            // The unit is changed by tapping the reading, not here: read what was saved last.
+            FpsCounter.applyBattery(mA, "1".equals(value), readSettings().get("battery_temp_unit"));
             now = true;
         } else if (key.equals("second_screen") || key.equals("second_screen_fps") || key.equals("hide_hud")
                 || key.equals("second_screen_bg")) {
