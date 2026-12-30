@@ -72,6 +72,8 @@
 #include "hle/nvn/layout.h"
 #include "hle/nvn/hud_layout.h"
 #include "hle/nvn/sharp_use.h"
+#include "hle/nvn/lookup_memo.h"
+#include "hle/nvn/geo_timing.h"
 #include "hle/os/os.h"
 #include "hle/os/write_watch.h"
 #include "hle/nvn/shader/spirv_builder.h"
@@ -1003,7 +1005,10 @@ public:
                     st_.depth_range[1] = c.f[1];
                     break;
                 case CmdType::SetSamplerPool:
-                    if (st_.sampler_pool != c.src_addr) handle_memo_list_ = ~0ull;  // memo: other pool's samplers
+                    if (st_.sampler_pool != c.src_addr) {
+                        handle_memo_list_ = ~0ull;  // memo: other pool's samplers
+                        tex_memo_.Forget();
+                    }
                     st_.sampler_pool = c.src_addr;
                     break;
                 case CmdType::SetPolygonOffset:
@@ -1131,6 +1136,7 @@ public:
         StartRecorder();
         ResetTransient();
         list_counter_++;
+        tex_memo_.Forget();
         // Each submitted list starts with no sampler pool until it binds one (its recording re-binds the pool its
         // command buffer had bound): sampler ids then resolve as before pools were tracked. Lists it calls
         // inherit its pool.
@@ -4121,6 +4127,7 @@ private:
     ImageCacheEntry image_cache_[256];
     void ImageCacheClear() {
         for (ImageCacheEntry& e : image_cache_) e = {};
+        tex_memo_.Forget();
     }
     // An image leaving the map (destroyed or parked: emptied first, its handle VK_NULL_HANDLE) keeps its memory
     // until the next command. A command that looks up two images at one address (a copy, or a draw that samples
@@ -4485,6 +4492,7 @@ private:
         retired_.push_back(std::move(r));
         img.views.clear();
         img.fast_views.Clear();
+        tex_memo_.Forget();
         img.image = ni;
         img.memory = nm;
         img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -4702,6 +4710,7 @@ private:
     uint64_t completed_seq_ = 0;  // submissions known finished on the GPU
     uint64_t images_retired_ = 0;
     void DestroyImage(Image& img) {
+        tex_memo_.Forget();
         if (InOpenPass(&img)) EndRendering();  // the pass bookkeeping points at it
         small_rts_.erase(&img);
         Retired r{submit_seq_ + 1, img.image, img.memory, {}};
@@ -7769,15 +7778,38 @@ private:
     // This game does not bind textures through NVN: it writes texture handles (from
     // nvnDeviceGetTextureHandle) into its own uniform buffer at binding 10, which shaders read as
     // c[13][0x20 + 8 * slot]. Read the handle from there and resolve it like a bind would.
+    // What a texture handle in the game's uniforms came out as, for one kind of use in a shader: the image, its view
+    // and its samplers. A frame draws the same textures several times (depth, reflection, shadow and colour passes,
+    // many meshes of one material), and finding them again was the largest step of a draw. Forgotten at every list, with
+    // the sampler pool, and whenever an image is replaced, re-created or destroyed.
+    struct TexFound {
+        Image* img;
+        VkImageView view;
+        VkSampler plain, shadow;
+        bool manual_filter;  // a pixel shader has to filter it itself (see the texture step of Draw)
+    };
+    LookupMemo<TexFound, 2048> tex_memo_;
+    uint64_t tex_memo_hits_ = 0, tex_memo_misses_ = 0, tex_memo_unused_ = 0;  // unused: found the long way on purpose
+    // GetImage would do nothing but return this image (no upload, no check for changed game memory due).
+    bool ImageSettled(const Image& img) const {
+        if (img.icon_atlas || (!img.written && !img.uploaded)) return false;
+        if (pending_count_.load(std::memory_order_relaxed) != 0) return false;
+        return !img.cpu_source || img.checked_in_list == list_counter_ ||
+               (list_counter_ < img.next_check_list && size_t(img.width) * img.height > 4096);
+    }
     FlatMap<BoundTexture> handle_memo_{256};
     uint64_t handle_memo_list_ = ~0ull;
-    BoundTexture HandleFromUniforms(int stage, uint32_t slot) {
-        BoundTexture bt;
+    bool ReadHandle(int stage, uint32_t slot, uint32_t* handle) {
         const BufferRange& r = st_.uniforms[stage][13 - kCbufBase];
         const uint64_t off = 0x20 + 8ull * slot;
-        if (!r.address || off + 4 > r.size || !GuestRangeValid(r.address + off, 4)) return bt;
+        if (!r.address || off + 4 > r.size || !GuestRangeValid(r.address + off, 4)) return false;
+        memcpy(handle, reinterpret_cast<const void*>(r.address + off), 4);
+        return true;
+    }
+    BoundTexture HandleFromUniforms(int stage, uint32_t slot) {
+        BoundTexture bt;
         uint32_t handle;
-        memcpy(&handle, reinterpret_cast<const void*>(r.address + off), 4);
+        if (!ReadHandle(stage, slot, &handle)) return bt;
         // Resolved once per list (two locked lookups in the shared pools otherwise, for every texture of every
         // draw); registrations are made before the list is submitted.
         if (handle_memo_list_ != list_counter_) {
@@ -8057,8 +8089,95 @@ private:
         }
     }
 
+    // A draw is about to sample the image: made readable (which ends the open pass) unless it already is.
+    void PrepareSampled(Image& img, int stage, const Image* depth) {
+        if (stage == 0 && img.frag_only_sync && img.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+            !img.clear_pending) {  // mali_barriers: released to fragment shaders only
+            EndRendering();
+            VertexReadBarrier(img);
+        }
+        if (img.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || img.clear_pending) {
+            if (rendering_)
+                ++sampled_breaks_[{img.nvn_format, int(img.width), int(img.height), int(img.layout), &img == depth}];
+            EndRendering();
+            Transition(img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+    }
+
+    // One draw in 64 has its geometry step timed in parts: never one of the draws Phase() times, whose numbers these
+    // clock reads would raise.
+    bool geo_timing_ = false;
+    std::chrono::steady_clock::time_point geo_t_;
+    double geo_ranges_ms_ = 0, geo_ms_[size_t(GeoOutcome::Count)] = {};
+    uint64_t geo_ranges_ = 0, geo_n_[size_t(GeoOutcome::Count)] = {};
+    uint64_t geo_streamed_ = 0;  // bytes of often rewritten geometry
+    RewriteWatch rewrite_watch_;
+    static double MsSince(std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    }
+    GeoCounters GeoNow() const {
+        return {geo_hits_, watch_hits_, prehash_used_, prehash_inline_, geo_misses_, geo_volatile_, upload_bytes_};
+    }
+    // A vertex or index range, from the geometry cache or else streamed with this list.
+    VkDeviceSize GeoUpload(const uint8_t* src, size_t size, VkDeviceSize align, VkBuffer* buf) {
+        const GeoCounters before = GeoNow();
+        if (geo_timing_) geo_t_ = std::chrono::steady_clock::now();
+        VkDeviceSize off = GeoCached(src, size);
+        *buf = geo_buf_;
+        if (off == VK_WHOLE_SIZE) {
+            off = UploadCached(src, size, align);
+            *buf = stream_;
+        }
+        const double ms = geo_timing_ ? MsSince(geo_t_) : 0;
+        const GeoOutcome what = GeoOutcomeOf(before, GeoNow());
+        if (geo_timing_) {
+            geo_ms_[size_t(what)] += 64 * ms;
+            geo_n_[size_t(what)] += 64;
+        }
+        if (what == GeoOutcome::StreamedCopy) {
+            geo_streamed_ += size;
+            // One range in 16: does it still change from list to list?
+            const uint64_t key = GeoKey(uint64_t(reinterpret_cast<uintptr_t>(src)), size);
+            if ((key * 0x9E3779B97F4A7C15ull) >> 60 == 0) rewrite_watch_.Look(key, GeoHash(src, size), size);
+        }
+        return off;
+    }
+    void ReportDrawLookups() {
+        if (tex_memo_hits_ + tex_memo_misses_ + tex_memo_unused_)
+            LOGI(kTag, "texture lookups (10 s): %llu remembered, %llu found again, %llu not of the kind that is remembered "
+                 "(texture_memo %d)", (unsigned long long)tex_memo_hits_, (unsigned long long)tex_memo_misses_,
+                 (unsigned long long)tex_memo_unused_, int(dsr::GetRuntime().config.texture_memo));
+        tex_memo_hits_ = tex_memo_misses_ = tex_memo_unused_ = 0;
+        if (geo_ranges_) {
+            // What reading the clock costs is part of every number.
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 64; i++) geo_t_ = std::chrono::steady_clock::now();
+            const double clock_us = std::chrono::duration<double, std::micro>(geo_t_ - t0).count() / 64;
+            char s[640];
+            int n = snprintf(s, sizeof(s), "index and size checks %.0f ms / %llu", geo_ranges_ms_, (unsigned long long)geo_ranges_);
+            for (size_t i = 0; i < size_t(GeoOutcome::Count) && n > 0 && n < int(sizeof(s)); i++)
+                if (geo_n_[i])
+                    n += snprintf(s + n, sizeof(s) - size_t(n), "; %s %.0f ms / %llu", kGeoOutcomeNames[i], geo_ms_[i],
+                                  (unsigned long long)geo_n_[i]);
+            LOGI(kTag, "geometry step in detail (10 s, from one draw in 64; time / times): %s; the clock itself %.2f us each", s,
+                 clock_us);
+        }
+        geo_ranges_ms_ = 0;
+        geo_ranges_ = 0;
+        for (double& v : geo_ms_) v = 0;
+        for (uint64_t& v : geo_n_) v = 0;
+        if (geo_streamed_)
+            LOGI(kTag, "often rewritten geometry (10 s): %.1f MB streamed; of the ranges looked at (one in 16): %.1f MB "
+                 "changed since the list before, %.1f MB the same, %.1f MB the same %u times or more",
+                 geo_streamed_ / 1048576.0, rewrite_watch_.changed_bytes / 1048576.0, rewrite_watch_.same_bytes / 1048576.0,
+                 rewrite_watch_.settled_bytes / 1048576.0, RewriteWatch::kSettled);
+        geo_streamed_ = 0;
+        rewrite_watch_.ResetStats();
+    }
+
     void Draw(const DrawParams& p) {
         phase_timing_ = (drawn_ & 7) == 0;
+        geo_timing_ = (drawn_ & 63) == 5;
         Phase(-1);
         PhaseEnd phase_end{this};
         defer_copies_ = Async() && dsr::GetRuntime().config.recorder_copies;
@@ -8416,11 +8535,43 @@ private:
         std::vector<TexWrite>& tex_writes = scratch_tex_writes_;  // members: no allocation per draw
         tex_writes.clear();
         uint32_t manual_filter = 0;  // fragment texture slots the shader filters itself (TranslateOptions)
+        const bool use_memo = dsr::GetRuntime().config.texture_memo && !capture_active_ && !sharp_src &&
+                              !water.resolve && !water.sample && !dsr::GetRuntime().config.hole_test;
         for (int stage = 0; stage < 2; stage++) {
             const shader::ShaderInfo& info = stage == 0 ? vs->info : fs->info;
             for (uint32_t slot = 0; slot < 32; slot++) {
                 const bool plain = info.texture_mask >> slot & 1, shadow = info.shadow_mask >> slot & 1;
                 if (!plain && !shadow) continue;
+                uint64_t memo_key = 0;  // 0: not remembered
+                uint32_t handle;
+                if (use_memo && !st_.textures[stage][slot].valid && !(shader_depth_test && stage == 1 && slot == 31) &&
+                    ReadHandle(stage, slot, &handle)) {
+                    memo_key = 1ull << 63 | uint64_t(info.texture_dim[slot]) << 40 | uint64_t(info.texture_array[slot]) << 36 |
+                               uint64_t(plain) << 33 | uint64_t(shadow) << 32 | handle;
+                    const TexFound* found = tex_memo_.Find(memo_key);
+                    if (found && found->img != depth && ImageSettled(*found->img)) {
+                        const TexFound t = *found;
+                        Image& ti = *t.img;
+                        // The image's state can differ from the last draw's: the same checks as below.
+                        for (Image* c : colors)
+                            if (c == &ti) return Skip("texture is also a render target");
+                        if (ti.store_key) DepthStoreUsed(ti, true, "sample", __LINE__, int(slot), stage);
+                        PrepareSampled(ti, stage, depth);
+                        if (plain) {
+                            if (t.manual_filter && stage == 1) manual_filter |= 1u << slot;
+                            tex_writes.push_back({uint32_t(stage), 32 + slot,
+                                                  {t.plain, t.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+                        }
+                        if (shadow)
+                            tex_writes.push_back({uint32_t(stage), 64 + slot,
+                                                  {t.shadow, t.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+                        tex_memo_hits_++;
+                        continue;
+                    }
+                    tex_memo_misses_++;
+                } else {
+                    tex_memo_unused_++;
+                }
                 BoundTexture bt = st_.textures[stage][slot];
                 Image* img = nullptr;
                 if (water.resolve && stage == 1 && (slot == 1 || slot == 2)) {
@@ -8442,6 +8593,7 @@ private:
                     img = stage == 1 && slot == 0 && water.sample ? water.sample :
                           bt.valid ? GetImage(bt.texture, true) : nullptr;
                 }
+                if (!img || img == depth) memo_key = 0;  // a stand-in or a copy is drawn with instead
                 if (!img) {
                     // Missing or unsupported texture: draw with a white stand-in rather than dropping the
                     // draw (one skipped pass can blank the whole frame).
@@ -8477,19 +8629,7 @@ private:
                     img = DepthSnapshot(*depth, st_.rts[size_t(st_.num_rt)]);
                     if (!img) return Skip("texture is also the depth target");
                 }
-                if (stage == 0 && img->frag_only_sync && img->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
-                    !img->clear_pending) {  // mali_barriers: released to fragment shaders only
-                    EndRendering();
-                    VertexReadBarrier(*img);
-                }
-                if (img->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || img->clear_pending) {
-                    if (rendering_) {
-                        ++sampled_breaks_[{img->nvn_format, int(img->width), int(img->height),
-                                           int(img->layout), img == depth}];
-                    }
-                    EndRendering();
-                    Transition(*img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                }
+                PrepareSampled(*img, stage, depth);
                 uint8_t swz[4];
                 memcpy(swz, bt.texture.tex.swizzle, 4);
                 if (IgnoresAlpha(img->nvn_format))
@@ -8520,6 +8660,7 @@ private:
                 VkImageView view = SampledView(*img, info.texture_dim[slot], info.texture_array[slot], swz,
                                                bt.valid && !sharp_tex ? &bt.texture : nullptr);
                 if (!view) {
+                    memo_key = 0;
                     char k[160];
                     snprintf(k, sizeof(k), "view: shader %s%d dim %d array %d | image type %d %dx%dx%d layers %d fmt %d",
                              stage ? "fs" : "vs", int(slot), int(info.texture_dim[slot]), int(info.texture_array[slot]),
@@ -8539,22 +8680,24 @@ private:
                     if (!view) return Skip("texture view does not match the shader");
                     view_standins_++;
                 }
+                TexFound out{img, view, VK_NULL_HANDLE, VK_NULL_HANDLE, false};
                 if (plain) {
                     const bool filterable = Filterable(*img);
                     // Linear filtering asked for on a texture that cannot have it (issue #115: the sky's 32-bit float
                     // depth copy on Adreno, blocky with point sampling): the fragment shader blends the texels.
-                    if (!filterable && stage == 1 && info.texture_dim[slot] == shader::TexDim::D2 && img->levels == 1 &&
-                        (bt.sampler.mag_filter != 0 || !(bt.sampler.min_filter == 0 || bt.sampler.min_filter == 2 ||
-                                                         bt.sampler.min_filter == 4)))
-                        manual_filter |= 1u << slot;
-                    tex_writes.push_back({uint32_t(stage), 32 + slot,
-                                          {Sampler(bt.sampler, false, filterable), view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+                    out.manual_filter = !filterable && info.texture_dim[slot] == shader::TexDim::D2 && img->levels == 1 &&
+                                        (bt.sampler.mag_filter != 0 ||
+                                         !(bt.sampler.min_filter == 0 || bt.sampler.min_filter == 2 ||
+                                           bt.sampler.min_filter == 4));
+                    if (out.manual_filter && stage == 1) manual_filter |= 1u << slot;
+                    out.plain = Sampler(bt.sampler, false, filterable);
+                    tex_writes.push_back({uint32_t(stage), 32 + slot, {out.plain, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
                 }
-                if (shadow)
-                    tex_writes.push_back({uint32_t(stage), 64 + slot,  // point-sampled: the shader filters (2x2 PCF)
-                                          {Sampler(bt.sampler, true, info.texture_dim[slot] != shader::TexDim::D2 &&
-                                                                         Filterable(*img)),
-                                           view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+                if (shadow) {  // point-sampled: the shader filters (2x2 PCF)
+                    out.shadow = Sampler(bt.sampler, true, info.texture_dim[slot] != shader::TexDim::D2 && Filterable(*img));
+                    tex_writes.push_back({uint32_t(stage), 64 + slot, {out.shadow, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+                }
+                if (memo_key) tex_memo_.Insert(memo_key, out);
             }
         }
         if (manual_filter && !water.resolve && st_.program[1]) {
@@ -8763,6 +8906,7 @@ private:
                 VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY};
             fast = p.mode >= 0 && p.mode < 14 && kTopology[p.mode] >= 0 && (p.index_type < 0 || p.index_type == 1 || p.index_type == 2);
             const uint32_t isz = p.index_type == 1 ? 2 : 4;
+            if (geo_timing_) geo_t_ = std::chrono::steady_clock::now();
             if (fast && p.index_type >= 0 && !GuestRangeValid(p.index_address, size_t(p.count) * isz)) fast = false;
             // Vertex range the draw reads: from the (cached) index scan, or first..first+count.
             int64_t vmin = p.first, vmax = int64_t(p.first) + p.count - 1;
@@ -8784,6 +8928,10 @@ private:
                     break;
                 }
             }
+            if (geo_timing_) {
+                geo_ranges_ms_ += 64 * MsSince(geo_t_);
+                geo_ranges_ += 64;
+            }
             if (fast) {
                 topology = VkPrimitiveTopology(kTopology[p.mode]);
                 for (const VkVertexInputBindingDescription& b : vin.bindings) {
@@ -8795,13 +8943,8 @@ private:
                     const uint64_t bytes = uint64_t(std::max<int64_t>(0, n - 1)) * b.stride + vin.extent[b.binding];
                     VkDeviceSize off;
                     if (start + bytes <= r.size && GuestRangeValid(r.address + start, size_t(bytes))) {
-                        const uint8_t* src = reinterpret_cast<const uint8_t*>(r.address + start);
-                        off = GeoCached(src, size_t(bytes));
-                        vb_bufs[b.binding] = geo_buf_;
-                        if (off == VK_WHOLE_SIZE) {
-                            off = UploadCached(src, size_t(bytes), 16);
-                            vb_bufs[b.binding] = stream_;
-                        }
+                        off = GeoUpload(reinterpret_cast<const uint8_t*>(r.address + start), size_t(bytes), 16,
+                                        &vb_bufs[b.binding]);
                     } else {
                         off = UploadPadded(r, start, bytes);
                         vb_bufs[b.binding] = stream_;
@@ -8816,13 +8959,8 @@ private:
                     use_indices = true;
                     index_type = p.index_type == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
                     index_count = uint32_t(p.count);
-                    const uint8_t* isrc = reinterpret_cast<const uint8_t*>(p.index_address);
-                    index_off = GeoCached(isrc, size_t(p.count) * isz);
-                    index_buf = geo_buf_;
-                    if (index_off == VK_WHOLE_SIZE) {
-                        index_off = UploadCached(isrc, size_t(p.count) * isz, 4);
-                        index_buf = stream_;
-                    }
+                    index_off = GeoUpload(reinterpret_cast<const uint8_t*>(p.index_address), size_t(p.count) * isz, 4,
+                                          &index_buf);
                     if (index_off == VK_WHOLE_SIZE) return Skip("index data too large");
                     if (water.mirror && geo_resets_ == geo_resets_before && geo_buf_ &&
                         index_buf == geo_buf_ && vb_bufs[0] == geo_buf_ &&
@@ -11715,6 +11853,7 @@ private:
             images_retired_ = 0;
         }
         persist_hits_ = 0;
+        ReportDrawLookups();
         LOGI(kTag, "draw time by phase (ms):%s | %d pipelines compiled in %.0f ms (%llu draws waited for one, %llu draws "
              "into a texture not drawn recently waited for theirs) | %llu fast-path draws | %llu descriptor sets reused",
              phases.c_str(), new_pipelines_, compile_ms_, (unsigned long long)pipeline_waits_,
