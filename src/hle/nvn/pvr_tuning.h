@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 
 namespace dsr::hle::nvn {
 
@@ -15,6 +16,13 @@ bool PromoteBlockingPipeline(Queue& queue, const Job& job) {
     (*it)->blocking = true;
     std::rotate(queue.begin(), it, it + 1);
     return true;
+}
+
+// How many pipelines safe mode preloads at once. A build can take a good part of a second in this driver, so one at
+// a time while the world is drawn. In menus and loading screens every compiler thread but one, which stays free for
+// what the game asks for itself.
+inline size_t SafePreloadLimit(bool in_world, size_t compilers) {
+    return in_world || compilers < 3 ? 1 : compilers - 1;
 }
 
 // Estimate a timestamp rate error from the enclosing GPU span, NOT the sum

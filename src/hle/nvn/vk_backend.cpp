@@ -1800,6 +1800,7 @@ public:
         marker_follow_ = 99;
         present_count_++;
         water_ = {};
+        last_world_draws_ = frame_world_draws_;
         frame_world_draws_ = 0;
         if (frame3d_w_ && (frame3d_w_ != frame3d_logged_w_ || frame3d_h_ != frame3d_logged_h_) && frame3d_logs_ < 100) {
             LOGI(kTag, "docked: the game's 3D picture is %dx%d", frame3d_w_, frame3d_h_);
@@ -9589,7 +9590,11 @@ private:
     uint64_t pending_key_ = 0;       // its key
     uint64_t one_shot_waits_ = 0;
     bool pvr_safe_ = false;
-    std::shared_ptr<PipelineJob> pvr_preload_job_;
+    std::vector<std::shared_ptr<PipelineJob>> pvr_preload_jobs_;  // being built (SafePreloadLimit)
+    unsigned pvr_preload_done_ = 0;                               // finished in the last 10 s
+    size_t pvr_preload_most_ = 0;                                 // most at once in the last 10 s
+    double pvr_preload_ms_ = 0;                                   // their time in the driver
+    bool pvr_world_seen_ = false;
     double pvr_brief_ms_ = 0, pvr_block_ms_ = 0, pvr_longest_ms_ = 0;
     unsigned pvr_preload_failures_ = 0, pvr_promoted_ = 0;
     double pvr_queue_ms_ = 0;
@@ -9935,18 +9940,31 @@ private:
     // Each present (render thread): a few records, for at most ~1.5 ms, while the compile queue is short.
     void PreloadStep() {
         if (!preload_loaded_) LoadPreload();
-        // A safe-mode compile can take seconds. Allow only one speculative job, including
-        // time inside the driver after the worker has removed it from the queue.
-        if (pvr_preload_job_) {
-            if (!pvr_preload_job_->done.load(std::memory_order_acquire)) return;
-            if (!pvr_preload_job_->pipeline) {
-                ++pvr_preload_failures_;
-                LOGW(kTag, "pvr_safe: pipeline preload failed (%d), stopping preload for this session",
-                     pvr_preload_job_->result);
-                preload_queue_.clear();
-                preload_next_ = 0;
+        // A safe-mode compile can take seconds. Only a few speculative jobs at a time (SafePreloadLimit), including
+        // time inside the driver after the worker has removed them from the queue.
+        const bool in_world = last_world_draws_ >= kWorldDraws;
+        if (pvr_safe_) {
+            if (in_world && !pvr_world_seen_) {
+                pvr_world_seen_ = true;
+                LOGI(kTag, "pvr_safe: the world appears: %llu pipelines preloaded or being built, %zu recipes left",
+                     (unsigned long long)preload_built_, preload_queue_.size() - preload_next_);
             }
-            pvr_preload_job_.reset();
+            for (auto it = pvr_preload_jobs_.begin(); it != pvr_preload_jobs_.end();) {
+                const PipelineJob& j = **it;
+                if (!j.done.load(std::memory_order_acquire)) {
+                    ++it;
+                    continue;
+                }
+                pvr_preload_done_++;
+                pvr_preload_ms_ += j.ms;
+                if (!j.pipeline) {
+                    ++pvr_preload_failures_;
+                    LOGW(kTag, "pvr_safe: pipeline preload failed (%d), stopping preload for this session", j.result);
+                    preload_queue_.clear();
+                    preload_next_ = 0;
+                }
+                it = pvr_preload_jobs_.erase(it);
+            }
         }
         if (preload_next_ >= preload_queue_.size()) {
             if (!preload_done_logged_ && !preload_queue_.empty()) {
@@ -9971,8 +9989,10 @@ private:
         }
         StartCompilers();
         const auto t0 = std::chrono::steady_clock::now();
-        const size_t max_queue = pvr_safe_ ? 1 : std::max<size_t>(2, compilers_.size() * 2);
+        const size_t safe_limit = SafePreloadLimit(in_world, compilers_.size());
+        const size_t max_queue = pvr_safe_ ? safe_limit : std::max<size_t>(2, compilers_.size() * 2);
         while (preload_next_ < preload_queue_.size()) {
+            if (pvr_safe_ && pvr_preload_jobs_.size() >= safe_limit) break;
             {
                 std::lock_guard<std::mutex> lk(compile_mutex_);
                 if (compile_queue_.size() + xlate_queue_.size() >= max_queue) break;
@@ -9983,7 +10003,7 @@ private:
                 break;
             }
             preload_next_++;
-            if (pvr_preload_job_) break;
+            pvr_preload_most_ = std::max(pvr_preload_most_, pvr_preload_jobs_.size());
             if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(1500)) break;
         }
         preload_render_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -10132,7 +10152,7 @@ private:
             auto& entry = compiling_[fk.h];
             entry = {std::move(key), job};
             if (preloading_) {
-                if (pvr_safe_) pvr_preload_job_ = job;
+                if (pvr_safe_) pvr_preload_jobs_.push_back(job);
                 return VK_NULL_HANDLE;  // taken in by FinishCompile when a draw asks for it
             }
             const auto wait_start = std::chrono::steady_clock::now();
@@ -11372,6 +11392,12 @@ private:
                        "longest %.1f ms); preload: %llu queued, %u failed, %zu recipes left",
                  pvr_brief_ms_, pvr_block_ms_, (unsigned long long)one_shot_waits_, pvr_longest_ms_,
                  (unsigned long long)preload_built_, pvr_preload_failures_, preload_queue_.size() - preload_next_);
+            if (pvr_preload_done_)
+                LOGI(kTag, "pvr_safe: preload builds (last 10 s): %u done, %.0f ms each in the driver, at most %zu at "
+                           "once", pvr_preload_done_, pvr_preload_ms_ / pvr_preload_done_, pvr_preload_most_);
+            pvr_preload_done_ = 0;
+            pvr_preload_ms_ = 0;
+            pvr_preload_most_ = pvr_preload_jobs_.size();
             if (one_shot_waits_)
                 LOGI(kTag, "pvr_safe: %u one-shot jobs prioritized, %.1f ms total enqueue-to-start for all "
                            "one-shot waits (includes time before blocking)", pvr_promoted_, pvr_queue_ms_);
@@ -12038,8 +12064,10 @@ private:
     // depth-tested draws into a full-size depth buffer) and their text and effects, some in the corner zones, were
     // moved and bunched up. The HUD comes after the world in a frame, so the count is known by then.
     uint64_t frame_world_draws_ = 0;
+    uint64_t last_world_draws_ = 0;  // the frame before
     int frame3d_w_ = 0, frame3d_h_ = 0, frame3d_logged_w_ = 0, frame3d_logged_h_ = 0, frame3d_logs_ = 0;
-    bool HudInWorld() const { return frame_world_draws_ >= 64; }
+    static constexpr uint64_t kWorldDraws = 64;
+    bool HudInWorld() const { return frame_world_draws_ >= kWorldDraws; }
     // Counts a 2D HUD draw that stays where the game puts it (kind 0: its vertices cannot be read, 1: in no zone, 2:
     // drawn after a full-screen draw) and logs the first few different ones: what they are decides whether
     // letters are being left behind.

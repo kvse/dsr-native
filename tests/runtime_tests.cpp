@@ -1315,6 +1315,11 @@ static void TestPvrTuning() {
     CHECK(!PromoteBlockingPipeline(q, &c));
     CHECK(PromoteBlockingPipeline(q, &a) && a.blocking && !b.blocking);
 
+    // Preload in safe mode: one at a time in the world. In menus and loading screens every compiler but one.
+    CHECK(SafePreloadLimit(true, 3) == 1 && SafePreloadLimit(true, 4) == 1);
+    CHECK(SafePreloadLimit(false, 3) == 2 && SafePreloadLimit(false, 4) == 3);
+    CHECK(SafePreloadLimit(false, 2) == 1 && SafePreloadLimit(false, 1) == 1 && SafePreloadLimit(false, 0) == 1);
+
     PvrTimestampCalibration clock;
     for (int i = 0; i < 5; ++i) clock.Observe(10010, 10000, 300, 0);
     CHECK(clock.ratio == 1);
