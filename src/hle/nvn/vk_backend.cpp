@@ -56,6 +56,7 @@
 #include "hle/nvn/backend.h"
 #include "hle/nvn/draw_bindings.h"
 #include "hle/nvn/pass_method.h"
+#include "hle/nvn/capture_parts.h"
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
 #include "hle/nvn/pvr_tuning.h"
@@ -812,7 +813,7 @@ public:
                         Begin();
                         SharpWritten(img);
                         const int layer = st_.rts[c.index].layer, level = st_.rts[c.index].level;
-                        if (!IsDepthFormat(img->nvn_format) && !capture_active_) {
+                        if (!IsDepthFormat(img->nvn_format) && !CaptureDoes(kCaptureClears)) {
                             VkClearValue v{};
                             memcpy(v.color.uint32, c.color, sizeof(v.color.uint32));
                             if (rendering_ && size_t(c.index) < pass_color_count_ && pass_colors_[c.index] == img &&
@@ -1327,7 +1328,8 @@ public:
                 vkCmdResetQueryPool(SyncCmd(), query_pool_, 0, kMaxQueries);
             }
             StartPassTimestamps();
-            LOGI(kTag, "frame capture (requested): recording this frame's passes");
+            LOGI(kTag, "frame capture (requested): recording this frame's passes (capture_changes %d)",
+                 dsr::GetRuntime().config.capture_changes);
             return;
         }
         // Automatic captures only with Detailed diagnostic files on (L3 + R3 captures are always made).
@@ -1360,6 +1362,10 @@ public:
         pass_written_.clear();
         pass_draws_ = 0;
         LOGI(kTag, "frame capture %d: recording this frame's passes", captures_done_ + 1);
+    }
+    // Whether this frame is a captured one that does `part` (capture_parts.h) its own way.
+    bool CaptureDoes(int part) const {
+        return CaptureChanges(capture_active_, dsr::GetRuntime().config.capture_changes, part);
     }
     void NoteWritten(Image* img) {
         if (!capture_active_ || !img) return;
@@ -6398,7 +6404,7 @@ private:
     // Queued, not done now: at the next pass boundary it is skipped if that pass draws into the image (its clear
     // becomes the load, and the prediction ends).
     void EarlyClear(Image* img) {
-        if (!img->clear_early || capture_active_) return;
+        if (!img->clear_early || CaptureDoes(kCaptureClears)) return;
         if (early_clears_.size() < 64) early_clears_.push_back({img->addr, img->serial});
     }
     // At a pass boundary (no pass open): the clears EarlyClear queued, except for the images the next pass draws
@@ -6473,7 +6479,7 @@ private:
         if (!a) return;
         Begin();
         const TexRef& rr = st_.rts[size_t(st_.num_rt)];
-        if (a == img->aspect && !capture_active_) {  // every aspect cleared: deferred, or inside the open pass
+        if (a == img->aspect && !CaptureDoes(kCaptureClears)) {  // every aspect cleared: deferred, or inside the open pass
             VkClearValue v{};
             v.depthStencil = {std::clamp(c.depth, 0.0f, 1.0f), uint32_t(c.stencil)};
             if (rendering_ && pass_depth_ == img) {
@@ -7489,7 +7495,7 @@ private:
                 ed->miss_run = 0;
             }
         }
-        if (gen != depth_gen_ + 1 && rendering_ && InOpenPass(&depth) && !capture_active_) {
+        if (gen != depth_gen_ + 1 && rendering_ && InOpenPass(&depth) && !CaptureDoes(kCaptureDepthCopies)) {
             // About to split the open pass for a copy: copy at the start of this pass next frame instead (exact
             // when nothing writes depth before this point; checked by depth_gen_ above).
             const uint32_t ord = depth.depth_pass.Count(present_count_);
@@ -7575,7 +7581,7 @@ private:
     uint64_t present_count_ = 0;  // frames presented (early depth copies: what was needed lately)
     uint64_t early_depth_copies_ = 0, early_depth_hits_ = 0, depth_snapshot_splits_ = 0;
     void EarlyDepthCopy(Image* depth) {
-        if (!depth || capture_active_ || rendering_ || !dsr::GetRuntime().config.early_depth) return;
+        if (!depth || CaptureDoes(kCaptureDepthCopies) || rendering_ || !dsr::GetRuntime().config.early_depth) return;
         auto it = early_depth_.find(depth->serial);
         if (it == early_depth_.end()) return;
         EarlyDepth& e = it->second;
@@ -8979,7 +8985,7 @@ private:
             }
         }
         if (occ_query && d.occ_pool == VK_NULL_HANDLE) occ_state_[occ_key].veto = true;  // drawn without a query
-        if (capture_active_ && query_pool_ && query_pass_.size() < kMaxQueries) {
+        if (CaptureDoes(kCaptureCounts) && query_pool_ && query_pass_.size() < kMaxQueries) {
             d.query = uint32_t(query_pass_.size());
             query_pass_.push_back(capture_pass_);
         }

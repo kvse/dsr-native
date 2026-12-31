@@ -949,6 +949,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "mali_barriers")) cfg->mali_barriers = v != 0;
             else if (!strcmp(key, "texture_memo")) cfg->texture_memo = v != 0;
             else if (!strcmp(key, "early_depth")) cfg->early_depth = v != 0;
+            else if (!strcmp(key, "capture_changes")) cfg->capture_changes = v;
             else if (!strcmp(key, "driver_lean")) cfg->driver_lean = v != 0;
             else if (!strcmp(key, "depth_discard")) {
                 cfg->depth_discard = v != 0;

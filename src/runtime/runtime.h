@@ -188,6 +188,9 @@ struct RuntimeConfig {
     // driver_lean = 1 (settings.txt, default): on Qualcomm's own driver, render passes start from objects made once
     // instead of dynamic rendering, which costs much more there (hle/nvn/pass_method.h). 0 = as before.
     bool driver_lean = true;
+    // capture_changes (settings.txt, testing, bits): what a captured frame does differently from a played one
+    // (hle/nvn/capture_parts.h): 1 = separate clears, 2 = no early depth copies, 4 = pixels counted per draw.
+    int capture_changes = 0;
     // performance_mode = 1: the engine's own lower-quality options: low-quality effects, 1024x1024 shadow maps instead
     // of 2048x2048 (read at start-up). The menu also sets render_scale 0.75 when it is turned on.
     bool performance_mode = false;
