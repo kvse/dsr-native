@@ -192,7 +192,8 @@ struct RuntimeConfig {
     // (hle/nvn/capture_parts.h): 1 = separate clears, 2 = no early depth copies, 4 = pixels counted per draw.
     int capture_changes = 0;
     // effect_depth_test (settings.txt): dust, smoke and other blended effects test depth in their shader
-    // (hle/nvn/effect_depth.h): 0 = off, 1 = on Qualcomm's own driver, 2 = on every driver.
+    // (hle/nvn/effect_depth.h): 0 = off, 1 = on Qualcomm's own driver, 2 = on every driver, 3 = as 1,
+    // also for draws moved by a polygon offset.
     int effect_depth_test = 1;
     // performance_mode = 1: the engine's own lower-quality options: low-quality effects, 1024x1024 shadow maps instead
     // of 2048x2048 (read at start-up). The menu also sets render_scale 0.75 when it is turned on.

@@ -27,6 +27,8 @@ void TestSetting() {
     CHECK(EffectDepthOn(1, true));    // default: Qualcomm's own driver only
     CHECK(!EffectDepthOn(1, false));
     CHECK(EffectDepthOn(2, false));   // every driver, for testing
+    CHECK(EffectDepthOn(3, true));    // as 1, with draws that have a depth offset
+    CHECK(!EffectDepthOn(3, false));
 }
 
 void TestWhichDraws() {
@@ -46,12 +48,23 @@ void TestWhichDraws() {
     d = Dust();
     d.depth_offset = true;  // gl_FragCoord.z may not have the offset
     CHECK(!TestsEffectInShader(d));
+    d.any_offset = true;    // effect_depth_test = 3
+    CHECK(TestsEffectInShader(d));
     d = Dust();
     d.func = 8;  // always: nothing to test
     CHECK(!TestsEffectInShader(d));
     d = Dust();
     d.depth_ready = false;  // not written yet, or a clear is pending: a copy would force a separate clear
     CHECK(!TestsEffectInShader(d));
+}
+
+// Build #829 did nothing: every dust draw has the offset switched on. Only an offset that moves something counts.
+void TestOffset() {
+    CHECK(!MovesDepth(false, 0, 0));
+    CHECK(!MovesDepth(false, 1, 4));
+    CHECK(!MovesDepth(true, 0, 0));
+    CHECK(MovesDepth(true, 1.5f, 0));
+    CHECK(MovesDepth(true, 0, -2));
 }
 
 void TestSplitLimit() {
@@ -69,6 +82,7 @@ void TestSplitLimit() {
 int RunEffectDepthTests() {
     TestSetting();
     TestWhichDraws();
+    TestOffset();
     TestSplitLimit();
     return g_failures;
 }

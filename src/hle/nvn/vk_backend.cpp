@@ -7478,6 +7478,8 @@ private:
     // effect_depth_test: dust, smoke... against a depth buffer not written through gl_FragDepth (effect_depth.h).
     bool effect_depth_ = false;
     uint64_t effect_split_frame_ = 0, effect_draws_ = 0, effect_splits_10s_ = 0, effect_left_ = 0;
+    uint64_t effect_offset_ = 0, effect_not_ready_ = 0;
+    float effect_offset_value_[2] = {};  // factor, units of the last one
     uint32_t effect_splits_ = 0;  // this frame
     bool EffectInShader(const Image& depth) {
         if (effect_split_frame_ != present_count_) {
@@ -7489,7 +7491,8 @@ private:
         d.depth_write = st_.depth.depth_write;
         d.stencil_test = st_.depth.stencil_test;
         d.blended = (st_.color.blend_enable & 1) != 0;
-        d.depth_offset = PolygonOffsetOn();
+        d.depth_offset = MovesDepth(PolygonOffsetOn(), st_.poly_offset[0], st_.poly_offset[1]);
+        d.any_offset = dsr::GetRuntime().config.effect_depth_test == 3;
         d.func = int(st_.depth.depth_func);
         d.depth_ready = depth.written && !depth.clear_pending;
         const auto gen = snapshot_gen_.find(st_.rts[size_t(st_.num_rt)].addr ^ (1ull << 62));  // as DepthSnapshot
@@ -7503,8 +7506,18 @@ private:
             }
             return true;
         }
-        d.splits_pass = false;
-        if (TestsEffectInShader(d)) effect_left_++;  // only the limit kept it on the hardware test
+        // Left to the hardware: count what alone kept it there.
+        EffectDraw e = d;
+        e.splits_pass = false;
+        if (TestsEffectInShader(e)) effect_left_++;
+        e.any_offset = true;
+        if (d.depth_offset && TestsEffectInShader(e)) {
+            effect_offset_++;
+            effect_offset_value_[0] = st_.poly_offset[0];
+            effect_offset_value_[1] = st_.poly_offset[1];
+        }
+        e.depth_ready = true;
+        if (!d.depth_ready && TestsEffectInShader(e)) effect_not_ready_++;
         return false;
     }
 
@@ -11293,11 +11306,14 @@ private:
              "in the shader",
              (unsigned long long)clears_deferred_, (unsigned long long)clears_in_pass_, (unsigned long long)clears_flushed_,
              (unsigned long long)pass_barriers_, (unsigned long long)lrz_touches_, (unsigned long long)shader_depth_draws_);
-        if (effect_draws_ || effect_left_)
-            LOGI(kTag, "effect_depth_test (10 s): %llu draws tested in the shader, %llu passes split for it, %llu draws left "
-                       "to the hardware (split limit)",
-                 (unsigned long long)effect_draws_, (unsigned long long)effect_splits_10s_, (unsigned long long)effect_left_);
-        effect_draws_ = effect_splits_10s_ = effect_left_ = 0;
+        if (effect_depth_)
+            LOGI(kTag, "effect_depth_test (10 s): %llu draws tested in the shader, %llu passes split for it; left to the "
+                       "hardware: %llu by the split limit, %llu with a depth offset (last: factor %g, units %g), %llu with a "
+                       "clear pending",
+                 (unsigned long long)effect_draws_, (unsigned long long)effect_splits_10s_, (unsigned long long)effect_left_,
+                 (unsigned long long)effect_offset_, effect_offset_value_[0], effect_offset_value_[1],
+                 (unsigned long long)effect_not_ready_);
+        effect_draws_ = effect_splits_10s_ = effect_left_ = effect_offset_ = effect_not_ready_ = 0;
         if (reflections_blank_) {
             LOGI(kTag, "reflections off (10 s): %u left out; %u draws and %llu indices not drawn", reflections_blank_,
                  reflection_draws_skipped_, (unsigned long long)reflection_indices_skipped_);
