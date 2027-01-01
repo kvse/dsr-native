@@ -57,6 +57,7 @@
 #include "hle/nvn/draw_bindings.h"
 #include "hle/nvn/pass_method.h"
 #include "hle/nvn/capture_parts.h"
+#include "hle/nvn/effect_depth.h"
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
 #include "hle/nvn/pvr_tuning.h"
@@ -3520,6 +3521,10 @@ private:
         const PassMethod passes = ChoosePasses(en13.dynamicRendering, props_.vendorID, driver_id, props_.driverVersion,
                                                props_.deviceName, dsr::GetRuntime().config.render_pass_objects,
                                                dsr::GetRuntime().config.driver_lean);
+        effect_depth_ = EffectDepthOn(dsr::GetRuntime().config.effect_depth_test,
+                                      QualcommDriver(props_.vendorID, driver_id, props_.driverVersion, props_.deviceName));
+        if (effect_depth_)
+            LOGI(kTag, "effects test depth in their shader, not in hardware (effect_depth_test = 0 turns this off)");
         if (passes == PassMethod::Setting)
             LOGI(kTag, "settings render_pass_objects = 1: render pass objects instead of the driver's dynamic rendering");
         else if (passes == PassMethod::Xclipse)
@@ -7470,6 +7475,39 @@ private:
     }
     std::unordered_map<uint64_t, uint64_t> sampled_copy_gen_;
 
+    // effect_depth_test: dust, smoke... against a depth buffer not written through gl_FragDepth (effect_depth.h).
+    bool effect_depth_ = false;
+    uint64_t effect_split_frame_ = 0, effect_draws_ = 0, effect_splits_10s_ = 0, effect_left_ = 0;
+    uint32_t effect_splits_ = 0;  // this frame
+    bool EffectInShader(const Image& depth) {
+        if (effect_split_frame_ != present_count_) {
+            effect_split_frame_ = present_count_;
+            effect_splits_ = 0;
+        }
+        EffectDraw d;
+        d.depth_test = st_.depth.depth_test;
+        d.depth_write = st_.depth.depth_write;
+        d.stencil_test = st_.depth.stencil_test;
+        d.blended = (st_.color.blend_enable & 1) != 0;
+        d.depth_offset = PolygonOffsetOn();
+        d.func = int(st_.depth.depth_func);
+        d.depth_ready = depth.written && !depth.clear_pending;
+        const auto gen = snapshot_gen_.find(st_.rts[size_t(st_.num_rt)].addr ^ (1ull << 62));  // as DepthSnapshot
+        d.splits_pass = (gen == snapshot_gen_.end() || gen->second != depth_gen_ + 1) && InOpenPass(&depth);
+        d.splits_this_frame = effect_splits_;
+        if (TestsEffectInShader(d)) {
+            effect_draws_++;
+            if (d.splits_pass) {
+                effect_splits_++;
+                effect_splits_10s_++;
+            }
+            return true;
+        }
+        d.splits_pass = false;
+        if (TestsEffectInShader(d)) effect_left_++;  // only the limit kept it on the hardware test
+        return false;
+    }
+
     Image* DepthSnapshot(Image& depth, const TexRef& ref) {
         TexRef snap_ref = ref;
         snap_ref.addr = ref.addr ^ (1ull << 62);
@@ -8002,10 +8040,13 @@ private:
         // and with the hardware test off the holes are gone). Such draws test in the fragment shader instead,
         // against a copy of the depth buffer, and the hardware test is off for them.
         const Image* depth_peek = st_.rts.size() > size_t(st_.num_rt) ? GetImage(st_.rts[size_t(st_.num_rt)], false) : nullptr;
-        const bool shader_depth_test = dsr::GetRuntime().config.shader_depth_test && depth_peek &&
-                                       depth_peek->fragdepth_written && IsDepthFormat(depth_peek->nvn_format) &&
-                                       HasDepth(depth_peek->nvn_format) && st_.depth.depth_test && !st_.depth.depth_write &&
-                                       st_.program[1] && st_.depth.depth_func != 8 && !debug_fx;
+        const bool can_shader_test = dsr::GetRuntime().config.shader_depth_test && depth_peek &&
+                                     IsDepthFormat(depth_peek->nvn_format) && HasDepth(depth_peek->nvn_format) &&
+                                     st_.program[1] && !debug_fx;
+        const bool shader_depth_test =
+            can_shader_test && (depth_peek->fragdepth_written ? st_.depth.depth_test && !st_.depth.depth_write &&
+                                                                    st_.depth.depth_func != 8
+                                                              : effect_depth_ && EffectInShader(*depth_peek));
         if (shader_depth_test) fopt.depth_test_func = st_.depth.depth_func;
         // shadow_quality 0 (from PR #47): the shadow map pass (depth only, square target, no colour target) is not
         // drawn; its lookups are answered "lit" by the sampler (Sampler), so the map's contents do not matter. (The
@@ -11252,6 +11293,11 @@ private:
              "in the shader",
              (unsigned long long)clears_deferred_, (unsigned long long)clears_in_pass_, (unsigned long long)clears_flushed_,
              (unsigned long long)pass_barriers_, (unsigned long long)lrz_touches_, (unsigned long long)shader_depth_draws_);
+        if (effect_draws_ || effect_left_)
+            LOGI(kTag, "effect_depth_test (10 s): %llu draws tested in the shader, %llu passes split for it, %llu draws left "
+                       "to the hardware (split limit)",
+                 (unsigned long long)effect_draws_, (unsigned long long)effect_splits_10s_, (unsigned long long)effect_left_);
+        effect_draws_ = effect_splits_10s_ = effect_left_ = 0;
         if (reflections_blank_) {
             LOGI(kTag, "reflections off (10 s): %u left out; %u draws and %llu indices not drawn", reflections_blank_,
                  reflection_draws_skipped_, (unsigned long long)reflection_indices_skipped_);

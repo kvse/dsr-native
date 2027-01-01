@@ -2243,6 +2243,7 @@ int RunShaderCachePathTests();  // shader_cache_path_tests.cpp
 int RunTouchFaceTests();  // touch_face_tests.cpp
 int RunPassMethodTests();  // pass_method_tests.cpp
 int RunCapturePartsTests();  // capture_parts_tests.cpp
+int RunEffectDepthTests();  // effect_depth_tests.cpp
 
 int main() {
     TestWater();
@@ -2325,6 +2326,11 @@ int main() {
         const int failed = RunCapturePartsTests();
         g_failures += failed;
         printf("%-20s %s\n", "capture_parts", failed ? "FAILED" : "ok");
+    }
+    {
+        const int failed = RunEffectDepthTests();
+        g_failures += failed;
+        printf("%-20s %s\n", "effect_depth", failed ? "FAILED" : "ok");
     }
 #if !defined(__aarch64__)
     printf("%-20s skipped (not arm64)\n", "abi_arm64");

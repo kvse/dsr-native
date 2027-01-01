@@ -127,7 +127,7 @@ if(NOT ANDROID)
     set(DSR_TEST_SOURCES tests/runtime_tests.cpp
         tests/sharp_use_tests.cpp tests/draw_lookup_tests.cpp tests/shader_cache_path_tests.cpp
         tests/touch_face_tests.cpp tests/pass_method_tests.cpp
-        tests/capture_parts_tests.cpp)
+        tests/capture_parts_tests.cpp tests/effect_depth_tests.cpp)
     if(DSR_ARM64)
         list(APPEND DSR_TEST_SOURCES tests/guest_test.S)
     endif()
