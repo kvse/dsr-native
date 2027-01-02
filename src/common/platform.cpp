@@ -24,9 +24,11 @@
 
 #if defined(__ANDROID__)
 #include <dlfcn.h>
+#include <sys/system_properties.h>
 #endif
 
 #include "common/log.h"
+#include "hle/nvn/mali_tuning.h"
 #include "runtime/runtime.h"
 
 namespace dsr::platform {
@@ -41,8 +43,23 @@ struct FastCores {
     cpu_set_t slow;      // the slowest kind
     cpu_set_t left_out;  // fast cores fast_core_limit leaves unused
     int count = 0, slow_count = 0, left_out_count = 0;
+    bool all_big = false;
     std::string list;
 };
+bool DetectDimensity9500() {
+    static const bool d9500 = [] {
+        char soc[PROP_VALUE_MAX] = "", plat[PROP_VALUE_MAX] = "", hw[PROP_VALUE_MAX] = "";
+        __system_property_get("ro.soc.model", soc);
+        __system_property_get("ro.board.platform", plat);
+        __system_property_get("ro.hardware", hw);
+        const bool match = dsr::hle::nvn::IsDimensity9500Soc(soc, plat, hw);
+        if (match)
+            LOGI("platform", "SoC: MediaTek Dimensity 9500 detected (soc=%s, platform=%s, hardware=%s)",
+                 soc[0] ? soc : "?", plat[0] ? plat : "?", hw[0] ? hw : "?");
+        return match;
+    }();
+    return d9500;
+}
 const FastCores& GetFastCores() {
     static FastCores fc;
     static std::once_flag once;
@@ -58,6 +75,7 @@ const FastCores& GetFastCores() {
             if (khz[cpu] > 0 && (!lowest || khz[cpu] < lowest)) lowest = khz[cpu];
             if (khz[cpu] > highest) highest = khz[cpu];
         }
+        fc.all_big = dsr::hle::nvn::IsAllBigCoreTopology(khz, 32, DetectDimensity9500());
         CPU_ZERO(&fc.set);
         CPU_ZERO(&fc.slow);
         CPU_ZERO(&fc.left_out);
@@ -71,6 +89,10 @@ const FastCores& GetFastCores() {
                 CPU_SET(cpu, &fc.slow);
                 fc.slow_count++;
             }
+        if (fc.all_big)
+            LOGI("platform", "All-Big-Core CPU layout (%d top cores%s up to %ld MHz, %d big cores at %ld MHz): "
+                 "full helper parallelism enabled",
+                 fc.count, fc.list.c_str(), highest / 1000, fc.slow_count, lowest / 1000);
         // fast_core_limit: the slowest of the fast cores are left out (unused) until `limit` remain.
         const int limit = dsr::GetRuntime().config.fast_core_limit;
         if (limit > 0 && fc.count > limit) {
@@ -322,6 +344,22 @@ int FastCoreCount() {
 #endif
 }
 
+bool AllBigCoreCpu() {
+#if defined(__ANDROID__)
+    return GetFastCores().all_big;
+#else
+    return false;
+#endif
+}
+
+bool IsDimensity9500() {
+#if defined(__ANDROID__)
+    return DetectDimensity9500();
+#else
+    return false;
+#endif
+}
+
 int SlowCoreCount() {
 #if defined(__ANDROID__)
     return GetFastCores().slow_count;
@@ -334,9 +372,11 @@ bool LightHelpers() {
     static const bool light = [] {
         const int mode = dsr::GetRuntime().config.cpu_scaling;
         const int fast = FastCoreCount(), slow = SlowCoreCount();
-        const bool l = mode == 2 || (mode == 0 && fast > 0 && fast <= 4 && slow > 0);
-        LOGI("platform", "helper threads: %s (cpu_scaling %d; %d fast cores, %d efficiency cores, %d CPUs usable)",
-             l ? "light: fewer, on the efficiency cores" : "full", mode, fast, slow, UsableCpus());
+        const bool all_big = AllBigCoreCpu();
+        const bool l = mode == 2 || (mode == 0 && !all_big && fast > 0 && fast <= 4 && slow > 0);
+        LOGI("platform", "helper threads: %s (cpu_scaling %d; %d fast cores, %d %s cores, %d CPUs usable)",
+             l ? "light: fewer, on the efficiency cores" : "full", mode, fast, slow,
+             all_big ? "big (All-Big-Core)" : "efficiency", UsableCpus());
         return l;
     }();
     return light;
@@ -428,7 +468,7 @@ void ReleaseInheritedPin() {
 #endif
 }
 
-void PreferFastCores(const char* who, bool essential) {
+void PreferFastCores(const char* who, bool essential, bool all_big_use_all) {
 #if defined(__ANDROID__)
     thread_local bool done = false;
     if (done) return;
@@ -436,6 +476,12 @@ void PreferFastCores(const char* who, bool essential) {
     if (!dsr::GetRuntime().config.fast_cores) return;
     const FastCores& fc = GetFastCores();
     if (fc.count <= 0) return;
+    if (all_big_use_all && fc.all_big) {
+        const int r = SetAllCores();
+        LOGI("platform", "%s left to the scheduler on all %d big cores: %s", who, UsableCpus(),
+             r == 0 ? "ok" : "refused");
+        return;
+    }
     if (!essential && fc.count < kFewFastCores) {
         const int r = SetAllCores();  // it may have inherited the main thread's pin
         LOGI("platform", "%s left to the scheduler on all CPUs (only %d fast cores:%s): %s", who, fc.count,
@@ -453,6 +499,7 @@ void PreferFastCores(const char* who, bool essential) {
 #else
     (void)who;
     (void)essential;
+    (void)all_big_use_all;
 #endif
 }
 namespace {
@@ -512,7 +559,9 @@ std::string ReadableSensors() {
     }
     std::string head = "thermal zones: " + std::to_string(zones) + " readable, " + std::to_string(refused) + " refused";
     for (const char* p : {"/sys/class/power_supply/battery/temp", "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage",
-                          "/sys/class/kgsl/kgsl-3d0/temp", "/sys/kernel/gpu/gpu_busy", "/sys/class/hwmon/hwmon0/temp1_input"}) {
+                          "/sys/class/kgsl/kgsl-3d0/temp", "/sys/kernel/gpu/gpu_busy",
+                          "/sys/module/ged/parameters/gpu_loading", "/proc/mali/utilization",
+                          "/sys/class/hwmon/hwmon0/temp1_input"}) {
         errno = 0;
         const bool ok = ReadLine(p, &v);
         head += std::string("; ") + p + " " + (ok ? "= " + v : errno == ENOENT ? "missing" : "refused");

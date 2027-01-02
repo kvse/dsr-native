@@ -299,6 +299,16 @@ inline uint8_t Rev8(uint8_t b) {
     b = uint8_t((b & 0xCC) >> 2 | (b & 0x33) << 2);
     return uint8_t((b & 0xAA) >> 1 | (b & 0x55) << 1);
 }
+// Reverses all 32 weight bits at once (single-cycle `rbit` on AArch64).
+inline uint32_t Rev32(uint32_t q) {
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_bitreverse32)
+    return __builtin_bitreverse32(q);
+#endif
+#endif
+    return uint32_t(Rev8(uint8_t(q))) << 24 | uint32_t(Rev8(uint8_t(q >> 8))) << 16 |
+           uint32_t(Rev8(uint8_t(q >> 16))) << 8 | uint32_t(Rev8(uint8_t(q >> 24)));
+}
 inline void Expand565(uint16_t c, int e[3]) {
     const int r = c >> 11, g = (c >> 5) & 63, b = c & 31;
     e[0] = r << 3 | r >> 2;
@@ -359,13 +369,15 @@ inline void ColourBlockToAstc(const uint8_t* bc, int alpha, uint8_t out[16]) {
             else w0 |= v << pos, w1 |= v >> (64 - pos);
         }
     }
+    // Weight i's bit b sits at bit 127 - (2i + b): the 32 bits of q reversed into bytes 15..12 (bits 32..63 of w1).
+    w1 |= uint64_t(Rev32(q)) << 32;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    memcpy(out, &w0, 8);
+    memcpy(out + 8, &w1, 8);
+#else
     for (int i = 0; i < 8; i++) out[i] = uint8_t(w0 >> (8 * i));
     for (int i = 0; i < 8; i++) out[8 + i] = uint8_t(w1 >> (8 * i));
-    // Weight i's bit b sits at bit 127 - (2i + b): the 32 bits of q reversed into bytes 15..12.
-    out[15] |= Rev8(uint8_t(q));
-    out[14] |= Rev8(uint8_t(q >> 8));
-    out[13] |= Rev8(uint8_t(q >> 16));
-    out[12] |= Rev8(uint8_t(q >> 24));
+#endif
 }
 // One BC1 block; false when it needs the encoder.
 inline bool Bc1BlockToAstc(const uint8_t* bc, uint8_t out[16]) {

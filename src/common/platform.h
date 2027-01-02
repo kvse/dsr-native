@@ -47,7 +47,9 @@ bool SaveSetting(const char* key, const char* value);
 // threads that sleep between bursts of work every frame). Once per thread; logs `who`. No-op elsewhere.
 // On chips with fewer than 4 fast cores only `essential` threads (the game's main thread) are pinned; the others
 // are given all CPUs (dropping a pin inherited from the thread that created them).
-void PreferFastCores(const char* who, bool essential = false);
+// `all_big_use_all`: on All-Big-Core chips (e.g. Dimensity 9500), leave parallel workers to all big cores so they
+// do not crowd the top cluster alongside the main / render / recorder / submit threads.
+void PreferFastCores(const char* who, bool essential = false, bool all_big_use_all = false);
 // Performance hints (settings.txt perf_hints, Android 13+: the system's APerformanceHint API). The frame's busy
 // threads join one hint session (PerfHintThread, once per thread; logs `who`); PerfHintFrame reports each frame's
 // work time against the frame-time target, so the system raises CPU clocks before a frame runs late instead of
@@ -64,6 +66,10 @@ void ApplyCoreLimit();
 int UsableCpus();
 // Fast cores in use (after fast_core_limit); 0: the chip has one kind of core.
 int FastCoreCount();
+// True on All-Big-Core SoCs (e.g. Dimensity 9500: 1x C1-Ultra + 3x C1-Premium + 4x C1-Pro).
+bool AllBigCoreCpu();
+// True on MediaTek Dimensity 9500 (MT6993).
+bool IsDimensity9500();
 // Light helper threads (cpu_scaling): true when helpers should be fewer and kept on the efficiency cores.
 bool LightHelpers();
 // Efficiency cores the app may use (0: none known).

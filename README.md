@@ -19,7 +19,8 @@ The game is very playable, but still in development, so expect some visual bugs 
 | GPU | Support |
 |---|---|
 | **Adreno** (Snapdragon) | Fully supported, best experience |
-| **Mali** | Mostly supported, may still have issues |
+| **Mali-G1-Ultra** (Dimensity 9500) | Dedicated 5th-gen Mali & All-Big-Core performance profile (AFBC lean storage, narrow/scoped tile barriers, coherent cached staging, full 8-core parallelism) |
+| **Mali** (other) | Mostly supported, may still have issues |
 | **Xclipse** (Exynos) | Experimental |
 | **PowerVR** | Experimental |
 

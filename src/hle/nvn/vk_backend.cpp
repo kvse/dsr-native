@@ -55,6 +55,7 @@
 #include "common/platform.h"
 #include "hle/nvn/backend.h"
 #include "hle/nvn/draw_bindings.h"
+#include "hle/nvn/mali_tuning.h"
 #include "hle/nvn/pass_method.h"
 #include "hle/nvn/capture_parts.h"
 #include "hle/nvn/mailbox_feedback.h"
@@ -158,6 +159,19 @@ bool LoadVulkanLibrary() {
             LOGW(kTag, "gpu_driver set back to system in settings.txt");
             char notice[160];
             snprintf(notice, sizeof(notice), "GPU driver %s is for Adreno GPUs only: switched to System",
+                     cfg.gpu_driver.c_str());
+            dsr::platform::ShowNotice(notice);
+        }
+    }
+    if (!cfg.gpu_driver_lib.empty() && !g_system_driver_only &&
+        IsMalisx2Driver(cfg.gpu_driver.c_str(), cfg.gpu_driver_lib.c_str()) && dsr::platform::IsDimensity9500()) {
+        LOGW(kTag, "custom GPU driver %s is for legacy kbase Mali GPUs only (not Dimensity 9500 / Mali-G1-Ultra CSF): "
+             "using the system driver", cfg.gpu_driver.c_str());
+        g_system_driver_only = true;
+        if (dsr::platform::SaveSetting("gpu_driver", "system")) {
+            LOGW(kTag, "gpu_driver set back to system in settings.txt");
+            char notice[160];
+            snprintf(notice, sizeof(notice), "GPU driver %s is not for Mali-G1-Ultra: switched to System",
                      cfg.gpu_driver.c_str());
             dsr::platform::ShowNotice(notice);
         }
@@ -3375,8 +3389,33 @@ private:
         // mali_bc (Mali only, experimental; the BC support of the malisx2 driver): 0 = native BC when the driver
         // reports it (malisx2 does on Mali-G52 / G57 / G610), 1 = the same after a test of every BC format (then BC
         // textures are used as they are), 2 = never native BC on Mali: converted to ASTC / ETC2 / decoded.
-        is_mali_ = props_.vendorID == 0x13B5 || strstr(props_.deviceName, "Mali") != nullptr;
+        {
+            const dsr::RuntimeConfig& rc = dsr::GetRuntime().config;
+            MaliTuningInput mi;
+            mi.vendor_id = props_.vendorID;
+            mi.device_name = props_.deviceName;
+            mi.mali_barriers_cfg = rc.mali_barriers;
+            mi.mali_barriers_explicit = rc.mali_barriers_explicit;
+            mi.tile_turbo_cfg = rc.mali_tile_turbo;
+            mi.tile_turbo_explicit = rc.mali_tile_turbo_explicit;
+            mi.gpu_compression_cfg = rc.gpu_compression;
+            mi.gpu_compression_explicit = rc.gpu_compression_explicit;
+            mi.staging_memory_cfg = rc.staging_memory.c_str();
+            mi.usable_cpus = dsr::platform::UsableCpus();
+            mi.all_big_core = dsr::platform::AllBigCoreCpu();
+            mali_tuning_ = ChooseMaliTuning(mi);
+        }
+        is_mali_ = mali_tuning_.is_mali;
+        is_g1_ultra_ = mali_tuning_.is_g1_ultra;
         mali_bc_ = is_mali_ ? GetRuntime().config.mali_bc : 0;
+        if (is_g1_ultra_) {
+            const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+            if (c.skip_hidden)
+                LOGI(kTag, "skip_hidden is on: on Mali-G1-Ultra its checks usually cost more than they save (off is "
+                     "recommended here)");
+            if (c.skip_prepass)
+                LOGI(kTag, "skip_prepass is on: on Mali-G1-Ultra keeping the depth pre-pass helps the colour pass");
+        }
         // Qualcomm's Adreno 6xx drivers (512.x before 512.514) do not expose the BC texture formats the GPU
         // supports; BCeNabler (libadrenotools) patches the driver in memory to expose them, which saves the
         // software decoding (and BC6H/BC7 then look right).
@@ -3413,7 +3452,7 @@ private:
         // Features: dynamic rendering is required for draws; the rest are used when present.
         VkPhysicalDeviceVulkan13Features have13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
         VkPhysicalDeviceFeatures2 have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-        const bool v13 = VK_API_VERSION_MINOR(props_.apiVersion) >= 3 && VK_API_VERSION_MINOR(app.apiVersion) >= 3;
+        const bool v13 = props_.apiVersion >= VK_API_VERSION_1_3 && app.apiVersion >= VK_API_VERSION_1_3;
         if (v13) have.pNext = &have13;
         vkGetPhysicalDeviceFeatures2(phys_, &have);
         VkPhysicalDeviceFeatures en{};
@@ -3462,7 +3501,7 @@ private:
                 }
         }
         // Image format lists (core in 1.2): with them, sRGB/linear-viewable images keep their compression.
-        format_list_ = VK_API_VERSION_MINOR(props_.apiVersion) >= 2;
+        format_list_ = props_.apiVersion >= VK_API_VERSION_1_2;
         if (false) {  // VK_KHR_image_format_list on Vulkan 1.1 (Adreno 630): glitches (purple streaks); not used
             uint32_t n = 0;
             vkEnumerateDeviceExtensionProperties(phys_, nullptr, &n, nullptr);
@@ -3537,17 +3576,18 @@ private:
                      ? (features_.textureCompressionBC ? "the GPU samples BC textures itself: ASTC not needed"
                                                        : "BC textures re-encoded as ASTC (BC5 as luminance + alpha)")
                      : "the GPU has no ASTC textures: ETC2 / decoded as before");
-        mali_barriers_ = dsr::GetRuntime().config.mali_barriers;
+        mali_barriers_ = mali_tuning_.mali_barriers;
         if (mali_barriers_)
-            LOGI(kTag, "settings mali_barriers = 1: narrow layout barriers, render targets readable when their pass ends");
+            LOGI(kTag, "%s: narrow layout barriers, render targets readable when their pass ends",
+                 dsr::GetRuntime().config.mali_barriers ? "settings mali_barriers = 1" : "Mali-G1-Ultra profile (mali_barriers)");
         // mali_tile_turbo (experimental, Mali only; from PR #73 by Dann-os3d): see LayoutScope.
-        const bool is_mali = is_mali_;
-        tile_turbo_ = dsr::GetRuntime().config.mali_tile_turbo && is_mali;
+        tile_turbo_ = mali_tuning_.tile_turbo;
         late_depth_ = dsr::GetRuntime().config.late_depth;
         no_bloom_ = dsr::GetRuntime().config.lighter_post_fx;
         if (late_depth_) LOGI(kTag, "settings late_depth = 1: depth read by shaders is copied at pass ends (no split)");
         if (tile_turbo_)
-            LOGI(kTag, "settings mali_tile_turbo = 1: layout-scoped barriers (unknown layouts keep the full barrier)");
+            LOGI(kTag, "%s: layout-scoped barriers (unknown layouts keep the full barrier)",
+                 dsr::GetRuntime().config.mali_tile_turbo ? "settings mali_tile_turbo = 1" : "Mali-G1-Ultra profile (mali_tile_turbo)");
         else if (dsr::GetRuntime().config.mali_tile_turbo)
             LOGI(kTag, "settings mali_tile_turbo = 1 ignored: not a Mali GPU");
         if (!begin_rendering_ || !end_rendering_) {
@@ -3560,6 +3600,14 @@ private:
             LOGI(kTag, "no dynamic rendering: using render pass objects instead%s",
                  lean_images_ ? "; storage usage only on images written as storage images" : "");
         }
+        lean_storage_ = lean_images_ || mali_tuning_.lean_storage;
+        if (is_g1_ultra_)
+            LOGI(kTag, "Mali-G1-Ultra%s profile: AFBC lean storage %s, tile barriers %s/%s, swapchain handover %s, "
+                 "%d compiler threads",
+                 dsr::platform::IsDimensity9500() ? " / Dimensity 9500" : "",
+                 lean_storage_ ? "on" : "off", mali_barriers_ ? "narrow" : "full",
+                 tile_turbo_ ? "scoped" : "default", mali_tuning_.old_swapchain_handover ? "on" : "destroy-first",
+                 mali_tuning_.compiler_threads);
 
         vkGetDeviceQueue(device_, family_, 0, &queue_);
         VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -3633,7 +3681,8 @@ private:
         }
         const std::string& mode = dsr::GetRuntime().config.staging_memory;
         const bool adreno = props_.vendorID == 0x5143;
-        const bool cached = cached_coherent && (mode == "cached" || (mode != "uncached" && adreno));
+        const bool cached =
+            cached_coherent && (mode == "cached" || (mode != "uncached" && (adreno || mali_tuning_.cached_staging)));
         if (cached) staging_flags_ |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         LOGI(kTag, "memory types (D device-local, V host-visible, C coherent, $ cached):%s | staging memory: %s "
              "(staging_memory %s)", types.c_str(), cached ? "cached" : "first host-visible", mode.c_str());
@@ -4063,7 +4112,7 @@ private:
         // handing it to vkCreateSwapchainKHR as oldSwapchain crashed in the driver (null + 0x98 in
         // vkDestroySwapchainKHR). There the old one is destroyed first (the GPU waited for) and none is handed over;
         // a remake may then show no new frame for a moment. Other GPUs keep the handover.
-        if (is_mali_ && swapchain_) {
+        if (is_mali_ && !mali_tuning_.old_swapchain_handover && swapchain_) {
             if (!mali_sc_logged_) {
                 mali_sc_logged_ = true;
                 LOGI(kTag, "swapchain remade on Mali: the old one destroyed first (not handed over)");
@@ -4458,7 +4507,7 @@ private:
     // views in its sRGB/linear twin format, is re-created with them (contents copied over, the old one retired
     // like a destroyed image, its layout restored).
     bool AddStorage(Image& img) {
-        if (!lean_images_ || img.storage || !(img.features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) return img.storage;
+        if (!lean_storage_ || img.storage || !(img.features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) return img.storage;
         storage_addrs_.insert(img.addr);
         return Recreate(img, true, img.mutable_fmt, "written as a storage image");
     }
@@ -4669,9 +4718,10 @@ private:
                    : (t.tex.target == kTarget1D || t.tex.target == kTarget1DArray) ? VK_IMAGE_TYPE_1D
                                                                                     : VK_IMAGE_TYPE_2D;
         img.twin = SrgbTwin(vf);
-        // Older Adreno GPUs keep no bandwidth compression (UBWC) for images that may be storage images, so there
-        // the usage is only added to images the game has written as storage images (see AddStorage).
-        const bool storage = (feats & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && (!lean_images_ || storage_addrs_.count(t.addr));
+        // Bandwidth compression (UBWC on older Adreno, AFBC on Mali-G1-Ultra) is disabled whenever
+        // VK_IMAGE_USAGE_STORAGE_BIT is present, so with lean_storage_ we add it lazily only on images actually
+        // written as storage images (see AddStorage).
+        const bool storage = (feats & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && (!lean_storage_ || storage_addrs_.count(t.addr));
         const bool mutable_fmt = img.twin != VK_FORMAT_UNDEFINED && (!lean_images_ || mutable_addrs_.count(t.addr));
         if (!AllocImage(img, storage, mutable_fmt, &img.image, &img.memory)) return nullptr;
         img.serial = ++image_serial_;
@@ -9642,10 +9692,9 @@ private:
     }
     void StartCompilers() {
         if (!compilers_.empty()) return;
-        // 2 threads up to 7 cores, 3 on 8-9, 4 on 10+: phones with many slow cores build new scenery's
-        // pipelines sooner (the draws waiting for them are skipped meanwhile).
+        // 2 threads up to 7 cores, 3 on 8-9, 4 on 10+ (or 4 on Mali-G1-Ultra / All-Big-Core 8-core SoCs).
         const int hw = dsr::platform::UsableCpus();
-        const int count = std::clamp(hw / 2 - 1, 2, 4);
+        const int count = mali_tuning_.compiler_threads;
         LOGI(kTag, "%d pipeline compiler threads (%d CPUs)", count, hw);
         for (int i = 0; i < count; i++)
             compilers_.emplace_back([this] {
@@ -11436,9 +11485,11 @@ private:
     PFN_vkCmdEndRendering end_rendering_ = nullptr;
     bool rp_fallback_ = false;  // no dynamic rendering: VkRenderPass + VkFramebuffer per pass
     bool format_list_ = false;  // VkImageFormatListCreateInfo usable (Vulkan 1.2 or VK_KHR_image_format_list)
-    // Older GPUs (Adreno 6xx): images get VK_IMAGE_USAGE_STORAGE_BIT only once written as storage images, since
-    // the usage turns off their bandwidth compression. storage_addrs_: the game addresses of those.
+    // Older GPUs (Adreno 6xx): images get VK_IMAGE_USAGE_STORAGE_BIT and MUTABLE_FORMAT_BIT only on demand.
+    // lean_storage_: omit VK_IMAGE_USAGE_STORAGE_BIT until AddStorage (keeps AFBC active on Mali-G1-Ultra while
+    // Vulkan 1.2+ format_list_ already preserves AFBC on sRGB/linear mutable views).
     bool lean_images_ = false;
+    bool lean_storage_ = false;
     std::unordered_set<uint64_t> storage_addrs_, mutable_addrs_;
     int recreated_ = 0;
 
@@ -12192,7 +12243,9 @@ private:
         hud_layout_draws_++;
     }
     bool bc_patched_ = false, bc_forced_ = false;
+    MaliTuning mali_tuning_{};
     bool is_mali_ = false;
+    bool is_g1_ultra_ = false;
     bool mali_sc_logged_ = false;       // a Mali GPU (vendor 0x13B5 or "Mali" in its name)
     int mali_bc_ = 0;            // settings mali_bc (Mali only): 0 auto, 1 tested + native, 2 never native
     bool mip_skip_ = false;      // settings texture_mip_skip

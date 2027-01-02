@@ -837,7 +837,10 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "cpu_scaling")) cfg->cpu_scaling = std::clamp(v, 0, 2);
             else if (!strcmp(key, "fast_core_limit")) cfg->fast_core_limit = std::clamp(v, 0, 16);
             else if (!strcmp(key, "touch_gpu")) g_touch_gpu_setting = cfg->touch_gpu = v != 0;
-            else if (!strcmp(key, "gpu_compression")) cfg->gpu_compression = v != 0;
+            else if (!strcmp(key, "gpu_compression")) {
+                cfg->gpu_compression = v != 0;
+                cfg->gpu_compression_explicit = true;
+            }
             else if (!strcmp(key, "audio_smooth")) cfg->audio_smooth = v != 0;
             else if (!strcmp(key, "lrz_workaround")) cfg->lrz_workaround = v != 0;
             else if (!strcmp(key, "shader_depth_test")) cfg->shader_depth_test = v != 0;
@@ -946,7 +949,10 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 cfg->present_mode = value;
                 have_present_mode = true;
             } else if (!strcmp(key, "settings_version")) settings_version = v;
-            else if (!strcmp(key, "mali_barriers")) cfg->mali_barriers = v != 0;
+            else if (!strcmp(key, "mali_barriers")) {
+                cfg->mali_barriers = v != 0;
+                cfg->mali_barriers_explicit = true;
+            }
             else if (!strcmp(key, "texture_memo")) cfg->texture_memo = v != 0;
             else if (!strcmp(key, "early_depth")) cfg->early_depth = v != 0;
             else if (!strcmp(key, "capture_changes")) cfg->capture_changes = v;
@@ -961,7 +967,10 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 cfg->pvr_safe = v != 0;
                 have_pvr_safe = true;
             }
-            else if (!strcmp(key, "mali_tile_turbo")) cfg->mali_tile_turbo = v != 0;
+            else if (!strcmp(key, "mali_tile_turbo")) {
+                cfg->mali_tile_turbo = v != 0;
+                cfg->mali_tile_turbo_explicit = true;
+            }
             else if (!strcmp(key, "late_depth")) cfg->late_depth = v != 0;
             else if (!strcmp(key, "sharp_hud")) cfg->sharp_hud = v != 0;
             else if (!strcmp(key, "fxaa")) cfg->fxaa = std::clamp(v, 0, 2);
