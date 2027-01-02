@@ -196,7 +196,7 @@ void Append(void* cb, Cmd&& c) {
 
 // ---- recording ------------------------------------------------------------------------------------------
 void BeginRecording(void* cb) {
-    dsr::platform::PreferFastCores("game command recording thread");  // the game's MTR_* workers
+    dsr::platform::PreferFastCores("game command recording thread", false, true);  // the game's MTR_* workers
     Recorder& r = RecorderOf(cb);
     r.recording = true;
     const size_t need = r.last_size + r.last_size / 4;  // no growth copies

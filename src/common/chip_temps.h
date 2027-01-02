@@ -22,8 +22,10 @@ inline Chip ChipOfZone(std::string type) {
     for (const char* no : {"step", "lowf", "lvl", "ocp", "virtual", "current"})
         if (type.find(no) != std::string::npos) return Chip::kNone;
     if (type == "big" || type == "mid" || type == "little") return Chip::kCpu;
-    if (type == "g3d" || type.rfind("gpu", 0) == 0 || type.rfind("mtktsgpu", 0) == 0) return Chip::kGpu;
-    if (type.rfind("cpu", 0) == 0 || type.rfind("mtktscpu", 0) == 0) return Chip::kCpu;
+    if (type == "g3d" || type.rfind("gpu", 0) == 0 || type.rfind("mtktsgpu", 0) == 0 ||
+        type.rfind("mtk_gpu", 0) == 0 || type.rfind("mali", 0) == 0)
+        return Chip::kGpu;
+    if (type.rfind("cpu", 0) == 0 || type.rfind("mtktscpu", 0) == 0 || type.rfind("mtk_cpu", 0) == 0) return Chip::kCpu;
     return Chip::kNone;
 }
 

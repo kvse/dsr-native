@@ -2242,6 +2242,7 @@ int RunDrawLookupTests();  // draw_lookup_tests.cpp
 int RunShaderCachePathTests();  // shader_cache_path_tests.cpp
 int RunTouchFaceTests();  // touch_face_tests.cpp
 int RunPassMethodTests();  // pass_method_tests.cpp
+int RunMaliTuningTests();  // mali_tuning_tests.cpp
 int RunCapturePartsTests();  // capture_parts_tests.cpp
 
 int main() {
@@ -2320,6 +2321,11 @@ int main() {
         const int failed = RunPassMethodTests();
         g_failures += failed;
         printf("%-20s %s\n", "pass_method", failed ? "FAILED" : "ok");
+    }
+    {
+        const int failed = RunMaliTuningTests();
+        g_failures += failed;
+        printf("%-20s %s\n", "mali_tuning", failed ? "FAILED" : "ok");
     }
     {
         const int failed = RunCapturePartsTests();

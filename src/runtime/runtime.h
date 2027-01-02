@@ -44,6 +44,7 @@ struct RuntimeConfig {
     // mali_tile_turbo (experimental, Mali GPUs only): image layout transitions scoped to the stages and accesses their
     // layouts name, instead of waiting for / blocking all GPU work (vk_backend.cpp, LayoutScope).
     bool mali_tile_turbo = false;
+    bool mali_tile_turbo_explicit = false;
     // late_depth (experimental, tile-based GPUs): when shaders read the depth buffer of the pass being drawn (soft
     // particles, fog: about once a frame), they get the copy made when that pass last ended (a frame old at first)
     // instead of the pass being split for a copy. May show slight edge errors on soft particles in fast motion.
@@ -77,6 +78,7 @@ struct RuntimeConfig {
     // Older Adreno GPUs: storage usage and mutable format only where needed, so images keep their bandwidth
     // compression. Off by default: purple streaks on the OnePlus 6T (Adreno 630) for ~5% less GPU time.
     bool gpu_compression = false;
+    bool gpu_compression_explicit = false;
     // Aspect ratio of the game's handheld (720p) output: "16:9" (the game's own), "auto" (the screen's, from
     // screen_aspect) or "W:H". Experimental: widens the display resolution the game sets up (main+0x716170).
     std::string aspect_ratio = "16:9";
@@ -174,6 +176,7 @@ struct RuntimeConfig {
     // mali_barriers = 1 (PR #13): narrow layout-transition barriers (destination = the stages that use the image) and
     // render targets made readable when their pass ends, so a tile-based GPU (Mali) can overlap passes. Off by default.
     bool mali_barriers = false;
+    bool mali_barriers_explicit = false;
     // pvr_safe = 1 (settings.txt): plainer SPIR-V (dsr::spv::g_safe_spirv), no driver binary cache, first pipelines
     // logged as they are built. For PowerVR drivers that crash compiling the first pipeline.
     // With async_pipelines and pipeline_preload, replay vk_preload_pvr_<driver>.bin one job at a time.
